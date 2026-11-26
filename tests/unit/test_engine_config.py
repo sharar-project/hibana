@@ -139,6 +139,11 @@ def test_model_alias_reads_the_environment():
     assert EngineConfig.from_env({"HIBANA_MODEL_ALIAS": "qwen3-coder"}).model_alias == "qwen3-coder"
 
 
+def test_default_thinking_reads_the_environment():
+    assert EngineConfig.from_env({}).default_thinking is True
+    assert EngineConfig.from_env({"HIBANA_DEFAULT_THINKING": "0"}).default_thinking is False
+
+
 def test_max_queued_reads_the_environment():
     assert EngineConfig.from_env({}).max_queued == 0
     assert EngineConfig.from_env({"HIBANA_MAX_QUEUED": "4096"}).max_queued == 4096

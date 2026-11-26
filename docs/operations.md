@@ -117,6 +117,7 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_EVALS` | unset (the `eval` group) | A sharar-eval checkout for `tools/evaluate.py`, `tools/h2h_pr.py` and `tools/lossy_gate.py` (`--evals`) |
 | `HIBANA_EVALS_PYTHON` | unset | That checkout's Python (`--python`; default its `.venv`) |
 | `HIBANA_MODEL_ALIAS` | unset | The served model name, as vLLM's `--served-model-name`: `GET /v1/models` lists it as the one entry's `id` (`root` keeps the checkpoint id), and responses report it as `model` |
+| `HIBANA_DEFAULT_THINKING` | `1` | `0` turns thinking off for chat and Messages requests (and `/v1/messages/count_tokens`) that set no thinking field (an explicit request setting still overrides it) |
 | `HIBANA_MAX_QUEUED` | `0` | Requests queued before HTTP 429; it only raises the profile's limit (16, at least two batches), `0` keeps it |
 
 ### Adaptive verification (DFlash2)
