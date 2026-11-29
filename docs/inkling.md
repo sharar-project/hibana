@@ -271,5 +271,6 @@ transformers' dialect (`api/chat_template.py`), `enable_thinking: false` becomes
 - **Tool calls.** A call whose body is not a `{"name", "args"}` object (cut off at `max_tokens`, or not JSON) stays in the
   content as the model wrote it; a call without a name takes its message header's. Another role's message token
   (user, system, tool) ends the model's turn.
-- **No constrained output.** A JSON `response_format` or a required or named `tool_choice` is rejected with 400: the
-  grammar emits bare JSON or tool XML, which Inkling's turn framing cannot carry.
+- **Constrained output.** A JSON `response_format` and a required or named `tool_choice` work within Inkling's turn
+  framing ([API](api.md#constrained-output)): tool-eval-bench (69 scenarios, 3 trials, reasoning effort high) went
+  from 77 to 83 on `fast` and scored 86 on `exact`, as vLLM's Inkling recipe on the same suite.

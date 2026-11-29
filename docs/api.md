@@ -111,8 +111,12 @@ engine.
   parsed calls come back as `tool_calls` (`tool_use` blocks on Messages).
 - A forced `tool_choice` cannot be combined with a JSON `response_format`; either needs `tools` / a schema.
 - `/get_server_info` counts constrained requests by kind (`constrained`).
-- Inkling 2 Mini rejects constrained requests (a JSON `response_format`, a required or named `tool_choice`) with 400:
-  its turns are framed by tokens the grammar cannot emit.
+- Inkling 2 Mini frames each message of its turn with special tokens (`<|message_model|>`, `<|content_text|>`,
+  `<|content_invoke_tool_json|>`, `<|end_message|>`, ...), so the server enforces the frame and the grammar covers
+  one message's body (`InklingState`). A forced call bans text messages, text-form calls, tool errors and the end of
+  the turn until a call is made and allows one thinking message (with text banned, a second one answered the user
+  until `max_tokens`); the call's body is `{"name", "args"}` with the tool's schema. A JSON `response_format`
+  constrains the text message, then only the end of the turn follows; tool calls before it stay free.
 
 ## Images
 

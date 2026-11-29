@@ -104,16 +104,17 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
 
     def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool):
         """The request's Constraint (engine/grammar.py); compiling runs off the event loop."""
-        if chat_format == "inkling":
-            raise InvalidRequest("constrained output (response_format, a required or named tool_choice) "
-                                 "is not supported for this target")
         if grammar_builder[0] is None:  # the served target's vocabulary: the masks cover its logits rows
             served = targets.get(describe.get("target"))
             grammar_builder[0] = Grammars.from_tokenizer(tok._tok, served.vocab_size, served.stop_token_ids)
         g, (kind, arg), armed = grammar_builder[0], spec, not in_reasoning
         try:
-            constraint = (g.tool_call(tools or [], arg, armed) if kind == "tool_call" else
-                          g.json_object(armed) if kind == "json_object" else g.json_schema(arg, armed))
+            if chat_format == "inkling":  # framed messages: the frame in InklingState, the body in the grammar
+                constraint = (g.inkling_tool_call(tools or [], arg) if kind == "tool_call" else
+                              g.inkling_json(None if kind == "json_object" else arg))
+            else:
+                constraint = (g.tool_call(tools or [], arg, armed) if kind == "tool_call" else
+                              g.json_object(armed) if kind == "json_object" else g.json_schema(arg, armed))
         except ValueError as exc:
             raise InvalidRequest(str(exc))
         constrained_stats[kind] += 1
