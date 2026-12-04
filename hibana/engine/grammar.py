@@ -39,9 +39,16 @@ class Constraint:
     armed: bool = True  # False: the output starts inside a thinking block; the grammar starts after `think_end`
     think_end: int | None = None
     ebnf: str = ""
+    # Inkling 2 (InklingState): (mode, named, framing token ids) when the grammar covers one framed message's body
+    inkling: tuple | None = None
 
     def __reduce__(self):
-        return Constraint, (None, self.kind, self.armed, self.think_end, self.ebnf)
+        return Constraint, (None, self.kind, self.armed, self.think_end, self.ebnf, self.inkling)
+
+
+def grammar_state(constraint: Constraint):
+    """The request's position in its constraint: InklingState for Inkling's framed turns, else GrammarState."""
+    return InklingState(constraint) if constraint.inkling is not None else GrammarState(constraint)
 
 
 class GrammarState:
@@ -95,6 +102,166 @@ class GrammarState:
         if taken:
             self.matcher.rollback(taken)
         self.armed = armed
+
+
+INKLING_TOKENS = ("<|message_model|>", "<|end_message|>", "<|content_text|>", "<|content_thinking|>",
+                  "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_model_end_sampling|>",
+                  "<|content_tool_error|>")
+
+
+class InklingState:
+    """Constrained output for Inkling 2, whose turn is a series of framed messages (api/parsers/inkling.py):
+
+        <|message_model|>[NAME]<|content_KIND|>body<|end_message|> ... <|content_model_end_sampling|>
+
+    The framing tokens are special tokens a JSON or tool grammar has no place for, so the frame is enforced here and
+    the compiled grammar covers one message's body only (its stop token is `<|end_message|>`):
+
+    - mode "tool" (a required or named tool_choice): until a call is made, text messages, text-form calls, tool
+      errors and the end of the turn are banned, and so is a second thinking message (with text banned the model
+      otherwise answers inside thinking until max_tokens); a message header (the tool's name) is cut at
+      HEADER_MAX tokens. The model's next message is then a JSON call; its body {"name", "args"} follows the tools'
+      schemas. After a named call only the end of the turn is allowed.
+    - mode "json" (response_format): a text message's body is the JSON; then only the end of the turn. Tool calls
+      before it stay free (the model may call tools first), and the turn may not end before the JSON or a call.
+
+    Thinking is otherwise free."""
+
+    HEADER_MAX = 16
+
+    def __init__(self, constraint: Constraint):
+        self.mode, self.named, ids = constraint.inkling
+        (self.t_msg, self.t_end, self.t_text, self.t_think, self.t_tool_json, self.t_tool_text, self.t_end_turn,
+         self.t_tool_error) = ids
+        # other framing tokens inside a body: xgrammar would read their text as JSON string content
+        self.framing = tuple(t for t in ids if t != self.t_end)
+        self.compiled = constraint.compiled
+        self.matcher = None
+        self.phase = "free"  # free | body (the grammar) | tool (json mode: a free call) | close | done
+        self.calls = 0
+        self.thoughts = 0  # thinking messages ended
+        self.header = -1  # tokens in the current message header; -1 outside a header
+        self.thinking = False
+
+    def _snapshot(self):
+        return self.phase, self.calls, self.thoughts, self.header, self.thinking, self.matcher
+
+    def _restore(self, saved) -> None:
+        self.phase, self.calls, self.thoughts, self.header, self.thinking, self.matcher = saved
+
+    def _forcing(self) -> bool:
+        return self.mode == "tool" and self.calls == 0
+
+    def _only(self) -> tuple[int, ...] | None:
+        """In a forced call's header past HEADER_MAX tokens: only its content tokens."""
+        if self._forcing() and self.header >= self.HEADER_MAX:
+            return (self.t_tool_json,) + ((self.t_think,) if self.thoughts == 0 else ())
+        return None
+
+    def _banned(self) -> tuple[int, ...]:
+        if self.mode == "tool":
+            if not self._forcing():
+                return ()
+            return (self.t_text, self.t_tool_text, self.t_tool_error, self.t_end_turn) + (
+                (self.t_think,) if self.thoughts else ())
+        return (self.t_tool_text, self.t_tool_error) + ((self.t_end_turn,) if self.calls == 0 else ())
+
+    def _advance(self, token: int) -> bool:
+        if self.phase == "free":
+            only = self._only()
+            if token in self._banned() or (only is not None and token not in only):
+                return False
+            if token == self.t_msg:
+                self.header = 0
+            elif token in (self.t_think, self.t_text, self.t_tool_json, self.t_tool_text, self.t_tool_error):
+                self.header, self.thinking = -1, token == self.t_think
+            elif token == self.t_end and self.thinking:
+                self.thoughts, self.thinking = self.thoughts + 1, False
+            elif self.header >= 0:
+                self.header += 1
+            if token == (self.t_tool_json if self.mode == "tool" else self.t_text):
+                self.matcher, self.phase = xgr.GrammarMatcher(self.compiled, max_rollback_tokens=ROLLBACK), "body"
+            elif token == self.t_tool_json:
+                self.phase = "tool"
+            elif token == self.t_end_turn:
+                self.phase = "done"
+            return True
+        if self.phase == "body":
+            if token in self.framing:
+                return False
+            try:
+                if not self.matcher.accept_token(token):
+                    return False
+            except Exception:  # noqa: BLE001 - a grammar failure ends this request, never the engine
+                log.exception("grammar matcher failed to accept token %d", token)
+                return False
+            if self.matcher.is_terminated():  # the body's <|end_message|>
+                if self.mode == "tool":
+                    self.calls += 1
+                    self.phase = "close" if self.named else "free"
+                else:
+                    self.phase = "close"
+            return True
+        if self.phase == "tool":
+            if token == self.t_end:
+                self.calls, self.phase = self.calls + 1, "free"
+            return True
+        if self.phase == "close":
+            if token != self.t_end_turn:
+                return False
+            self.phase = "done"
+        return True
+
+    def accept(self, token: int) -> bool:
+        return self._advance(token)
+
+    def fill(self, bitmask: torch.Tensor, row: int) -> None:
+        if self.phase == "body" and not self.matcher.is_terminated():
+            self.matcher.fill_next_token_bitmask(bitmask, row)
+            for token in self.framing:
+                _set_bit(bitmask, row, token, False)
+            return
+        if self.phase == "close":
+            bitmask[row].fill_(0)
+            _set_bit(bitmask, row, self.t_end_turn, True)
+            return
+        only = self._only() if self.phase == "free" else None
+        if only is not None:
+            bitmask[row].fill_(0)
+            for token in only:
+                _set_bit(bitmask, row, token, True)
+            return
+        bitmask[row].fill_(-1)
+        if self.phase == "free":
+            for token in self._banned():
+                _set_bit(bitmask, row, token, False)
+
+    def fill_draft(self, drafted: list[int], bitmask: torch.Tensor, row: int) -> None:
+        """As GrammarState.fill_draft. A body the walk enters gets its own matcher, dropped afterwards; the current
+        matcher is rolled back by what the walk fed it."""
+        saved, orig, taken = self._snapshot(), self.matcher, 0
+        for j in range(len(drafted) + 1):
+            self.fill(bitmask, row + j)
+            if j == len(drafted):
+                break
+            feeding_orig = self.phase == "body" and self.matcher is orig
+            if not self._advance(drafted[j]):
+                bitmask[row + j + 1:row + len(drafted) + 1].fill_(-1)
+                break
+            taken += feeding_orig
+            if self.phase == "done":  # a drafted end of turn: the output would end here
+                bitmask[row + j + 1:row + len(drafted) + 1].fill_(-1)
+                break
+        if taken:
+            orig.rollback(taken)
+        self._restore(saved)
+
+
+def _set_bit(bitmask: torch.Tensor, row: int, token: int, on: bool) -> None:
+    word, bit = divmod(token, 32)
+    value = int(bitmask[row, word]) & 0xFFFFFFFF
+    value = value | (1 << bit) if on else value & ~(1 << bit)
+    bitmask[row, word] = value - (1 << 32) if value >= 1 << 31 else value
 
 
 def host_bitmask(rows: int, vocab: int) -> torch.Tensor:
@@ -156,11 +323,15 @@ class Grammars:
     WS = "root ::= [ \\t\\n]{0,4}"
     MAX_WS = 24  # one JSON whitespace run: a newline and deep indentation
 
-    def __init__(self, vocab: list[str], vocab_size: int, stop_ids, think_end: int | None, byte_level: bool = True):
-        """vocab: token strings by id, byte-level BPE encoded (Qwen) or, for tests, plain text (byte_level=False)."""
+    def __init__(self, vocab: list[str], vocab_size: int, stop_ids, think_end: int | None, byte_level: bool = True,
+                 inkling_ids: tuple[int, ...] | None = None):
+        """vocab: token strings by id, byte-level BPE encoded (Qwen) or, for tests, plain text (byte_level=False).
+        inkling_ids: Inkling 2's framing tokens (INKLING_TOKENS), when the vocabulary is Inkling's."""
         self._vocab, self.vocab_size, self.stop_ids, self.think_end = vocab, vocab_size, list(stop_ids), think_end
         self.byte_level = byte_level
+        self.inkling_ids = inkling_ids
         self._compiler = None
+        self._inkling_compiler = None
         self._lock = threading.Lock()
 
     @classmethod
@@ -170,17 +341,30 @@ class Grammars:
         vocab = [""] * (max(ids.values()) + 1)
         for text, i in ids.items():
             vocab[i] = text
-        return cls(vocab, vocab_size, stop_ids, tokenizer.token_to_id("</think>"))
+        inkling = tuple(tokenizer.token_to_id(t) for t in INKLING_TOKENS)
+        return cls(vocab, vocab_size, stop_ids, tokenizer.token_to_id("</think>"),
+                   inkling_ids=None if None in inkling else inkling)
+
+    def _make_compiler(self, stop_ids):
+        kind = xgr.VocabType.BYTE_LEVEL if self.byte_level else xgr.VocabType.RAW
+        info = xgr.TokenizerInfo(self._vocab, vocab_type=kind, vocab_size=self.vocab_size,
+                                 stop_token_ids=list(stop_ids), add_prefix_space=False)
+        return xgr.GrammarCompiler(info, cache_enabled=True)
 
     @property
     def compiler(self):
         with self._lock:
             if self._compiler is None:
-                kind = xgr.VocabType.BYTE_LEVEL if self.byte_level else xgr.VocabType.RAW
-                info = xgr.TokenizerInfo(self._vocab, vocab_type=kind, vocab_size=self.vocab_size,
-                                         stop_token_ids=self.stop_ids, add_prefix_space=False)
-                self._compiler = xgr.GrammarCompiler(info, cache_enabled=True)
+                self._compiler = self._make_compiler(self.stop_ids)
             return self._compiler
+
+    @property
+    def inkling_compiler(self):
+        """For Inkling message bodies: the body ends with <|end_message|>, not the turn's stop token."""
+        with self._lock:
+            if self._inkling_compiler is None:
+                self._inkling_compiler = self._make_compiler([self.inkling_ids[1]])
+            return self._inkling_compiler
 
     def _compile(self, grammar, kind: str, armed: bool) -> Constraint:
         ebnf = str(xgr.Grammar.concat(xgr.Grammar.from_ebnf(self.WS), grammar))
@@ -188,7 +372,47 @@ class Grammars:
 
     def recompile(self, constraint: Constraint) -> Constraint:
         """A constraint received from the primary tensor-parallel rank, compiled here from its source."""
-        return replace(constraint, compiled=self.compiler.compile_grammar(constraint.ebnf))
+        compiler = self.inkling_compiler if constraint.inkling is not None else self.compiler
+        return replace(constraint, compiled=compiler.compile_grammar(constraint.ebnf))
+
+    def _inkling_compile(self, grammar, kind: str, mode: str, named: bool) -> Constraint:
+        if self.inkling_ids is None:
+            raise ValueError("this vocabulary has no Inkling framing tokens")
+        ebnf = str(xgr.Grammar.concat(xgr.Grammar.from_ebnf(self.WS), grammar))
+        return Constraint(self.inkling_compiler.compile_grammar(ebnf), kind, True, None, ebnf,
+                          (mode, named, self.inkling_ids))
+
+    def inkling_tool_call(self, tools: list[dict], name: str | None) -> Constraint:
+        """Inkling's JSON call body {"name": NAME, "args": {...}}: one of the tools (or `name`), args by its schema."""
+        alts = []
+        for tool in tools:
+            fn = tool.get("function", tool)
+            if name is not None and fn.get("name") != name:
+                continue
+            params = fn.get("parameters") or {"type": "object"}
+            alts.append({"type": "object", "properties": {"name": {"const": fn["name"]}, "args": params},
+                         "required": ["name", "args"], "additionalProperties": False})
+        if not alts:
+            raise ValueError(f"tool_choice names {name!r}, which is not among the tools")
+        schema = alts[0] if len(alts) == 1 else {"anyOf": alts}
+        try:
+            grammar = xgr.Grammar.from_json_schema(json.dumps(schema), any_whitespace=True,
+                                                   max_whitespace_cnt=self.MAX_WS)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"unsupported tool schema: {exc}") from exc
+        return self._inkling_compile(grammar, "tool_call", "tool", name is not None)
+
+    def inkling_json(self, schema: dict | None) -> Constraint:
+        """Inkling's text message as JSON: any object (schema None) or one matching `schema`."""
+        try:
+            grammar = (xgr.Grammar.from_json_schema(json.dumps({"type": "object"}), any_whitespace=True,
+                                                    strict_mode=False, max_whitespace_cnt=self.MAX_WS)
+                       if schema is None else
+                       xgr.Grammar.from_json_schema(json.dumps(schema), any_whitespace=True,
+                                                    max_whitespace_cnt=self.MAX_WS))
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"unsupported JSON schema: {exc}") from exc
+        return self._inkling_compile(grammar, "json_object" if schema is None else "json_schema", "json", False)
 
     def json_schema(self, schema: dict, armed: bool) -> Constraint:
         try:
