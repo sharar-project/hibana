@@ -131,7 +131,7 @@ def qwen4_pair():
     """(Hibana's Qwen4Vision, transformers' vision tower with the Qwen4 reference's rotary and the same weights) for
     the Qwen4-35B-A3B checkpoint, both BF16. The checkpoint's tower is transformers' Qwen3-VL one (`Qwen4ExpVisionModel`
     is its code under another name) with the rotary of transformers 5.19's vision modules: the BF16 frequency buffer
-    read in FP32, angles in FP32; `tools/qwen4_vision_parity.py --ref=qwen4_exp` runs the reference itself."""
+    read in FP32, angles in FP32; bitwise against `Qwen4ExpVisionModel` itself on transformers 5.19)."""
     from hibana.model.qwen4 import vision
     from hibana.target import TARGETS
     from hibana.weights.safetensors import SnapshotWeights
