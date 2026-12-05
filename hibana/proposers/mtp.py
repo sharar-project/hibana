@@ -18,6 +18,7 @@ class MtpState:
     last_hidden: torch.Tensor | None = None
     pending_token: int | None = None
     pending_hidden: torch.Tensor | None = None
+    qsa_guide_pages: torch.Tensor | None = None
 
 
 def draft_argmax(head, hidden: torch.Tensor) -> torch.Tensor:
@@ -86,16 +87,29 @@ class MtpProposer:
         # With HIBANA_MTP_SAMPLE a batch with a sampled request draws each draft from the request's law over the head's
         # rescored candidates (`draft_laws`) and hands that law to the verifier, which accepts against it exactly: the
         # acceptance rate rises from p(argmax) to sum(min(p, q)) with the emitted law unchanged.
-        self.requirements = ProposerRequirements("mtp", FeatureRequest(final_norm=True), persistent_bytes=head.bytes,
-                                                 greedy_only=False, max_depth=8,
-                                                 capabilities=Capabilities(device_feedback=True, draft_head=getattr(head, "DRAFT_HEADS", False),
-                                                                           short_drafts=True, stored_payload=True))
         self.graphs = None
         # The draft's confidence per step for the trace round records (HIBANA_TRACE_CONFIDENCE); read once
         # here, the draft graphs capture the extra output.
         self.with_confidence = current().trace_confidence
         cfg = current()
         self.sample = cfg.mtp_sample  # read once here: the draft graphs capture the candidates' outputs
+        target = getattr(head, "target", DEFAULT_TARGET)
+        self.qsa_guide_layer = None
+        if cfg.mtp_qsa_guide and target.family == "flashnext" and cfg.spec_policy != "budget":
+            layer = cfg.qsa_guide_layer
+            if not 0 <= layer < target.num_layers or target.layer_types[layer] != "full_attention":
+                raise ValueError("HIBANA_QSA_GUIDE_LAYER must name a Flash-Next attention layer")
+            if cfg.mtp_qsa_guide_min_context < target.indexer_budget + target.indexer_compress_ratio - 1:
+                raise ValueError("HIBANA_MTP_QSA_GUIDE_MIN_CONTEXT must exceed the dense attention budget")
+            self.qsa_guide_layer = layer
+        self.qsa_guide_local = cfg.mtp_qsa_guide_local
+        self.qsa_guide_width = cfg.mtp_qsa_guide_width
+        self.qsa_guide_min_context = cfg.mtp_qsa_guide_min_context
+        features = FeatureRequest(final_norm=True, attention_pages_layer=self.qsa_guide_layer)
+        self.requirements = ProposerRequirements("mtp", features, persistent_bytes=head.bytes,
+                                                 greedy_only=False, max_depth=8,
+                                                 capabilities=Capabilities(device_feedback=True, draft_head=getattr(head, "DRAFT_HEADS", False),
+                                                                           short_drafts=True, stored_payload=True))
         self.sample_width = CANDIDATES
         self._rows = None  # a sampled round's `draft_rows`
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
@@ -107,7 +121,6 @@ class MtpProposer:
         # token's PLE rows while the next step runs.
         self._host_drafts = torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
         self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
-        target = getattr(head, 'target', DEFAULT_TARGET)
         self.target = target
         self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
         self.cache_hits = self.cache_fallbacks = 0
@@ -188,6 +201,7 @@ class MtpProposer:
         """[batch, depth] drafts, one sequential head step each (depth: the round's verify depth, else k)."""
         depth = self.k if depth is None else depth
         hids, full = [], []
+        guides = {} if self.qsa_guide_layer is not None else None
         for i, req in enumerate(requests):
             state = self._state(req)
             pos = req.context_len - 1
@@ -196,6 +210,10 @@ class MtpProposer:
             hids.append(state.pending_hidden)
             # every step's attended pages, built once a round: step j (from 1) attends the first pos - 1 + j of them
             full.append(torch.cat([req.pages[1:pos], pages[i, :depth]]))
+            if guides is not None and state.qsa_guide_pages is not None:
+                guide = state.qsa_guide_pages.to(req.pages.dtype)
+                # The first target page has no corresponding MTP KV row.
+                guides[i] = torch.where((guide < 0) | (guide == req.pages[0]), req.pages[1], guide)
         # each step's positions and pages, [depth, batch], so a step's row is a contiguous view and not a launch
         steps = torch.arange(depth, dtype=inputs.positions.dtype, device=inputs.positions.device).unsqueeze(1)
         positions = inputs.positions.unsqueeze(0) + steps
@@ -208,6 +226,10 @@ class MtpProposer:
         hidden, token = torch.cat(hids), inputs.tokens
         for j in range(1, depth + 1):
             kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
+            if guides:
+                for i, guide in guides.items():
+                    if len(kv[i]) > self.qsa_guide_local:
+                        kv[i] = torch.cat([guide, kv[i][-self.qsa_guide_local:]])
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
             if sampled:
                 token = self._draw(cand, requests, j - 1, laws, supports)
@@ -281,9 +303,19 @@ class MtpProposer:
             self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
             offset += len(tokens)
 
+    def _capture_qsa_guide(self, req, features, row: int, count: int) -> torch.Tensor | None:
+        if (self.qsa_guide_layer is None or not features.layers or getattr(req, "media", None)
+                or req.context_len <= self.qsa_guide_min_context):
+            return None
+        selection = features.layers.get(self.qsa_guide_layer)
+        if selection is None:
+            return None
+        return selection[row, count - 1, :self.qsa_guide_width].clone()
+
     def _accepted(self, req, emitted, features, row, inputs):
         state = self._state(req)
         count = len(emitted)
+        state.qsa_guide_pages = self._capture_qsa_guide(req, features, row, count)
         start, end = req.committed_len - count, req.committed_len
         norm = features.norm[row, :count]
         hidden = torch.cat([state.pending_hidden, norm[:count - 1]])
@@ -305,6 +337,8 @@ class MtpProposer:
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
                         "rows": torch.zeros((b, self.k + 1, w), dtype=torch.bfloat16, device=d),
                         "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d)}
+            if self.qsa_guide_layer is not None:
+                self._fb["guide"] = torch.zeros((b, self.qsa_guide_width), dtype=torch.int32, device=d)
         return self._fb
 
     def accepted_prepare(self, requests):
@@ -343,6 +377,10 @@ class MtpProposer:
         self.head.write_kv(tokens[:b * steps], hidden, positions, write)
         fb["rows"][:b, :steps].copy_(rows)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
+        if self.qsa_guide_layer is not None:
+            selection = features[self.qsa_guide_layer]
+            last_rows = torch.arange(b, device=starts.device) * steps + (counts - 1).clamp(min=0)
+            fb["guide"][:b].copy_(selection[last_rows, :self.qsa_guide_width])
 
     def accepted_publish(self, requests, emitted):
         """The host half of `_accepted` after the device feedback pass landed: the pending input."""
@@ -354,6 +392,10 @@ class MtpProposer:
             if not 1 <= count <= self.k + 1 or state.draft_pos != req.committed_len - count:
                 raise ValueError("MTP feedback does not follow the pending input")
             state.last_hidden = last[i]
+            state.qsa_guide_pages = None
+            if (self.qsa_guide_layer is not None and not getattr(req, "media", None)
+                    and req.context_len > self.qsa_guide_min_context):
+                state.qsa_guide_pages = fb["guide"][i].clone()
             state.pending_token = None if req.finished else int(tokens[-1])
             state.pending_hidden = None if req.finished else last[i:i + 1]
             state.draft_pos = req.committed_len
