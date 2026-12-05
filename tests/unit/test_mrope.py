@@ -61,6 +61,18 @@ def test_scratch_rows_rotate_each_frequency_by_its_axis():
         rope.write_scratch([(0, 0, 0)] * (65_536 + 1))
 
 
+def test_qwen4_sections_come_from_its_text_config():
+    """Qwen4-35B-A3B's `text_config.rope_parameters` (the pinned checkpoint's): interleaved sections [11, 11, 10] over
+    a quarter of the 256-wide head, and the 3-D positions its images add are the Qwen3.8 ones (`RopeLayout`)."""
+    section = qv.mrope_section({"text_config": {"rope_parameters": {"mrope_interleaved": True, "mrope_section": [11, 11, 10],
+                                                                     "partial_rotary_factor": 0.25, "rope_theta": 10_000_000}}})
+    assert section == (11, 11, 10) and sum(section) * 2 == 64 == int(256 * 0.25)
+    lay = RopeLayout((image(3, 34, 60),))  # a 1080 x 1920 image's grid
+    assert lay.delta == 60 - 34 * 60 and position(lay, 3 + 34 * 60) == (3 + 60,) * 3
+    with pytest.raises(ValueError):
+        qv.mrope_section({"text_config": {"rope_parameters": {"mrope_section": [16, 24, 24]}}})
+
+
 @pytest.mark.parametrize("size,grid", [((200, 200), (8, 8)), ((16, 16), (8, 8)), ((48, 80), (7, 11)),
                                        ((720, 1280), (22, 40)), ((1080, 1920), (34, 60)), ((4000, 6000), (104, 156)),
                                        ((8192, 8192), (128, 128))])
