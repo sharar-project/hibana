@@ -1,6 +1,7 @@
 """The Qwen vision tower (`hibana/model/qwen_vision.py`) and its fused kernels against transformers'
-`Qwen3_5VisionModel` (Flash-Next's tower is the same code) in FP32 with the same weights, on the 27B and Flash-Next.
-Needs the pinned snapshots and transformers (the eval group)."""
+`Qwen3_5VisionModel` (Flash-Next's tower is the same code) in FP32 with the same weights, on the 27B and Flash-Next;
+Qwen4's tower (`hibana/model/qwen4/vision.py`) against its reference's BF16 arithmetic. Needs the pinned snapshots and
+transformers (the eval group)."""
 
 import gc
 import json
@@ -123,3 +124,53 @@ def test_encode_cost(pair, tokens):
           f"workspace {peak / 2**20:.0f} MiB (reserved {ours.workspace_bytes / 2**20:.0f} MiB)")
     assert out.shape[0] == tokens
     assert peak <= ours.workspace_bytes
+
+
+@pytest.fixture(scope="module")
+def qwen4_pair():
+    """(Hibana's Qwen4Vision, transformers' vision tower with the Qwen4 reference's rotary and the same weights) for
+    the Qwen4-35B-A3B checkpoint, both BF16. The checkpoint's tower is transformers' Qwen3-VL one (`Qwen4ExpVisionModel`
+    is its code under another name) with the rotary of transformers 5.19's vision modules: the BF16 frequency buffer
+    read in FP32, angles in FP32; `tools/qwen4_vision_parity.py --ref=qwen4_exp` runs the reference itself."""
+    from hibana.model.qwen4 import vision
+    from hibana.target import TARGETS
+    from hibana.weights.safetensors import SnapshotWeights
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionModel
+    try:
+        snap = TARGETS["qwen4"].snapshot_dir()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+    cfg = json.loads((snap / "config.json").read_text())
+    w = SnapshotWeights(snap)
+    ours = vision.load(w, torch.device("cuda"), cfg, v.MAX_PIXELS, log=None)
+    vc = {k: val for k, val in cfg["vision_config"].items() if k != "model_type"}
+    ref = Qwen3VLVisionModel(Qwen3VLVisionConfig(**vc))
+    names = [n for n in w.names() if n.startswith(f"{v.PREFIX}.")]
+    missing, unexpected = ref.load_state_dict({n[len(v.PREFIX) + 1:]: w.get(n) for n in names}, strict=False)
+    assert not missing and not unexpected, (missing, unexpected)
+    w.close()
+    ref = ref.to("cuda", torch.bfloat16).eval()
+    inv_freq = ref.rotary_pos_emb.inv_freq  # BF16, as the model cast it
+    ref.rotary_pos_emb = torch.nn.Module()
+    ref.rotary_pos_emb.inv_freq = inv_freq.float()
+    ref.rotary_pos_emb.forward = lambda position_ids: (position_ids[..., None].float() * inv_freq.float()).flatten(1)
+    yield ours, ref
+    del ours, ref
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("size", [(512, 512), (1080, 1920), (1600, 400), (20, 30), (817, 353), (1520, 400)])
+def test_qwen4_encoder_is_the_reference_in_bf16(qwen4_pair, size):
+    """Bitwise against the reference in BF16 (`QwenVision`'s arithmetic reaches a cosine of only 0.48 to it)."""
+    ours, ref = qwen4_pair
+    pixels = ours.preprocess(image(*size, seed=size[0]))
+    with torch.inference_mode():
+        expected = reference(ref, pixels)
+        got = ours.encode(pixels)
+    assert got.shape == expected.shape == (ours.tokens(size[1], size[0]), ours.hidden)
+    d = (got.float() - expected.float()).abs()
+    c = cos(got, expected)
+    print(f"qwen4 {size}: grid {ours.grid(size[1], size[0])}, max abs {d.max().item():.3e}, embeddings cos {c:.6f}")
+    assert d.max().item() <= 1e-4 and c >= 0.999999, (size, d.max().item(), c)
