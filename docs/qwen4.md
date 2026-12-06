@@ -61,8 +61,9 @@ the merger's erf GELU. Against `Qwen4ExpVisionModel` itself (transformers 5.19, 
 tower is bitwise on six images. `tests/gpu/test_qwen_vision.py` covers it with transformers 5.15's Qwen3-VL vision
 model under that rotary.
 
-The encode is eager torch (no fused kernels yet): 0.16 s for 1,024 tokens, 1.1 s for 4,096 and 10.3 s for 16,384 on
-one GB10, where `QwenVision` takes 0.09, 0.76 and 9.0 s.
+The encode shares `QwenVision`'s rotary kernel (`kernels/vision.py`, bitwise the reference's FP32 rotary) but not its
+fused norm and GELU, which round differently: 0.11 s for 1,024 tokens, 0.81 s for 4,096 and 9.3 s for 16,384 on one
+GB10, where `QwenVision` takes 0.09, 0.76 and 9.0 s.
 
 ## Drafters
 

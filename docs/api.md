@@ -151,7 +151,7 @@ are read as text. Image tokens rotate by their row and column (the checkpoints' 
 continues from its larger side, not its token count; the positions follow from the images' content, so cached prefixes
 and the SSD tier resume them unchanged. An image must be followed by at least 4 prompt tokens (every template's turn
 end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10 (Qwen4's
-tower: 0.16, 1.1 and 10.3 s); a lower `HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no
+tower: 0.11, 0.81 and 9.3 s); a lower `HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no
 cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning

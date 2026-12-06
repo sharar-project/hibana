@@ -24,7 +24,7 @@ WIDTH, HEADS, LAYERS, HEAD_DIM, LN_EPS, ROPE_THETA = qwen_vision.WIDTH, qwen_vis
 POS_SIDE = qwen_vision.POS_SIDE
 PREFIX = qwen_vision.PREFIX
 VISION_BYTES = qwen_vision.VISION_BYTES  # 857 MiB as loaded: the load's headroom, as the Qwen3.8 tower's
-WORKSPACE_PER_PATCH = 48_000  # one encode's device memory beyond its output: 38 KB measured on GB10 at the cap, with headroom
+WORKSPACE_PER_PATCH = 48_000  # one encode's device memory beyond its output: 41 KB measured on GB10 at the cap, with headroom
 
 
 class Qwen4Vision(qwen_vision.QwenVision):
@@ -42,7 +42,7 @@ class Qwen4Vision(qwen_vision.QwenVision):
         self.conv, self.conv_b = conv, get("patch_embed.proj.bias")
         self.pos = get("pos_embed.weight").reshape(POS_SIDE, POS_SIDE, WIDTH).float()
         # The reference's rotary buffer is cast to BF16 with the model and read in FP32: BF16-rounded frequencies, FP32 angles
-        self.workspace_bytes = (max_pixels // PATCH**2) * WORKSPACE_PER_PATCH  # the eager blocks' FP32 temporaries
+        self.workspace_bytes = (max_pixels // PATCH**2) * WORKSPACE_PER_PATCH  # the unfused blocks' BF16 temporaries
         self.inv_freq = (1.0 / (ROPE_THETA ** (torch.arange(0, HEAD_DIM // 2, 2, dtype=torch.float32, device=device)
                                               / (HEAD_DIM // 2)))).to(torch.bfloat16).float()
 
@@ -79,33 +79,20 @@ class Qwen4Vision(qwen_vision.QwenVision):
         return emb.cos(), emb.sin()
 
     @staticmethod
-    def _rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        """[1, heads, n, d]: FP32 products under FP32 tables, BF16 result, half-turned pairs over the whole head; 8,192
-        patches at a time (the FP32 temporaries of a whole 65,536-patch image took 1.5 GiB)."""
-        n = x.shape[2]
-        out = torch.empty_like(x)
-        half = x.shape[-1] // 2
-        for a in range(0, n, 8192):
-            b = min(a + 8192, n)
-            f = x[..., a:b, :].float()
-            rot = torch.cat((-f[..., half:], f[..., :half]), dim=-1)
-            out[..., a:b, :] = (f * cos[None, None, a:b] + rot * sin[None, None, a:b]).to(x.dtype)
-        return out
-
-    @staticmethod
     def _blocks(patches: torch.Tensor, conv, conv_b, pos: torch.Tensor, cos, sin, blocks, device):
         """The patch embedding and the 27 blocks over `patches` [n, 3, 2, 16, 16] BF16, under the position table `pos`
         and the rotary tables -> [n, 1152]."""
+        from hibana.kernels.vision import rope_qk
         h = F.conv3d(patches.to(device), conv, conv_b).reshape(-1, WIDTH) + pos
-        n, d = h.shape[0], HEAD_DIM
+        n = h.shape[0]
         for n1w, n1b, qkv_w, qkv_b, proj_w, proj_b, n2w, n2b, fc1_w, fc1_b, fc2_w, fc2_b in blocks:
-            qkv = F.linear(F.layer_norm(h, (WIDTH,), n1w, n1b, LN_EPS), qkv_w, qkv_b).view(n, 3, HEADS, d)
-            q, k, v = (t.transpose(0, 1).unsqueeze(0) for t in qkv.permute(1, 0, 2, 3).unbind(0))
-            q, k = Qwen4Vision._rope(q, cos, sin), Qwen4Vision._rope(k, cos, sin)
-            a = F.scaled_dot_product_attention(q, k, v)
+            qkv = F.linear(F.layer_norm(h, (WIDTH,), n1w, n1b, LN_EPS), qkv_w, qkv_b).view(n, 3, HEADS, HEAD_DIM)
+            q, k = rope_qk(qkv, cos, sin)  # the reference's FP32 rotary, bitwise, without its FP32 temporaries
+            a = F.scaled_dot_product_attention(q[None].transpose(1, 2), k[None].transpose(1, 2),
+                                               qkv[:, 2][None].transpose(1, 2))
             h = h + F.linear(a[0].transpose(0, 1).reshape(n, WIDTH), proj_w, proj_b)
-            h = h + F.linear(F.gelu(F.linear(F.layer_norm(h, (WIDTH,), n2w, n2b, LN_EPS), fc1_w, fc1_b),
-                                    approximate="tanh"), fc2_w, fc2_b)
+            m = F.linear(F.layer_norm(h, (WIDTH,), n2w, n2b, LN_EPS), fc1_w, fc1_b)
+            h = h + F.linear(torch.ops.aten.gelu_(m, approximate="tanh"), fc2_w, fc2_b)  # in place: the same GELU
         return h
 
     def _merge(self, h: torch.Tensor) -> torch.Tensor:
