@@ -161,6 +161,14 @@ control, the same 287 tokens in 37-38 draft-and-verify rounds against 39-40, at 
 212-216. A later turn that sends the same video resumes from the cached prefix (1,286 of the 2,546 tokens of a
 second turn, with the video sent again).
 
+The 27B (`fast`, DFlash2 at 15 drafts) and Flash-Next (`fast`, its MTP head at 8) were read the same way, on the same
+clips, each with its own text control at the 8-pair length only: 27B 0.97 s against 0.69-0.75 s, Flash-Next 1.00-1.15 s
+against 0.70-0.71 s. Their shorter and longer clips (4 pairs 0.50-0.82 s and 0.61-0.63 s, 16 pairs 1.95 s and 3.01 s)
+have no text control. Decode: the 27B 128 tokens a second after the video against 109-133 after the text (33 rounds
+against 32), Flash-Next 145-176 against 177 (38-39 against 38). The cached second turn resumes from 1,216 tokens on
+both. In answer quality both read direction, colour order, two clips at once and the 500-frame clip; Flash-Next
+counted the 4 red and 8 total frames as Qwen4 does (blue 4 against Qwen4's 6), the 27B answered 3 red and 4 blue.
+
 ### Adaptive verification (DFlash2)
 
 DFlash2 drafts its whole block in one forward, then verifies only the drafts worth their time
