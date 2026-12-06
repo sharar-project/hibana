@@ -109,8 +109,8 @@ def video_resize(num_frames: int, width: int, height: int) -> tuple[int, int]:
 
 
 def video_grid(num_frames: int, width: int, height: int) -> tuple[int, tuple[int, int]]:
-    """(temporal steps (frame pairs), (rows, cols)) of a clip: an odd frame count repeats its last, as the processor pads
-    it. Every pair's span is `rows * cols` embeddings with the grid of an image of that size."""
+    """(temporal steps (frame pairs), (rows, cols)) of a clip: an odd frame count repeats its last, as the processor
+    pads it. Every pair's span is `rows * cols` embeddings with the grid of an image of that size."""
     h, w = video_resize(num_frames, width, height)
     return (num_frames + TEMPORAL - 1) // TEMPORAL, (h // FACTOR, w // FACTOR)
 
@@ -207,8 +207,10 @@ class QwenVision:
         return preprocess(rgb, self.max_pixels)
 
     video_grid = staticmethod(video_grid)
-    preprocess_pair, sample_indices, timestamps, timestamp_text = (staticmethod(preprocess_pair), staticmethod(sample_indices),
-                                                              staticmethod(timestamps), staticmethod(timestamp_text))
+    preprocess_pair = staticmethod(preprocess_pair)
+    sample_indices = staticmethod(sample_indices)
+    timestamps = staticmethod(timestamps)
+    timestamp_text = staticmethod(timestamp_text)
 
     def _block_coords(self, gh: int, gw: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Patch (row, col) of each patch in 2 x 2-block order."""

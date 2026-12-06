@@ -133,7 +133,8 @@ def test_qwen_preprocess_pair_lays_each_frame_on_its_temporal_slice():
     assert pair[0, :256].float().mean() > 0.9 and pair[0, 256:512].float().mean() < -0.9
     assert torch.equal(pair.view(256, 3, 2, 256)[:, :, 0].reshape(-1), single.reshape(-1))  # a frame's: `preprocess`'s
     same, _, _ = qv.preprocess_pair(np.stack([frame, frame]), (8, 8))
-    assert torch.equal(same.view(256, 3, 2, 256)[:, :, 0], same.view(256, 3, 2, 256)[:, :, 1])  # a frame with itself: `encode`'s input
+    halves = same.view(256, 3, 2, 256)
+    assert torch.equal(halves[:, :, 0], halves[:, :, 1])  # a frame with itself: `encode`'s input
 
 
 def test_a_videos_pairs_are_image_spans():
@@ -181,12 +182,14 @@ class VideoLike:
     image_token, image_start, image_end, marker = qv.IMAGE_TOKEN, qv.IMAGE_START, qv.IMAGE_END, qv.MARKER
     video_token, video_marker, identity, video_identity = qv.VIDEO_TOKEN, qv.VIDEO_MARKER, b"test", b"video"
     max_frames = qv.DEFAULT_MAX_FRAMES
-    sample_indices, timestamps, timestamp_text = staticmethod(qv.sample_indices), staticmethod(qv.timestamps), staticmethod(qv.timestamp_text)
+    sample_indices, timestamps, timestamp_text = (staticmethod(qv.sample_indices), staticmethod(qv.timestamps),
+                                                  staticmethod(qv.timestamp_text))
 
 
 def test_the_qwen_video_marker_escapes_and_expands():
     from tests.unit.test_images import CharTokenizer
-    tok = CharTokenizer({"<|vision_start|>": qv.IMAGE_START, "<|vision_end|>": qv.IMAGE_END, "<|image_pad|>": qv.IMAGE_TOKEN,
+    tok = CharTokenizer({"<|vision_start|>": qv.IMAGE_START, "<|vision_end|>": qv.IMAGE_END,
+                         "<|image_pad|>": qv.IMAGE_TOKEN,
                          "<|video_pad|>": qv.VIDEO_TOKEN})
     markers = api_media.markers(VideoLike)
     assert markers == (qv.MARKER, qv.VIDEO_MARKER) and api_media.markers(QwenLike()) == (qv.MARKER,)
@@ -199,12 +202,14 @@ def test_the_qwen_video_marker_escapes_and_expands():
     at = [i for i, t in enumerate(ids) if t in (qv.IMAGE_TOKEN, qv.VIDEO_TOKEN)]  # the marks' token indices
     assert ids.count(qv.VIDEO_TOKEN) == 1 and ids.count(qv.IMAGE_TOKEN) == 1 and ids[at[0]] == qv.VIDEO_TOKEN
     assert [rendered[a:b] for a, b in (offsets[i] for i in at)] == [qv.VIDEO_MARKER, qv.MARKER]  # the template's own
-    text_ids = "".join(chr(t - 100) for t in ids if t not in (qv.IMAGE_TOKEN, qv.VIDEO_TOKEN, qv.IMAGE_START, qv.IMAGE_END))
+    special = (qv.IMAGE_TOKEN, qv.VIDEO_TOKEN, qv.IMAGE_START, qv.IMAGE_END)
+    text_ids = "".join(chr(t - 100) for t in ids if t not in special)
     assert text_ids == "q  " + qv.VIDEO_MARKER + "  " + qv.MARKER + " w"  # the escapes undone, the markers read as text
     # the template's markers around the video token stay in the prompt, as transformers' processor keeps them
     assert ids[at[0] - 1:at[0] + 2] == [qv.IMAGE_START, qv.VIDEO_TOKEN, qv.IMAGE_END]
     assert ids.count(qv.IMAGE_START) == 1 and ids.count(qv.IMAGE_END) == 1  # the video; the escaped ones are text
-    video = api_media.Prepared(b"v" * 32, 12, b"V", (2, 2), video=True, times=(0.0, 12.34, 120.0), pairs=(b"p0", b"p1", b"p2"))
+    video = api_media.Prepared(b"v" * 32, 12, b"V", (2, 2), video=True, times=(0.0, 12.34, 120.0),
+                              pairs=(b"p0", b"p1", b"p2"))
     picture = api_media.Prepared(b"a" * 32, 4, b"A", (2, 2))
     out, moved, engine_images = api_media.expand(ids, at[1], [video, picture], VideoLike, tok)
     k, growth = at[0], 0

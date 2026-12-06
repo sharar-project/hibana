@@ -143,7 +143,8 @@ def test_a_videos_pairs_go_through_the_pair_encoder():
     vision = PairVision()
     enc = media.Encoder(vision, torch.device("cpu"))
     frame = np.zeros((5, 4, 3), dtype=np.uint8)
-    pair = media.Image(start=2, ids=media.placeholder_ids(b"v1", 4), data=media.pair_bytes(frame, frame), grid=(2, 2), pair=True)
+    pair = media.Image(start=2, ids=media.placeholder_ids(b"v1", 4), data=media.pair_bytes(frame, frame), grid=(2, 2),
+                       pair=True)
     picture = media.Image(start=8, ids=media.placeholder_ids(b"i", 6), data=encoded(4, 6))
     rows, pieces = enc.rows((pair, picture), 0, 14, offset=0)
     assert rows == list(range(2, 6)) + list(range(8, 14)) and vision.encoded == [4, 6]
@@ -633,7 +634,8 @@ def test_prepare_reads_a_videos_frame_count_and_decodes_it_once(monkeypatch):
     assert calls == [[0, 16, 31, 47]] and len(again[0].pairs) == 2 and again[0] is again[1]
     assert media.decode_pair(again[0].pairs[0]).shape == (2, 48, 64, 3)
     other = api_media._read_video(video_part(b"CLIP2"), VIDEO_VISION, {}, False)
-    assert other.digest != again[0].digest and api_media._read_video(video_part(b"CLIP"), VIDEO_VISION, {}, False).digest == again[0].digest
+    same = api_media._read_video(video_part(b"CLIP"), VIDEO_VISION, {}, False)
+    assert other.digest != again[0].digest and same.digest == again[0].digest
     with pytest.raises(InvalidRequest, match="5 videos; at most 4"):
         api_media.prepare([{"role": "user", "content": [video_part(bytes([i])) for i in range(5)]}], VIDEO_VISION)
     with pytest.raises(InvalidRequest, match="does not read videos"):
@@ -649,7 +651,8 @@ def test_a_video_ffmpeg_cannot_read_is_a_400_or_a_note(monkeypatch):
         api_media.prepare(messages, VIDEO_VISION)
     tool = [{"role": "tool", "content": [video_part(b"CLIP"), {"type": "text", "text": "see it"}]}]
     out, videos = api_media.prepare(tool, VIDEO_VISION)
-    assert out[0]["content"][0] == {"type": "text", "text": messages_api.MEDIA_NOTE.format(kind="video", why="this server has no ffmpeg: videos are not served")}
+    note = messages_api.MEDIA_NOTE.format(kind="video", why="this server has no ffmpeg: videos are not served")
+    assert out[0]["content"][0] == {"type": "text", "text": note}
     assert videos == [] and api_media.readable(VIDEO_VISION) == api_media.PARTS
     assert api_media.readable(VISION) == api_media.IMAGE_PARTS and api_media.readable(None) == ()
     monkeypatch.setattr(api_media, "_ffmpeg", lambda *args, raw: b"\0" * 10)  # fewer frame bytes than frames probed
@@ -659,7 +662,8 @@ def test_a_video_ffmpeg_cannot_read_is_a_400_or_a_note(monkeypatch):
 
 def test_an_odd_frame_sample_repeats_its_last_frame(monkeypatch):
     monkeypatch.setattr(api_media, "_video_info", lambda raw: (3, 24.0, 64, 48))
-    monkeypatch.setattr(api_media, "_video_frames", lambda raw, indices, w, h: np.stack([np.full((h, w, 3), i, dtype=np.uint8) for i in indices]))
+    monkeypatch.setattr(api_media, "_video_frames",
+                        lambda raw, indices, w, h: np.stack([np.full((h, w, 3), i, dtype=np.uint8) for i in indices]))
     (video,) = api_media.prepare([{"role": "user", "content": [video_part(b"CLIP")]}], VIDEO_VISION)[1]
     assert video.times == pytest.approx([0.5 / 24, 2 / 24]) and len(video.pairs) == 2
     second = media.decode_pair(video.pairs[1])
@@ -675,20 +679,25 @@ def test_ffmpeg_is_run_on_the_encoded_video(monkeypatch):
     runs = []
 
     def run(cmd, input=None, capture_output=True, timeout=None):
-        path = cmd[cmd.index("-i") + 1]  # the video's temporary file, in place of `INPUT`
+        path = cmd[cmd.index("-i") + 1]  # the video's temporary file, in place of `_VIDEO_INPUT`
         with open(path, "rb") as video:
             runs.append((cmd, video.read(), timeout))
         return subprocess.CompletedProcess(cmd, 1, b"", b"x\ny\nInvalid data found")
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(ValueError, match=r"not a decodable video \(Invalid data found\)"):
         api_media._video_info(b"CLIP")
-    assert runs[0][0][0] == "ffprobe" and "-count_frames" in runs[0][0] and runs[0][1:] == (b"CLIP", api_media.FFMPEG_TIMEOUT)
-    assert not os.path.exists(runs[0][0][runs[0][0].index("-i") + 1]) and api_media.INPUT not in runs[0][0]  # removed after the call
+    assert runs[0][0][0] == "ffprobe" and "-count_frames" in runs[0][0]
+    assert runs[0][1:] == (b"CLIP", api_media.FFMPEG_TIMEOUT)
+    assert not os.path.exists(runs[0][0][runs[0][0].index("-i") + 1])  # removed after the call
+    assert api_media._VIDEO_INPUT not in runs[0][0]
     with pytest.raises(ValueError, match="not a decodable video"):
         api_media._video_frames(b"CLIP", [0, 16], 64, 48)
-    assert runs[1][0][0] == "ffmpeg" and "select='eq(n\\,0)+eq(n\\,16)'" in runs[1][0] and runs[1][0][-2:] == ["rgb24", "pipe:1"]
+    assert runs[1][0][0] == "ffmpeg" and "select='eq(n\\,0)+eq(n\\,16)'" in runs[1][0]
+    assert runs[1][0][-2:] == ["rgb24", "pipe:1"]
     assert runs[1][1] == b"CLIP"  # the encoded video, from its file: never stdin (an MP4's index is often at its end)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired("ffmpeg", 300)))
+    def expire(*a, **k):
+        raise subprocess.TimeoutExpired("ffmpeg", 300)
+    monkeypatch.setattr(subprocess, "run", expire)
     with pytest.raises(ValueError, match="took too long"):
         api_media._ffmpeg("ffprobe", raw=b"CLIP")
 
@@ -702,7 +711,8 @@ def render_video(messages, **_):
     parts = []
     for m in messages:
         content = m["content"] if isinstance(m["content"], list) else [{"type": "text", "text": m["content"]}]
-        parts.append("".join(p["text"] if p["type"] == "text" else "<video>" if p["type"] == "video" else "<image>" for p in content))
+        parts.append("".join(p["text"] if p["type"] == "text" else "<video>" if p["type"] == "video" else "<image>"
+                             for p in content))
     return "<|im_start|>" + "\n".join(parts)
 
 
@@ -712,8 +722,8 @@ def video_server():
     ticket = SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))
     engine = SimpleNamespace(submit=AsyncMock(return_value=ticket), cancel=Mock(), stats=lambda: {})
     from hibana.api.server import create_app
-    return engine, create_app(engine, VideoTokenizer(), SimpleNamespace(render=render_video), {"context_length": 100_000},
-                              vision=VIDEO_VISION)
+    template, settings = SimpleNamespace(render=render_video), {"context_length": 100_000}
+    return engine, create_app(engine, VideoTokenizer(), template, settings, vision=VIDEO_VISION)
 
 
 def text_part(text: str) -> dict:
@@ -724,32 +734,37 @@ def test_chat_with_a_video_submits_its_pairs_with_their_timestamps(monkeypatch):
     from hibana.engine.mrope import RopeLayout
     calls = fake_ffmpeg(monkeypatch)
     engine, app = video_server()
-    r = post(app, "/v1/chat/completions", {"messages": [{"role": "user", "content": [video_part(b"CLIP"), IMAGE, text_part("what?")]}]})
+    content = [video_part(b"CLIP"), IMAGE, text_part("what?")]
+    r = post(app, "/v1/chat/completions", {"messages": [{"role": "user", "content": content}]})
     assert r.status_code == 200, r.text
     ids, params, images = engine.submit.await_args.args
     assert calls == [[0, 16, 31, 47]] and [image.pair for image in images] == [True, True, False]
     first, second, picture = images
     tok = VideoTokenizer()
     ts = tok.encode("<0.3 seconds>")
-    assert ids[:2] == [10, 19] and ids[2:2 + len(ts)] == ts and ids[2 + len(ts)] == 19  # the template's <|vision_start|> stays before the first timestamp
+    # the template's <|vision_start|> stays before the first timestamp
+    assert ids[:2] == [10, 19] and ids[2:2 + len(ts)] == ts and ids[2 + len(ts)] == 19
     assert first.start == 3 + len(ts) and ids[first.start:first.end] == list(first.ids)
-    assert ids[first.end] == 20 and first.pair and first.grid == (2, 2) and media.decode_pair(first.data).shape == (2, 48, 64, 3)
+    assert ids[first.end] == 20 and first.pair and first.grid == (2, 2)
+    assert media.decode_pair(first.data).shape == (2, 48, 64, 3)
     nxt = tok.encode("<1.6 seconds>")
-    assert ids[first.end + 1:first.end + 1 + len(nxt)] == nxt and second.start == first.end + 1 + len(nxt) + 1
+    assert ids[first.end + 1:first.end + 1 + len(nxt)] == nxt
+    assert second.start == first.end + 1 + len(nxt) + 1
     assert first.ids != second.ids and first.grid == second.grid
     assert ids[picture.start - 1] == 19 and not picture.pair and ids[picture.end] == 20
     assert ids[second.end + 1] == 20  # the template's <|vision_end|>, after the last pair's
     assert ids.count(19) == 4 and ids.count(20) == 4 and r.json()["usage"]["prompt_tokens"] == len(ids)
     scratch: list = []
-    assert RopeLayout(images).rows(0, len(ids), 1000, scratch)[:len(ts) + 2] == list(range(len(ts) + 2))  # pairs: image spans
+    # pairs: image spans
+    assert RopeLayout(images).rows(0, len(ids), 1000, scratch)[:len(ts) + 2] == list(range(len(ts) + 2))
     assert len(scratch) == 8 + picture.grid[0] * picture.grid[1]
 
 
 def test_a_videos_marker_in_the_requests_text_stays_text(monkeypatch):
     fake_ffmpeg(monkeypatch)
     engine, app = video_server()
-    r = post(app, "/v1/chat/completions", {"messages": [{"role": "user", "content": [text_part("explain <video> and <image> tags"),
-                                                                                         video_part(b"CLIP")]}]})
+    content = [text_part("explain <video> and <image> tags"), video_part(b"CLIP")]
+    r = post(app, "/v1/chat/completions", {"messages": [{"role": "user", "content": content}]})
     assert r.status_code == 200, r.text
     ids, _, images = engine.submit.await_args.args
     assert 21 not in ids and len(images) == 2 and images[0].start > len("explain <video> and <image> tags")

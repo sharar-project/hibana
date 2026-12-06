@@ -3,6 +3,7 @@
 Qwen4's tower (`hibana/model/qwen4/vision.py`) against its reference's BF16 arithmetic. Needs the pinned snapshots and
 transformers (the eval group)."""
 
+import base64
 import gc
 import json
 
@@ -51,8 +52,8 @@ def reference(ref, pixels) -> torch.Tensor:
     return ref(full.cuda().float(), grid_thw=torch.tensor([[1, gh, gw]], device="cuda")).pooler_output
 
 def reference_pair(ref, pixels) -> torch.Tensor:
-    """The reference tower on `preprocess_pair`'s patches: both temporal slots are the pair's frames (a t = 1 grid, as the
-    video reference's `cu_seqlens` make of a clip's frame pairs)."""
+    """The reference tower on `preprocess_pair`'s patches: both temporal slots are the pair's frames (a t = 1 grid, as
+    the video reference's `cu_seqlens` make of a clip's frame pairs)."""
     patches, gh, gw = pixels
     return ref(patches.cuda().float(), grid_thw=torch.tensor([[1, gh, gw]], device="cuda")).pooler_output
 
@@ -60,7 +61,6 @@ def reference_pair(ref, pixels) -> torch.Tensor:
 def test_pair_encode_is_the_image_path(pair, size):
     """`encode_pair` of a frame with itself is bitwise `encode` of it, and of two frames the reference tower on the same
     patches."""
-    import numpy as np
     name, ours, ref = pair
     a, b = image(*size, seed=1), image(*size, seed=2)
     grid = ours.grid(size[1], size[0])
@@ -223,14 +223,17 @@ def test_qwen4_pair_encode_is_the_image_path(qwen4_pair, size):
 
 def _test_clip(frames: int = 16, size: tuple[int, int] = (48, 64), noise: bool = False) -> bytes:
     """An H.264 clip of `frames` frames by ffmpeg on the host (None without it): solid colours, or (`noise`) random
-    pixels, as large as a real video's file. Its index is at the file's end, as a camera's or an editor's MP4 keeps it."""
+    pixels, as large as a real video's file. Its index is at the file's end, as a camera's or an editor's MP4
+    keeps it."""
     import subprocess
     import tempfile
-    pixels = (np.random.default_rng(0).integers(0, 256, (frames, size[0], size[1], 3), dtype=np.uint8).tobytes() if noise
-              else b"".join(bytes([i * 16 % 256] * 3) * (size[0] * size[1]) for i in range(frames)))
+    height, width = size
+    pixels = (np.random.default_rng(0).integers(0, 256, (frames, height, width, 3), dtype=np.uint8).tobytes() if noise
+              else b"".join(bytes([i * 16 % 256] * 3) * (width * height) for i in range(frames)))
     try:
         with tempfile.NamedTemporaryFile(suffix=".mp4") as clip:
-            p = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[1]}x{size[0]}", "-r", "24",
+            p = subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                                "-s", f"{width}x{height}", "-r", "24",
                                 "-i", "pipe:0", "-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", clip.name],
                                input=pixels, capture_output=True, timeout=300)
             clip.seek(0)
@@ -249,8 +252,8 @@ def test_video_prompt_is_the_processors(target, clip_shape):
     `<|vision_end|>` stay around what replaces `<|video_pad|>` (transformers 5.10 and later). Qwen4's processor is its
     checkpoint's own `Qwen4VLProcessor` (remote code); `Qwen4ExpModel.get_rope_index` is `Qwen3VLModel`'s, verbatim on
     transformers 5.19), on a tiny clip, a 480p one that the processor resizes, and a 480p one of noise: a file past a
-    pipe's buffer, which `ffmpeg` can read only from a file it may seek. Needs the snapshots, transformers and torchvision (the processors' video preprocessing), and
-    ffmpeg on the host."""
+    pipe's buffer, which `ffmpeg` can read only from a file it may seek. Needs the snapshots, transformers and
+    torchvision (the processors' video preprocessing), and ffmpeg on the host."""
     pytest.importorskip("torchvision")
     from transformers import AutoProcessor
     from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
@@ -271,12 +274,12 @@ def test_video_prompt_is_the_processors(target, clip_shape):
     if clip is None:
         pytest.skip("no ffmpeg on this host")
     w = SnapshotWeights(snap)
-    vision = vision_module(TARGETS[target]).load(w, torch.device("cuda"), json.loads((snap / "config.json").read_text()),
-                                                  v.MAX_PIXELS, log=None)
+    config = json.loads((snap / "config.json").read_text())
+    vision = vision_module(TARGETS[target]).load(w, torch.device("cuda"), config, v.MAX_PIXELS, log=None)
     w.close()
     target_ = TARGETS[target]
     tok, tmpl = target_.tokenizer(snap), target_.chat_template(snap)
-    url = "data:video/mp4;base64," + __import__("base64").b64encode(clip).decode()
+    url = "data:video/mp4;base64," + base64.b64encode(clip).decode()
 
     def part():
         return {"type": "video_url", "video_url": {"url": url}}
@@ -299,19 +302,24 @@ def test_video_prompt_is_the_processors(target, clip_shape):
     for n, messages in enumerate(shapes):
         folded, images = api_media.prepare([dict(m) for m in messages], vision, decode=False)
         rendered = tmpl.render(api_media.escape(folded, api_media.markers(vision)), enable_thinking=False, tools=None)
-        ids, _, engine_images = api_media.expand(api_media.Markers(tok, vision).encode(rendered), 0, images, vision, tok)
+        marks = api_media.Markers(tok, vision)
+        ids, _, engine_images = api_media.expand(marks.encode(rendered), 0, images, vision, tok)
         ids = [v.VIDEO_TOKEN if i < 0 else i for i in ids]
         def as_hf(m):
             content = m.get("content")
             if isinstance(content, list):
-                content = [{"type": "video", "video": "clip.mp4"} if p.get("type") in api_media.VIDEO_PARTS else p for p in content]
+                content = [{"type": "video", "video": "clip.mp4"} if p.get("type") in api_media.VIDEO_PARTS else p
+                           for p in content]
             return {**m, "content": content}
-        text = proc.apply_chat_template([as_hf(m) for m in messages], tokenize=False, add_generation_prompt=True, enable_thinking=False)
-        out = proc(text=[text], videos=[frames] * len(images), video_metadata=[{"fps": fps, "total_num_frames": total}] * len(images), return_tensors="pt")
+        text = proc.apply_chat_template([as_hf(m) for m in messages], tokenize=False, add_generation_prompt=True,
+                                        enable_thinking=False)
+        metadata = [{"fps": fps, "total_num_frames": total}] * len(images)
+        out = proc(text=[text], videos=[frames] * len(images), video_metadata=metadata, return_tensors="pt")
         hf = out["input_ids"][0].tolist()
         assert ids == hf, f"shape {n}: Hibana {len(ids)} tokens, the processor {len(hf)}"
         with torch.inference_mode():
-            positions, delta = holder.get_rope_index(out["input_ids"], out["mm_token_type_ids"], video_grid_thw=out["video_grid_thw"])
+            positions, delta = holder.get_rope_index(out["input_ids"], out["mm_token_type_ids"],
+                                                    video_grid_thw=out["video_grid_thw"])
         layout, scratch = RopeLayout(engine_images), []
         base = 10**9
         ours = []
@@ -323,5 +331,7 @@ def test_video_prompt_is_the_processors(target, clip_shape):
                 ours.append((r, r, r))
         ours = torch.tensor(ours, dtype=positions.dtype).t()
         assert torch.equal(ours, positions[:, 0, :]) and layout.delta == int(delta[0, 0]), f"shape {n}"
-        print(f"{target} {clip_shape[1]}{' noise' if clip_shape[2] else ''} ({len(clip) // 1024} KiB) video prompt shape {n}: {len(ids)} tokens identical to {type(proc).__name__}, positions identical "
+        noise = ' noise' if clip_shape[2] else ''
+        print(f"{target} {clip_shape[1]}{noise} ({len(clip) // 1024} KiB) video prompt shape {n}: {len(ids)} tokens "
+              f"identical to {type(proc).__name__}, positions identical "
               f"({int((out['mm_token_type_ids'] == 2).sum())} video tokens)")

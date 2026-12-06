@@ -13,8 +13,9 @@ such token with the image start, its placeholder ids and the image end, as the c
 the images (with their grids) for the engine.
 
 A video (OpenAI `video_url`, `input_video` or `video`, a `data:` URL) needs an encoder with a `video_token` (the Qwen
-targets). It is decoded here, by `ffmpeg` and `ffprobe` on the server (each from a private temporary file), into the frames the checkpoint's video processor
-samples, and `expand` replaces its video token with what that processor writes in place of `<|video_pad|>`: for each
+targets). It is decoded here, by `ffmpeg` and `ffprobe` on the server (each from a private temporary file), into the
+frames the checkpoint's video processor samples, and `expand` replaces its video token with what that processor writes
+in place of `<|video_pad|>`: for each
 frame pair, the text of its timestamp, then the image start, the pair's placeholder ids and the image end. The
 template's `<|vision_start|>` before and `<|vision_end|>` after stay, as they do for an image and as transformers'
 processor keeps them (5.10 and later expand the video token alone). Every pair is an image to the engine
@@ -27,6 +28,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import re
 import subprocess
 import tempfile
@@ -45,7 +47,7 @@ MAX_IMAGE_BYTES = 32 * 2**20  # an encoded image
 MAX_IMAGES = 100  # in one request (Anthropic's limit); their tokens are bounded by the context
 MAX_VIDEOS = 4  # in one request: each is many frames of tokens
 FFMPEG_TIMEOUT = 300  # seconds a video's probe or decode may take
-INPUT = "@video"  # in `_ffmpeg`'s arguments: the video's temporary file
+_VIDEO_INPUT = "@video"  # in `_ffmpeg`'s arguments: the video's temporary file
 _DECODED: dict[bytes, None] = {}  # digests of images that decoded here: a repeat is not decoded again to check it
 
 
@@ -107,13 +109,14 @@ def _b64(data, limit: int = MAX_IMAGE_BYTES, kind: str = "image") -> bytes:
 
 def _ffmpeg(*args: str, raw: bytes) -> bytes:
     """`ffmpeg` or `ffprobe` on the video -> its stdout; ValueError with its last line when it fails. The video is a
-    private temporary file for the call (wherever an argument is `INPUT`), not stdin: an MP4 often keeps its index at
-    its end, and past a pipe's buffer `ffmpeg` cannot read one that does without seeking back."""
+    private temporary file for the call (wherever an argument is `_VIDEO_INPUT`), not stdin: an MP4 often keeps its
+    index at its end, and past a pipe's buffer `ffmpeg` cannot read one that does without seeking back."""
     try:
         with tempfile.NamedTemporaryFile(prefix="hibana-video-") as video:
             video.write(raw)
             video.flush()
-            p = subprocess.run([video.name if a == INPUT else a for a in args], capture_output=True, timeout=FFMPEG_TIMEOUT)
+            p = subprocess.run([video.name if a == _VIDEO_INPUT else a for a in args], capture_output=True,
+                      timeout=FFMPEG_TIMEOUT)
     except FileNotFoundError:
         raise ValueError("this server has no ffmpeg: videos are not served") from None
     except subprocess.TimeoutExpired:
@@ -127,9 +130,8 @@ def _ffmpeg(*args: str, raw: bytes) -> bytes:
 def _video_info(raw: bytes) -> tuple[int, float, int, int]:
     """(frames, fps, width, height) of a video by ffprobe, which counts the frames exactly (the sample, and so the
     token count, depends on the count)."""
-    import json
     out = _ffmpeg("ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
-                  "stream=nb_read_frames,r_frame_rate,width,height", "-of", "json", "-i", INPUT, raw=raw)
+                  "stream=nb_read_frames,r_frame_rate,width,height", "-of", "json", "-i", _VIDEO_INPUT, raw=raw)
     try:
         s = json.loads(out)["streams"][0]
         num, _, den = s["r_frame_rate"].partition("/")
@@ -142,8 +144,8 @@ def _video_frames(raw: bytes, indices: list[int], width: int, height: int) -> np
     """The video's frames `indices` as RGB [n, H, W, 3] uint8, by ffmpeg's `select` on the source frame numbers
     (a sampled index may repeat)."""
     expr = "+".join(f"eq(n\\,{i})" for i in indices)
-    out = _ffmpeg("ffmpeg", "-v", "error", "-i", INPUT, "-vf", f"select='{expr}'", "-fps_mode", "passthrough", "-f",
-                  "rawvideo", "-pix_fmt", "rgb24", "pipe:1", raw=raw)
+    out = _ffmpeg("ffmpeg", "-v", "error", "-i", _VIDEO_INPUT, "-vf", f"select='{expr}'", "-fps_mode", "passthrough",
+                  "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1", raw=raw)
     if len(out) != len(indices) * width * height * 3:
         raise ValueError("the video did not decode to the frames it probed as")
     return np.frombuffer(out, dtype=np.uint8).reshape(len(indices), height, width, 3)
@@ -208,7 +210,8 @@ def prepare(messages: list[dict], vision, decode: bool = True) -> tuple[list[dic
                 try:
                     if video and not videos:
                         raise ValueError("this model does not read videos")
-                    images.append(_read_video(part, vision, seen, decode) if video else _read(part, vision, seen, decode))
+                    images.append(_read_video(part, vision, seen, decode) if video
+                                 else _read(part, vision, seen, decode))
                     if video:
                         part = {"type": "video"}
                 except ValueError as exc:
@@ -300,7 +303,8 @@ class Markers:
         return self.encode_with_offsets(text)[0]
 
 
-def expand(ids: list[int], boundary: int, images: list[Prepared], vision, tok=None) -> tuple[list[int], int, tuple[media.Image, ...]]:
+def expand(ids: list[int], boundary: int, images: list[Prepared], vision, tok=None) -> tuple[list[int], int,
+                                                                                           tuple[media.Image, ...]]:
     """`ids` with the n-th image token replaced by `<img>`, the n-th image's placeholders and `</img>`, and the n-th
     video token by each of the n-th video's frame pairs as its processor writes them in place of `<|video_pad|>`: the
     tokens of its timestamp (`tok` encodes each on its own), `<img>`, the pair's placeholders and `</img>`; the
@@ -325,8 +329,8 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision, tok=No
             grown = _expand_video(image, vision, tok, out, engine_images)
         else:
             out.append(vision.image_start)
-            engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens), data=image.data,
-                                             grid=image.grid))
+            engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens),
+                                             data=image.data, grid=image.grid))
             out += engine_images[-1].ids
             out.append(vision.image_end)
             grown = image.tokens + 1
@@ -338,9 +342,9 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision, tok=No
 
 
 def _expand_video(video: Prepared, vision, tok, out: list[int], engine_images: list[media.Image]) -> int:
-    """Append to `out` the video's frame pairs, and each to `engine_images` with the bytes of its two frames; returns how
-    much the prompt grows: its new tokens less the video token they replace. A pair's ids follow the video's digest and
-    its place in it, so two videos share a prefix only while their sampled frames agree."""
+    """Append to `out` the video's frame pairs, and each to `engine_images` with the bytes of its two frames; returns
+    how much the prompt grows: its new tokens less the video token they replace. A pair's ids follow the video's digest
+    and its place in it, so two videos share a prefix only while their sampled frames agree."""
     if tok is None:
         raise InvalidRequest("the template placed a video this server cannot render")
     rows, cols = video.grid
@@ -348,7 +352,8 @@ def _expand_video(video: Prepared, vision, tok, out: list[int], engine_images: l
     for step, seconds in enumerate(video.times):
         out += tok.encode(vision.timestamp_text(seconds))
         out.append(vision.image_start)
-        engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(video.digest + step.to_bytes(4, "big"), rows * cols),
+        ids = media.placeholder_ids(video.digest + step.to_bytes(4, "big"), rows * cols)
+        engine_images.append(media.Image(start=len(out), ids=ids,
                                          data=video.pairs[step] if video.pairs else b"", grid=video.grid, pair=True))
         out += engine_images[-1].ids
         out.append(vision.image_end)
