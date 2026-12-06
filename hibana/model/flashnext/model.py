@@ -46,6 +46,8 @@ def vision_module(target: Target):
     if target.vision_tower == "qwen4":
         from hibana.model.qwen4 import vision
         return vision
+    if target.vision_tower != "qwen_vision":
+        raise ValueError(f"unknown vision tower {target.vision_tower!r}")
     return qwen_vision
 
 

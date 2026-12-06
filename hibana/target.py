@@ -130,9 +130,9 @@ class Target:
     # pool of their own that keeps only the windows still needed (`KvPool`).
     window_layer_ids: tuple[int, ...] = ()
     sliding_window: int = 0
-    # The code serving the checkpoint's vision tower for image input (`model.vision`, engine/contracts.VisionEncoder):
-    # "qwen_vision" (the Qwen3.8 tower, model/qwen_vision.py) or a target's own module under its model directory
-    # ("qwen4": the same tower in its reference's BF16 arithmetic, model/qwen4/vision.py).
+    # The code the Flash-Next model serves the checkpoint's vision tower with (engine/contracts.VisionEncoder):
+    # "qwen_vision" (the Qwen3.8 tower, model/qwen_vision.py) or "qwen4" (the same tower in its reference's BF16
+    # arithmetic, model/qwen4/vision.py).
     vision_tower: str = "qwen_vision"
 
     def __post_init__(self):

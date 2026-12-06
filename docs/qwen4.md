@@ -45,25 +45,25 @@ ask for `low`, `high` for `high`, `xhigh` and `max` for `xhigh`.
 
 ## Images
 
-With `HIBANA_VISION=1` the checkpoint's vision tower is served (0.84 GiB of BF16 weights; the pools get 2 GiB less
-memory), and the API serves image input on it ([images](api.md#images)): one token per 32 x 32 pixels after the resize to
-65,536-16,777,216 pixels, the interleaved M-RoPE of the text config (`[11, 11, 10]` over the first quarter of the
-head) rotating each token by its row and column, and the drafter and the sparse attention indexer serving image
-requests as text ones.
+With `HIBANA_VISION=1` the checkpoint's vision tower is served (0.84 GiB of BF16 weights; with the 2.3 GiB reserved for
+one encode at the pixel cap, the pools get about 3.2 GiB less memory), and the API serves image input on it
+([images](api.md#images)): one token per 32 x 32 pixels after the resize to 65,536-16,777,216 pixels, the interleaved
+M-RoPE of the text config (`[11, 11, 10]` over the first quarter of the head) rotating each token by its row and column,
+and the drafter and the sparse attention indexer serving image requests as text ones.
 
-The tower has the Qwen3.8 checkpoints' shape (`model/qwen_vision.py`), so it shares that module's preprocessing (bitwise
-the checkpoint's own processor's), grid and encoder protocol, but not its arithmetic: `QwenVision` follows the FP32
-reference (FP32 frequencies, the temporal kernel folded into one linear), and against the BF16 reference the served
-model is, the difference grows through the 27 blocks to a cosine of 0.48 on a 1520 x 400 image. `model/qwen4/vision.py`
-keeps the reference's rounding instead: the Conv3d patch embedding, the position table's four taps summed in FP32, the
-rotary angles in FP32 from the reference's BF16 frequency buffer (BF16 angles cost a cosine of 0.36 on that image) and
-the merger's erf GELU. Against `Qwen4ExpVisionModel` itself (transformers 5.19, as SGLang's image has it) the
+The tower has the Qwen3.8 checkpoints' shape (`model/qwen_vision.py`), so it shares that module's weights,
+preprocessing (bitwise the checkpoint's own processor's), grid and encoder protocol, but not its rounding: `QwenVision`
+follows the FP32 reference (FP32 frequencies, the temporal kernel folded into one linear) and fuses its norms and GELU,
+and agrees with the BF16 reference the served model is to a cosine of 0.999 on six test images (0.92 for the worst
+embedding). `model/qwen4/vision.py` keeps the reference's rounding instead: the Conv3d patch embedding, the position
+table's four taps summed in FP32, the rotary angles in FP32 from the reference's BF16 frequency buffer, unfused norms and
+GELU, and the merger's erf GELU. Against `Qwen4ExpVisionModel` itself (transformers 5.19, as SGLang's image has it) the
 tower is bitwise on six images. `tests/gpu/test_qwen_vision.py` covers it with transformers 5.15's Qwen3-VL vision
 model under that rotary.
 
 The encode shares `QwenVision`'s rotary kernel (`kernels/vision.py`, bitwise the reference's FP32 rotary) but not its
-fused norm and GELU, which round differently: 0.11 s for 1,024 tokens, 0.81 s for 4,096 and 9.3 s for 16,384 on one
-GB10, where `QwenVision` takes 0.09, 0.76 and 9.0 s.
+fused norms and GELU: 0.10 s for 1,024 tokens, 0.81 s for 4,096 and 9.3 s for 16,384 on one GB10, where `QwenVision`
+takes 0.09, 0.76 and 9.0 s.
 
 ## Drafters
 
