@@ -71,6 +71,8 @@ class FlashNextAttention(Attention):
 
     def _sparse(self, q, k, v, gate, selected, ctx, token_pages) -> torch.Tensor:
         from hibana.kernels.qsa import sparse_attention
+        if ctx.mode == "verify" and ctx.feature_request.attention_pages_layer == self.layer_id:
+            ctx.extras.qsa_guide_pages = selected[0]
         ctx.kv_pool.write(self.layer_id, token_pages, k, v)
         k_pool, v_pool = ctx.kv_pool.cache(self.layer_id)
         n = k_pool.shape[0] * k_pool.shape[1]
