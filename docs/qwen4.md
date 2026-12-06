@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B
 
-`hibana serve qwen4` serves `Qwen/Qwen4-35B-A3B` (text, and images with `HIBANA_VISION=1`), as RadixArk's NVFP4 export
+`hibana serve qwen4` serves `Qwen/Qwen4-35B-A3B` (text, and images and video with `HIBANA_VISION=1`), as RadixArk's NVFP4 export
 (`RadixArk/Qwen4-35B-A3B-NVFP4`), on one Spark, on port 30008. `qwen4-35b` and `35b` are aliases. The checkpoint is
 pinned in `hibana/model/qwen4/config.py` and downloaded by the normal launcher (47 GB).
 
@@ -61,8 +61,15 @@ GELU, and the merger's erf GELU. Against `Qwen4ExpVisionModel` itself (transform
 tower is bitwise on six images. `tests/gpu/test_qwen_vision.py` covers it with transformers 5.15's Qwen3-VL vision
 model under that rotary.
 
+The checkpoint reads video too, on the same path as the 27B's and Flash-Next's ([videos](api.md#videos),
+[limits](operations.md#video-input)): its `video_preprocessor_config.json` has their budgets, its processor writes
+the same `<t seconds>` text before each frame pair, and `Qwen4ExpModel.get_rope_index` is `Qwen3VLModel`'s, verbatim.
+A pair's two frames go where an image puts one frame twice, in the patch embedding's two temporal slices; the tower
+on a pair is bitwise the reference's (`encode_pair` of a frame with itself is `encode` of it), and a video request's
+prompt and M-RoPE positions are the checkpoint's own `Qwen4VLProcessor`'s and `get_rope_index`'s, token for token.
+
 The encode shares `QwenVision`'s rotary kernel (`kernels/vision.py`, bitwise the reference's FP32 rotary) but not its
-fused norms and GELU: 0.10 s for 1,024 tokens, 0.81 s for 4,096 and 9.3 s for 16,384 on one GB10, where `QwenVision`
+fused norms and GELU: 0.10 s for 1,024 tokens, 0.97 s for 4,096 and 10.9 s for 16,384 on one GB10, where `QwenVision`
 takes 0.09, 0.76 and 9.0 s.
 
 ## Drafters
