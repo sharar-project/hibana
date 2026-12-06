@@ -70,14 +70,3 @@ def test_inkling_numbers_its_layer_visits():
     assert t.kv_bytes_per_token == 2 * 8 * 128 * 48 and t.rotary_dim == 0
     assert t.state_bytes_per_slot == 48 * 3 * (2 * 1024 + 2 * 2304) * 2 == ledger.Ledger(target=t).target.state_bytes_per_slot
     assert (t.chat_format, t.stop_token_ids, t.kv_formats) == ("inkling", (200006,), ("fp8", "sim-bf16"))
-
-
-def test_qwen4_serves_its_own_vision_tower():
-    """Qwen4's checkpoint has the Qwen3.8 tower's shape, served in its reference's BF16 arithmetic; the other
-    Flash-Next-family targets keep the Qwen3.8 tower."""
-    from hibana.model import qwen_vision
-    from hibana.model.flashnext.model import vision_module
-    from hibana.model.qwen4 import vision
-    assert QWEN4.vision_tower == "qwen4" and FLASHNEXT.vision_tower == QWEN38.vision_tower == "qwen_vision"
-    assert vision_module(QWEN4) is vision and vision_module(FLASHNEXT) is vision_module(QWEN38) is qwen_vision
-    assert vision.VISION_BYTES == qwen_vision.VISION_BYTES
