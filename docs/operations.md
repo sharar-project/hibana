@@ -97,7 +97,7 @@ else used the GPU keeps that noise). The server reads the resolved settings once
 | Calibrated 3-bit checkpoint | `$HIBANA_RESULTS/w3-checkpoints/<target>-current`, kept on the pinned published revision at every serve ([how](w3-calibration.md#where-the-served-copies-come-from)) | `HIBANA_W3_CHECKPOINT=/dir`. Without one the 27B rounds to nearest, the preflight and `/get_server_info` (`w3_warning`) say so ([calibration](w3-calibration.md)); Flash-Next's `fast` and `throughput` refuse to start (fetch the copies, serve `--exact`, or set `HIBANA_W3_DECODE=0` for the FP8 trunk with the NVFP4 experts, about 24% slower), as do Inkling's (or `HIBANA_W3_DECODE=0 HIBANA_INKLING_TRUNK=fp8`, about 28% slower) |
 | Flash-Next routed experts | the W3 checkpoint's 3-bit experts when it carries them (`fast`, `throughput`) | `HIBANA_FLASHNEXT_EXPERTS=nvfp4` keeps the checkpoint's NVFP4 experts |
 | Flash-Next PLE table on two Sparks | each rank's half of the heads in device memory (23.8 GiB per rank; [tensor parallel](tensor-parallel.md)) | `HIBANA_PLE_RESIDENT=0` reads it from the memory maps on the host, as one Spark does (which prefetches a prompt's later chunks into the page cache) |
-| Image input | Nemotron and Bolt: on (their vision encoder, 1.6 GiB); the 27B, Flash-Next and Qwen4: off | `HIBANA_VISION=0` leaves the encoder's memory to the pools; images are then a 400 ([API](api.md#images)). `HIBANA_VISION=1` serves the 27B's, Flash-Next's and Qwen4's vision tower (0.86 GiB, up to 2.2 GiB to encode the largest image); `HIBANA_VISION_MAX_PIXELS` caps their images (default 16,777,216 pixels, 16,384 tokens) |
+| Image input | Nemotron and Bolt: on (their vision encoder, 1.6 GiB); the 27B, Flash-Next and Qwen4: off | `HIBANA_VISION=0` leaves the encoder's memory to the pools; images are then a 400 ([API](api.md#images)). `HIBANA_VISION=1` serves the 27B's, Flash-Next's and Qwen4's vision tower (0.86 GiB, up to 2.2 GiB to encode the largest image); `HIBANA_VISION_MAX_PIXELS` caps their images (default 16,777,216 pixels, 16,384 tokens). With it they read video too, which needs `ffmpeg` and `ffprobe` on the host (without them a video is a 400 and everything else is served): `HIBANA_VIDEO_MAX_FRAMES` caps a video's sampled frames (default 32, each pair as costly as an image of the frame size) and `HIBANA_VIDEO_MAX_BYTES` an encoded video (default 64 MiB) ([API](api.md#videos)) |
 | Shape-stable prefill numerics | off | `HIBANA_STABLE_NUMERICS=1` (M-invariant kernels for the three row-count-dependent ops; see [limits](#numerical-limits)) |
 | Memory left to other programs (host floor) | 6 GiB of `MemAvailable` | `HIBANA_HOST_FLOOR_GIB`: raise it by what other services on the Spark use at their peak; it also moves the admission hold and the memory guard (half of it) and preflight's check (host floor, below) |
 
@@ -127,6 +127,47 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_MODEL_ALIAS` | unset | The served model name, as vLLM's `--served-model-name`: `GET /v1/models` lists it as the one entry's `id` (`root` keeps the checkpoint id), and responses report it as `model` |
 | `HIBANA_REASONING_EFFORT` | unset | The effort for chat and Messages requests that set neither thinking nor an effort ([API](api.md#chat-controls)): `none` turns thinking off, `minimal` to `max` turn it on at that level; unset, thinking is on at the template's default |
 | `HIBANA_MAX_QUEUED` | `0` | Requests queued before HTTP 429; it only raises the profile's limit (16, at least two batches), `0` keeps it |
+
+### Video input
+
+With `HIBANA_VISION=1` the 27B, Flash-Next and Qwen4 read video as well as images, as their checkpoints' video processors
+do ([API](api.md#videos)): a clip is sampled at 2 frames a second, its frames are resized together to one size, and the
+engine reads each frame pair as an image, behind the text of its timestamp. Text and image requests are served as
+without it. The limits:
+
+| Limit | Default | |
+|---|---|---|
+| `HIBANA_VIDEO_MAX_FRAMES` | 32 | Frames sampled from a clip, uniformly at 2 frames a second and at least 4 (the checkpoints' own default is 768). Each pair costs what an image of the frame size does, in tokens and in encode time before the prefill: a 640 x 480 clip is 300 tokens a pair |
+| `HIBANA_VIDEO_MAX_BYTES` | 64 MiB | An encoded video in a request |
+| Pixels | the checkpoint's video budget | 25,165,824 over the whole clip (at least 4,096) and 4,194,304 a frame, every frame of a clip one size. A longer clip is therefore made of smaller frames: a 1280 x 720 clip at the default 32 frames is resized to 640 x 1152, 720 tokens a pair (16 pairs, about 11,700 with the timestamps). `HIBANA_VISION_MAX_PIXELS` bounds images only |
+| Videos a request | 4 | Beside the 100 images; the prompt with its videos must fit the context |
+| Decode | 300 s | What `ffmpeg` and `ffprobe` may spend on one video; longer is a 400 naming it |
+
+The last two are module constants in `api/media.py` (`MAX_VIDEOS`, `FFMPEG_TIMEOUT`), as the 100 images a request are
+(`MAX_IMAGES`), not `EngineConfig` fields.
+
+**`ffmpeg` and `ffprobe`.** Video needs both on the host (`apt install ffmpeg`); nothing else does, and they are not a
+dependency of the project. Each video is written to a private file in the system's temporary directory for
+the call (an MP4 keeps its index where `ffmpeg` must seek to read it, which it cannot do from a pipe) and removed
+after, at most 64 MiB at a time. `hibana serve` does not check for them: without them every other request is served as before
+and a video is a 400 (`this server has no ffmpeg: videos are not served`), or a note inside a tool result.
+
+On one GB10 (Qwen4, `fast`), the time to the first token with a video against a text prompt of the same length (the
+median of three, after a cache flush): a 640 x 480 clip of 4 frame pairs (about 1,260 tokens) 0.42 s against 0.22 s;
+one of 8 pairs (about 2,490) 0.71 s against 0.40 s; a 20 s 640 x 480 one at 25 fps (500 frames, 32 sampled, 16 pairs,
+about 4,960) 1.42 s against 0.77 s. So a pair of 300 tokens costs about 40 ms over text, in decoding its frames and
+encoding them. Decode does not depend on the video: counting to eighty after an 8-pair video or after the text
+control, the same 287 tokens in 37-38 draft-and-verify rounds against 39-40, at 200-222 tokens a second against
+212-216. A later turn that sends the same video resumes from the cached prefix (1,286 of the 2,546 tokens of a
+second turn, with the video sent again).
+
+The 27B (`fast`, DFlash2 at 15 drafts) and Flash-Next (`fast`, its MTP head at 8) were read the same way, on the same
+clips, each with its own text control at the 8-pair length only: 27B 0.97 s against 0.69-0.75 s, Flash-Next 1.00-1.15 s
+against 0.70-0.71 s. Their shorter and longer clips (4 pairs 0.50-0.82 s and 0.61-0.63 s, 16 pairs 1.95 s and 3.01 s)
+have no text control. Decode: the 27B 128 tokens a second after the video against 109-133 after the text (33 rounds
+against 32), Flash-Next 145-176 against 177 (38-39 against 38). The cached second turn resumes from 1,216 tokens on
+both. In answer quality both read direction, colour order, two clips at once and the 500-frame clip; Flash-Next
+counted the 4 red and 8 total frames as Qwen4 does (blue 4 against Qwen4's 6), the 27B answered 3 red and 4 blue.
 
 ### Adaptive verification (DFlash2)
 
