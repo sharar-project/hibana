@@ -29,6 +29,7 @@ class Request(RequestState):
     rope: object = None  # engine/mrope.RopeLayout of `media` on an M-RoPE target, else None (rope position = index)
     state: State = State.QUEUED
     output_ids: list[int] = field(default_factory=list)
+    output_logprobs: list[float] = field(default_factory=list)  # one per output id when params.logprobs (sampler.token_logprobs)
     # resources
     prefill_pos: int = 0  # prompt tokens whose state/KV exist (cached + chunks done)
     replay_len: int = 0  # emitted outputs included in prefill after retraction
@@ -81,12 +82,16 @@ class Request(RequestState):
     def ttft(self) -> float:
         return self.t_first_token - self.t_arrival if self.t_first_token else float("nan")
 
-    def push(self, token: int) -> None:
+    def push(self, token: int, logprob: float | None = None) -> None:
         if self.finished:
             return
         if not self.output_ids:
             self.t_first_token = time.perf_counter()
             self.state = State.RUNNING
+        if self.params.logprobs:
+            if logprob is None:
+                raise ValueError("a request that reports logprobs was given a token without one")
+            self.output_logprobs.append(logprob)
         self.output_ids.append(token)
         if self.grammar is not None and not self.grammar.accept(token):
             self._finish("grammar")  # every path masks by the grammar, so this means a bug, not model output
