@@ -38,6 +38,7 @@ import torch
 
 from hibana.engine import graph_set
 from hibana.engine.accept import MAX_STOPS, accept_block
+from hibana.engine.sampler import request_logprobs
 from hibana.engine.rejection import gate_slots
 
 def enabled() -> bool:
@@ -274,12 +275,16 @@ class AcceptGraphs:
             ex.state.poison(reqs, exc)
         conf = spec._confidence_rows(reqs, batch.proposal.confidence)
         outputs = []
+        for row in packet:  # the drafts accepted, then the target's token, cut to the count the decision allowed
+            a, count = row[k + s], row[k + s + 1]
+            outputs.append((row[:a] + [row[k + a]])[:count])
+        # the verify graph's logits still hold this round's rows (the next replay overwrites them)
+        logprobs = request_logprobs(reqs, self.vg._st[size]["logits"], outputs, s)
         for i, r in enumerate(reqs):
             row = packet[i]
             y_l, z_l, a, count, flags = row[:k], row[k:k + s], row[k + s], row[k + s + 1], row[k + s + 2:]
-            emitted = (y_l[:a] + [z_l[a]])[:count]
+            emitted = outputs[i]
             assert len(emitted) == count and not r.finished
-            outputs.append(emitted)
             if r.trace_rounds is not None:
                 record = {"a": a, "y": y_l, "z": z_l, "c": z_l[a]}
                 used = sum(flags)
@@ -289,8 +294,8 @@ class AcceptGraphs:
                     record["p1"] = [round(c[0], 5) for c in conf[i]]
                     record["m"] = [round(c[1], 5) for c in conf[i]]
                 r.trace_rounds.append(record)
-            for tok in emitted:
-                r.push(int(tok))
+            for j, tok in enumerate(emitted):
+                r.push(int(tok), logprobs[i][j] if logprobs[i] else None)
             spec.proposed += k
             spec.accepted += a
             spec.emitted += count

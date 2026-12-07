@@ -37,7 +37,10 @@ scheduler, state manager, radix cache, verifier and proposer contracts do not ch
 
 ## Request state
 
-`Request` owns logical prompt/output history, RNG, stream cursor and lifecycle. Its `RequestState` base groups
+`Request` owns logical prompt/output history, RNG, stream cursor and lifecycle. With `SamplingParams.logprobs`, `output_logprobs`
+holds each output id's log-probability under the model's own law (temperature 1, before top-k and top-p) at the logits
+row that predicted it, whichever path emitted it (prefill, decode, a verify round). The FP8 activation scales are per
+forward, so the value moves slightly with the rows that shared it. Its `RequestState` base groups
 resource handles and `committed_len`. Only `StateManager` transfers request page/slot ownership or advances this
 processed prefix. Kernels may write supplied views on the executor's CUDA stream. Callers use pool allocation, free
 and `free_count`, never the private free lists.

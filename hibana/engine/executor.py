@@ -19,7 +19,7 @@ from hibana.engine.grammar import sample_masks
 from hibana.engine.media import Encoder, check as check_media, text_ids
 from hibana.engine.mrope import NO_IMAGES, RopeLayout
 from hibana.engine.sampling_rng import request_seed
-from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams
+from hibana.engine.sampler import InvalidRequest, Sampler, SamplingParams, request_logprobs
 from hibana.cache.kv_pool import KV_DTYPE, KvPool
 from hibana.cache.ledger import Ledger, after_plan_bytes
 from hibana.cache.radix import RadixCache
@@ -761,6 +761,7 @@ class Executor:
             done = [chunks[i][0] for i in finishing]
             tokens = self.sampler.sample(logits, [r.params for r in done], [r.generator for r in done],
                                          sample_masks(done, logits.shape[-1])).tolist()
+            logprobs = request_logprobs(done, logits, [[t] for t in tokens])
         for req, n_new in chunks:
             self._chunk_checkpoint(req, req.prefill_pos + n_new)
         if self.spec is not None:
@@ -779,8 +780,8 @@ class Executor:
         elapsed = time.perf_counter() - started
         for req, _ in chunks:
             req.prefill_seconds += elapsed
-        for i, tok in zip(finishing, tokens or []):
-            chunks[i][0].push(int(tok))
+        for j, (i, tok) in enumerate(zip(finishing, tokens or [])):
+            chunks[i][0].push(int(tok), logprobs[j][0] if logprobs[j] else None)
             if self.spec is not None:
                 self.spec.start(chunks[i][0], int(tok))
 
@@ -798,13 +799,14 @@ class Executor:
         if end == n:
             logits = self.model.logits(out["norm"][-1:])
             token = int(self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1])).item())
+            logprob = request_logprobs([req], logits, [[token]])[0]
             if self.spec is not None:
                 self.spec.start(req, token)
         if self.timing:
             torch.cuda.synchronize()
         req.prefill_seconds += time.perf_counter() - started
         if token is not None:
-            req.push(token)
+            req.push(token, logprob[0] if logprob else None)
         return token
 
     def warmup(self, log=None) -> None:
@@ -930,15 +932,16 @@ class Executor:
             logits = self.model.logits(out["norm"])
         next_tokens = self.sampler.sample(logits, [r.params for r in reqs], [r.generator for r in reqs],
                                           sample_masks(reqs, logits.shape[-1])).tolist()
+        logprobs = request_logprobs(reqs, logits, [[t] for t in next_tokens])
         if self.spec is not None and self.spec.proposer.requirements.capabilities.batched_commit:
             pending = [[r.output_ids[-1]] for r in reqs]
             for r in reqs:
                 self.state.commit(r, 1)
             layers = {lid: value.unsqueeze(1) for lid, value in out.get("features", {}).items()}
             self.spec.proposer.accepted_batch(reqs, pending, VerifiedFeatures(norm=out["norm"].unsqueeze(1), layers=layers or None))
-            for r, tok in zip(reqs, next_tokens):
+            for r, tok, lp in zip(reqs, next_tokens, logprobs):
                 self.spec.start(r, int(tok))
-                r.push(int(tok))
+                r.push(int(tok), lp[0] if lp else None)
             return next_tokens
         for i, (r, tok) in enumerate(zip(reqs, next_tokens)):
             pending = r.output_ids[-1]
@@ -949,7 +952,7 @@ class Executor:
                     rows["features"] = {lid: value[i:i + 1] for lid, value in out["features"].items()}
                 self.spec.ingest_prefill(r, [pending], r.committed_len - 1, rows)
                 self.spec.start(r, int(tok))
-            r.push(int(tok))
+            r.push(int(tok), logprobs[i][0] if logprobs[i] else None)
         return next_tokens
 
     # ---- convenience ----

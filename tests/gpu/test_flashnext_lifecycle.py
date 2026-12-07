@@ -181,3 +181,41 @@ def test_a_prompt_backed_up_once_prefilled_restores_the_kv_it_had_at_the_finish(
     assert all(torch.equal(a, b) for a, b in zip(stored_rows(ex, m.pages), at_finish, strict=True))
     ex.flush_cache()
     assert free(ex) == before
+
+
+@pytest.mark.parametrize("graphs, batch, device_accept, law", [(True, 1, False, "greedy"), (True, 4, True, "greedy"),
+                                                               (False, 4, False, "full"), (True, 4, False, "full"),
+                                                               (True, 4, True, "top_k"), (True, 6, True, "full")])
+def test_reported_logprobs_are_the_model_law_at_the_predicting_row(runtime, graphs, batch, device_accept, law):
+    """Each emitted token's logprob (the prefill's first token, plain decode and speculative rounds on the host, packed
+    and device acceptance paths) is log softmax of the logits row that predicted it: a stand-alone prefill of prompt +
+    output rescores them. The rescoring is not exact: the FP8 activation scales are per call, so a row's logits move with
+    the rows it shares a forward with (a few tenths of a nat on uncertain tokens). A shifted or another request's row
+    would put the typical token nats away."""
+    ex, tok = runtime
+    spec = ex.spec
+    vg, dg, da = spec.verify_graphs, spec.proposer.graphs, spec.device_accept
+    spec.device_accept = device_accept
+    ex.use_graphs = graphs
+    if not graphs:
+        spec.verify_graphs, spec.proposer.graphs = None, None
+    params = {"greedy": dict(temperature=0.0), "top_k": dict(temperature=1.0, seed=3),
+              "full": dict(temperature=1.0, top_k=0, top_p=1.0, seed=3)}[law]
+    try:
+        ex.flush_cache()
+        reqs = ex.generate_batch([(chat(tok, p), SamplingParams(max_new_tokens=40, logprobs=True, **params)) for p in PROMPTS[:batch]])
+    finally:
+        spec.verify_graphs, spec.proposer.graphs, spec.device_accept = vg, dg, da
+        ex.use_graphs = True
+    gaps = []
+    for r in reqs:
+        assert len(r.output_logprobs) == len(r.output_ids) > 1
+        ids = torch.tensor(r.prompt_ids + r.output_ids[:-1], device=ex.device)
+        with torch.inference_mode():
+            norm = ex.model.prefill(ids)["norm"][len(r.prompt_ids) - 1:]
+            ref = torch.log_softmax(ex.model.logits(norm).float(), -1).gather(1, torch.tensor(r.output_ids, device=ex.device)[:, None])
+        gaps.append((torch.tensor(r.output_logprobs, device=ex.device) - ref.squeeze(1)).abs())
+    gaps = torch.cat(gaps)
+    print(f"{law} graphs={graphs} batch={batch} device_accept={device_accept}: |gap| median {gaps.median().item():.4f} "
+          f"mean {gaps.mean().item():.4f} max {gaps.max().item():.4f}")
+    assert gaps.median() < 0.05 and gaps.mean() < 0.5
