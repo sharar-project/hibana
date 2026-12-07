@@ -199,6 +199,21 @@ class FlashNext:
         yield "mixer.up", self.mixer.up
         yield "lm_head", self.lm_head
 
+    # The projections an adapter may update: every call of these goes through `TrunkLinear.__call__` (or adds the
+    # adapter where a 3-bit path skips it); the hyper-connection mixers' wide prefill reads their matrices directly.
+    ADAPTER_TARGETS = ("mixer.qkv", "mixer.o", "mixer.in_qkv", "mixer.in_z", "mixer.out", "mlp.shared_gate_up", "mlp.shared_down")
+
+    def attach_adapters(self, adapters: dict) -> None:
+        """Low-rank updates (`linear.Adapter`, whole-matrix shapes) on trunk projections by `linears()` name, among
+        ADAPTER_TARGETS; None removes one. Attach before the executor captures its graphs, which then read each
+        projection's `adapter` tensors: update those in place afterwards (under tensor parallelism they are this
+        rank's parts, not the tensors passed)."""
+        linears = dict(self.linears())
+        for name, adapter in adapters.items():
+            if name not in linears or name.split(".", 2)[-1] not in self.ADAPTER_TARGETS:
+                raise ValueError(f"{name!r} is not a projection an adapter may update ({', '.join(self.ADAPTER_TARGETS)})")
+            linears[name].attach(adapter)
+
     def attach_calibrated(self, calibrated, log=print) -> str:
         """Calibrated 3-bit decode copies (hibana/weights/flashnext_w3_calibrate.py) over the FP8 trunk, by `linears()` name;
         calls of at most 64 rows then read them (`TrunkLinear.__call__`), prefill keeps the FP8 weights. The routed

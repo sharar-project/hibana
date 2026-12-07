@@ -59,6 +59,10 @@ class FlashNextGdn(GatedDeltaNet):
             xq, xs = w3.quant_groups(flat)
             mixed_qkv = w3.w3_linear(xq, self.in_qkv.w3, xs).reshape(*x.shape[:-1], self.in_qkv.out_features)
             z = w3.w3_linear(xq, self.in_z.w3, xs).reshape(*x.shape[:-1], self.in_z.out_features)
+            if self.in_qkv.adapter is not None:
+                mixed_qkv = mixed_qkv + self.in_qkv.adapter(x)
+            if self.in_z.adapter is not None:
+                z = z + self.in_z.adapter(x)
         else:
             mixed_qkv = self.in_qkv(x)
             z = self.in_z(x)
@@ -69,7 +73,8 @@ class FlashNextGdn(GatedDeltaNet):
         """The window kernel's epilogue: the gated RMS norm with this model's gate, then the input quantization of the out
         projection's 3-bit copy when this call uses it (E4M3 per 32-group, `w3.quant_groups`), else BF16."""
         z = z.reshape(-1, self.value_dim)
-        groups = self.out.scale is not None and self.out._uses_w3(z.shape[0])
+        # an adapter reads the BF16 input, which the grouped quantization would not leave
+        groups = self.out.scale is not None and self.out._uses_w3(z.shape[0]) and self.out.adapter is None
         return (z, self.norm_weight, self.eps, "groups" if groups else None, self.gate_activation)
 
     def _window_out(self, out, z, t, *, verify=False):

@@ -153,6 +153,17 @@ draft and feedback graphs, device-resident acceptance, and retained features thr
   3-bit copy the verify reads too. A DFlash2 round is about 85% verification at one request (a draft is 4.4 ms of
   38.5), so a cheaper draft head would gain under 1%.
 
+## Adapters
+
+`FlashNext.attach_adapters` adds low-rank updates (`linear.Adapter`: y += scale * (x a^T) b^T in BF16, on the
+projection's input after its activation) to the attention and GDN projections and the shared expert
+(`FlashNext.ADAPTER_TARGETS`), by `linears()` name, for Flash-Next and Qwen4. Every call adds them: prefill, decode
+and verify, eager and in CUDA graphs, and the 3-bit paths that skip `TrunkLinear.__call__` (the GDN input projections
+add theirs; the GDN output projection then takes its BF16 input instead of the grouped E4M3 one). Graphs captured after
+attaching read the adapter tensors, so their owner updates them in place. The hyper-connection mixers take none: their
+wide prefill kernels read the matrices directly. `tests/gpu/test_flashnext_adapters.py` checks the emitted tokens'
+logprobs against the merged weights.
+
 ## Tools
 
 The Flash-Next profilers (`profiling/flashnext_*.py`: a speculative round, one draft step, the 3-bit against the NVFP4
