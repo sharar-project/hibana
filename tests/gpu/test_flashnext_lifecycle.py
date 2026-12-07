@@ -189,9 +189,9 @@ def test_a_prompt_backed_up_once_prefilled_restores_the_kv_it_had_at_the_finish(
 def test_reported_logprobs_are_the_model_law_at_the_predicting_row(runtime, graphs, batch, device_accept, law):
     """Each emitted token's logprob (the prefill's first token, plain decode and speculative rounds on the host, packed
     and device acceptance paths) is log softmax of the logits row that predicted it: a stand-alone prefill of prompt +
-    output rescores them. The rescoring is not exact: the FP8 activation scales are per call, so a row's logits move with
-    the rows it shares a forward with (a few tenths of a nat on uncertain tokens). A shifted or another request's row
-    would put the typical token nats away."""
+    output rescores them. The rescoring is not exact: it is another forward, whose GEMMs see other row counts, and the
+    model amplifies that (a few tenths of a nat on uncertain tokens). A shifted or another request's row would put the
+    typical token nats away."""
     ex, tok = runtime
     spec = ex.spec
     vg, dg, da = spec.verify_graphs, spec.proposer.graphs, spec.device_accept
