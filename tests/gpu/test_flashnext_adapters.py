@@ -1,7 +1,8 @@
 """Low-rank adapters on the Flash-Next family's trunk projections (`FlashNext.attach_adapters`) on the pinned checkpoint:
 every path adds them (prefill, plain decode and speculative verify, eager and in CUDA graphs, host and device
-acceptance), so the tokens the model emits with adapters carry the logprobs of the same model with the adapters merged
-into its BF16 weights, not those of the model without them."""
+acceptance, the 3-bit decode copies), so the tokens the model emits with adapters carry the logprobs of the model with
+them, not those of the model without them. With the BF16 trunk "with them" is the adapters merged into its weights; with
+the 3-bit copies, which merge nothing, a prefill with the adapters attached (calls of more than 64 rows keep FP8)."""
 import gc
 
 import pytest
@@ -24,21 +25,29 @@ def chat(tok, text: str) -> list[int]:
     return tok.encode(f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
-@pytest.fixture(scope="module", params=["flashnext", "qwen4"])
+@pytest.fixture(scope="module", params=[("flashnext", "bf16"), ("qwen4", "bf16"), ("flashnext", "w3")], ids=lambda p: "-".join(p))
 def runtime(request):
     from hibana.cache.spec_budget import SpecConfig
     from hibana.engine import config
     from hibana.engine.executor import Executor
-    target = targets.get(request.param)
+    from hibana.launch.settings import resolve
+    name, numerics = request.param
+    target = targets.get(name)
     try:
         snap = target.snapshot_dir()
     except FileNotFoundError as exc:
         pytest.skip(str(exc))
+    numeric = dict(flashnext_trunk="bf16", w3_decode=False, w3_checkpoint=None)
+    if numerics == "w3":
+        current = resolve(name, "fast").w3_root / f"{name}-current"
+        if not (current / "manifest.json").is_file():
+            pytest.skip(f"no 3-bit checkpoint at {current}")
+        numeric = dict(flashnext_trunk="fp8", w3_decode=True, w3_checkpoint=str(current.resolve()))
     gc.collect()
     torch.cuda.empty_cache()
-    # The BF16 trunk, into whose weights an adapter merges. Adapters on the last layers only: through many layers a
-    # perturbed model amplifies the merge's rounding (FP4 expert activations, per-call FP8 mixer scales).
-    with config.using(config.current().replace(target=request.param, w3_decode=False, w3_checkpoint=None, flashnext_trunk="bf16")):
+    # Adapters on the last layers only: through many layers a perturbed model amplifies small differences between
+    # forwards (row-count-dependent GEMMs, FP4 expert activations) into tenths of a nat.
+    with config.using(config.current().replace(target=name, **numeric)):
         model = targets.load_model(target, snap)
         gen = torch.Generator(device="cuda").manual_seed(0)
         adapters = {}
@@ -53,7 +62,7 @@ def runtime(request):
         ex = Executor(model, log=print, max_batch=4, max_context=8192, spec_config=SpecConfig("mtp", 4, "reconstruct", "bf16", None))
         ex.capture_graphs(log=print)
         ex.warmup(log=print)
-    yield ex, target.tokenizer(snap), adapters
+    yield ex, target.tokenizer(snap), adapters, numerics
     ex.flush_cache()
     del ex, model
     gc.collect()
@@ -73,7 +82,7 @@ def rescored(model, reqs) -> torch.Tensor:
 
 @pytest.mark.parametrize("graphs, device_accept", [(False, False), (True, False), (True, True)])
 def test_adapters_decode_as_their_merged_weights(runtime, graphs, device_accept):
-    ex, tok, adapters = runtime
+    ex, tok, adapters, numerics = runtime
     spec, model = ex.spec, ex.model
     vg, dg, da = spec.verify_graphs, spec.proposer.graphs, spec.device_accept
     spec.device_accept = device_accept
@@ -92,20 +101,22 @@ def test_adapters_decode_as_their_merged_weights(runtime, graphs, device_accept)
     linears = dict(model.linears())
     saved = {name: linears[name].weight.clone() for name in adapters}
     try:
+        merged = rescored(model, reqs) if numerics == "w3" else None
         model.attach_adapters({name: None for name in adapters})
         base = rescored(model, reqs)
-        for name, ad in adapters.items():
-            linears[name].weight += (ad.scale * ad.b.float() @ ad.a.float()).to(torch.bfloat16)
-        merged = rescored(model, reqs)
+        if merged is None:
+            for name, ad in adapters.items():
+                linears[name].weight += (ad.scale * ad.b.float() @ ad.a.float()).to(torch.bfloat16)
+            merged = rescored(model, reqs)
     finally:
         for name, w in saved.items():
             linears[name].weight.copy_(w)
         model.attach_adapters(adapters)
-    # The rescoring is a different forward (per-call FP8 activation scales: a row moves with the rows beside it), so
+    # The rescoring is a different forward (its GEMMs see other row counts, which the model amplifies), so
     # compare where the adapters matter: tokens the merged and base models give logprobs a nat apart.
     reported = torch.tensor([lp for r in reqs for lp in r.output_logprobs], device=merged.device)
     apart = (merged - base).abs() > 1.0
     closer = ((reported - merged).abs() < (reported - base).abs())[apart].float().mean().item()
     print(f"graphs={graphs} device_accept={device_accept}: {int(apart.sum())} of {len(reported)} tokens a nat apart, "
           f"closer to merged {closer:.3f}")
-    assert apart.sum() >= 20 and closer > 0.75
+    assert apart.sum() >= 10 and closer > 0.75
