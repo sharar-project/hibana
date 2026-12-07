@@ -66,10 +66,11 @@ def load_nvfp4_experts(w, prefix: str, experts: int, device, rows=None, cols=Non
 
 
 class MoeLayer:
-    def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None):
+    def __init__(self, w, prefix: str, device: torch.device, target, linear_cls, precision: str, w3=None, index: int = -1):
         """`w3`: this layer's 3-bit experts (kernels/w3_moe.W3Experts, from the W3 checkpoint); the NVFP4 experts are
-        then not read at all."""
+        then not read at all. `index`: the decoder layer's, under which `ForwardContext.routing` records its experts."""
         self.device = device
+        self.index = index
         self.experts, self.topk, self.hidden = target.num_experts, target.experts_per_token, target.hidden_size
         self.inter = target.moe_intermediate_size
         self.router = w.get(f"{prefix}.gate.weight").to(device).contiguous()  # [E, H] bf16
@@ -177,6 +178,8 @@ class MoeLayer:
     def __call__(self, x: torch.Tensor, ctx) -> torch.Tensor:
         x = x.contiguous()
         ids, weights = self.route(x, ctx)
+        if getattr(ctx, "routing", None) is not None:
+            ctx.routing[self.index] = ids
         from hibana.kernels.flashnext_fused import ACT_SILU_MUL, moe_combine, moe_combine_pairs
         if self.w3 is not None:
             # the 3-bit experts' per-pair outputs, summed by the combine itself: the same bits without the routed sum's round trip

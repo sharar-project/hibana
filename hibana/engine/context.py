@@ -94,6 +94,9 @@ class ForwardContext:
     # The model's own side inputs for this forward (its `forward_extras()`; e.g. Flash-Next's PLE rows and
     # sparse-attention bookkeeping, model/flashnext/extras.py). None for a model without any.
     extras: object = None
+    # When a dict, each Flash-Next-family MoE layer of an eager forward records the experts its rows were routed to (int32
+    # [rows, k]) under its layer index: what a trainer recomputes the layer with. Graph replays record nothing.
+    routing: dict | None = None
 
     @property
     def query_start_loc(self) -> torch.Tensor:
