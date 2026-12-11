@@ -116,11 +116,12 @@ engine.
 
 ## Images
 
-Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both; `/get_server_info`
-reports `vision`). A chat message's content can then hold images: OpenAI `image_url` parts (or `input_image`) with a
-`data:` URL, and on Messages `image` blocks with a base64 source, in user turns and in `tool_result` content (an agent's
-screenshot is read, not replaced by a note). The server fetches nothing. Images decode as vLLM decodes them, pixel for
-pixel: Pillow's raster formats on vLLM's allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
+Nemotron Super and Bolt serve their checkpoints' vision encoder (`HIBANA_VISION`, on for both), and the 27B and
+Flash-Next theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
+base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
+server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
+allowlist (PNG, JPEG, WebP, GIF's first frame, BMP, TIFF, AVIF and others; not
 EPS or WMF), upright by their EXIF orientation, transparency composited over white. A 400 names the image that cannot be
 read: an `http(s)` URL, data that is not one of those formats or does not decode, more than 32 MiB encoded or 64
 megapixels, an image so narrow that its short side gets no patch (beyond about 13,000 : 1), or more than 100 images in a request. In a
@@ -141,15 +142,17 @@ are not served (`input_audio`, `file`, `video_url` and Messages `document` block
 result).
 
 The 27B and Flash-Next serve their checkpoints' vision tower with `HIBANA_VISION=1` (off by default; 0.86 GiB of BF16
-weights). An image is resized to multiples of 32 pixels between 65,536 pixels and `HIBANA_VISION_MAX_PIXELS` (default
-16,777,216, the checkpoints' own) as their processor does, and costs one prompt token per 32 x 32 pixels, plus
+weights), and Qwen4 its own tower under the same protocol ([Qwen4](qwen4.md#images)).
+An image is resized to multiples of 32 pixels between 65,536 pixels and `HIBANA_VISION_MAX_PIXELS` (default
+16,777,216, the checkpoints' own) as their processors do, and costs one prompt token per 32 x 32 pixels, plus
 `<|vision_start|>` and `<|vision_end|>`: 64 for a small image, about 2,040 for 1920 x 1080, at most 16,384. The
 template writes `<|vision_start|><|image_pad|><|vision_end|>` for each image part; those strings in a request's own text
 are read as text. Image tokens rotate by their row and column (the checkpoints' M-RoPE), so the text after an image
 continues from its larger side, not its token count; the positions follow from the images' content, so cached prefixes
 and the SSD tier resume them unchanged. An image must be followed by at least 4 prompt tokens (every template's turn
-end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10; a lower
-`HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no cached prefix crosses a change).
+end is). The encode takes 0.09 s for 1,024 tokens, 0.76 s for 4,096 and 9.0 s for 16,384 on one GB10 (Qwen4's
+tower: 0.10, 0.81 and 9.3 s); a lower `HIBANA_VISION_MAX_PIXELS` bounds it (and is part of each image's identity, so no
+cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning
 parser does, everything is then content.
