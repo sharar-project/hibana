@@ -269,8 +269,29 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     @app.post("/v1/tokenize")
     @app.post("/tokenize")
     async def tokenize(body: dict):
-        text = body.get("prompt") if body.get("prompt") is not None else body.get("text", "")
-        ids = tok.encode(text)
+        """vLLM's two forms: `prompt` (or SGLang's `text`, llama.cpp's `content`) is encoded as is; `messages` is
+        rendered with the chat template first, as /v1/chat/completions would (vLLM adds the generation prompt by
+        default too). A body with neither is a 400, not a count of 0 for an empty string."""
+        if body.get("messages") is not None:
+            messages = body["messages"]
+            if not isinstance(messages, list) or not messages:
+                raise InvalidRequest("messages must be a non-empty list")
+            kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
+            if body.get("add_generation_prompt") is not None:
+                if not isinstance(body["add_generation_prompt"], bool):
+                    raise InvalidRequest("add_generation_prompt must be a boolean")
+                kwargs["add_generation_prompt"] = body["add_generation_prompt"]
+            tools = None if body.get("tool_choice") == "none" else body.get("tools")  # as /v1/chat/completions renders
+            try:
+                ids, _, _, _ = await _chat_prompt(_text_only(messages, images=vision is not None), tools,
+                                                  thinking, kwargs, boundary=False, decode=False)
+            except TemplateError as exc:
+                raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
+        else:
+            text = next((body[k] for k in ("prompt", "text", "content") if body.get(k) is not None), None)
+            if not isinstance(text, str):
+                raise InvalidRequest("tokenize needs a string `prompt` (or `text`, `content`) or a `messages` list")
+            ids = tok.encode(text)
         return {"tokens": ids, "count": len(ids), "max_model_len": describe.get("context_length", targets.DEFAULT_TARGET.context_length)}
 
     # ---- /generate (SGLang style) ----
