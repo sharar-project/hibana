@@ -311,3 +311,23 @@ def test_a_template_with_its_own_effort_levels_reads_the_template_kwargs_effort_
     assert kwargs(reasoning_effort="high", enable_thinking=False) == ({}, False)
     # the other templates keep chat_template_kwargs' reasoning_effort as sent
     assert _template_kwargs({"chat_template_kwargs": {"reasoning_effort": "off"}}) == ({"reasoning_effort": "off"}, True)
+
+
+def test_tokenize_counts_every_body_form_and_refuses_an_empty_one():
+    """vLLM's `prompt` and `messages` forms, SGLang's `text`, llama.cpp's `content` (#40: a `messages` body counted 0)."""
+    async def scenario():
+        tok = SimpleNamespace(encode=Mock(side_effect=lambda text: list(range(len(text.split())))))
+        template = SimpleNamespace(render=Mock(return_value='<|im_start|>user hi there<|im_end|> <|im_start|>assistant'))
+        app = create_app(SimpleNamespace(), tok, template, {'context_length': 1000})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            for key in ('prompt', 'text', 'content'):
+                response = await client.post('/tokenize', json={key: 'one two three'})
+                assert response.json() == {'tokens': [0, 1, 2], 'count': 3, 'max_model_len': 1000}, key
+            body = {'model': 'm', 'messages': [{'role': 'user', 'content': 'hi there'}], 'add_generation_prompt': False}
+            response = await client.post('/v1/tokenize', json=body)
+            assert response.status_code == 200 and response.json()['count'] == 4
+            assert template.render.call_args.kwargs['add_generation_prompt'] is False
+            for bad in ({}, {'model': 'm'}, {'messages': []}, {'prompt': [1, 2]}):
+                response = await client.post('/tokenize', json=bad)
+                assert response.status_code == 400 and response.json()['error']['type'] == 'invalid_request_error', bad
+    asyncio.run(scenario())
