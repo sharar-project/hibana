@@ -327,7 +327,9 @@ def test_tokenize_counts_every_body_form_and_refuses_an_empty_one():
             response = await client.post('/v1/tokenize', json=body)
             assert response.status_code == 200 and response.json()['count'] == 4
             assert template.render.call_args.kwargs['add_generation_prompt'] is False
-            for bad in ({}, {'model': 'm'}, {'messages': []}, {'prompt': [1, 2]}):
+            await client.post('/tokenize', json={**body, 'tools': [{'type': 'function'}], 'tool_choice': 'none'})
+            assert template.render.call_args.kwargs['tools'] is None  # chat renders no tools for tool_choice none
+            for bad in ({}, {'model': 'm'}, {'messages': []}, {'prompt': [1, 2]}, {**body, 'add_generation_prompt': 'false'}):
                 response = await client.post('/tokenize', json=bad)
                 assert response.status_code == 400 and response.json()['error']['type'] == 'invalid_request_error', bad
     asyncio.run(scenario())

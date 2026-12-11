@@ -278,9 +278,12 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                 raise InvalidRequest("messages must be a non-empty list")
             kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
             if body.get("add_generation_prompt") is not None:
-                kwargs["add_generation_prompt"] = bool(body["add_generation_prompt"])
+                if not isinstance(body["add_generation_prompt"], bool):
+                    raise InvalidRequest("add_generation_prompt must be a boolean")
+                kwargs["add_generation_prompt"] = body["add_generation_prompt"]
+            tools = None if body.get("tool_choice") == "none" else body.get("tools")  # as /v1/chat/completions renders
             try:
-                ids, _, _, _ = await _chat_prompt(_text_only(messages, images=vision is not None), body.get("tools"),
+                ids, _, _, _ = await _chat_prompt(_text_only(messages, images=vision is not None), tools,
                                                   thinking, kwargs, boundary=False, decode=False)
             except TemplateError as exc:
                 raise InvalidRequest(f"the conversation cannot be rendered: {exc}")
