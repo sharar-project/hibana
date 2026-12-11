@@ -40,6 +40,75 @@ def test_gate_mean_and_inject(t):
     _close(fk.inject_combine(hyper, block, inj, HC, H), ref.to(torch.bfloat16))
 
 
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+@pytest.mark.parametrize("rows", [1, 4, 5, 10, 16])
+def test_cuda_hyper_mix_matches_unquantized_activation_reference(hidden, rank, rows):
+    from hibana.kernels.hyper_mix_cuda import hyper_mix_fp8_cuda
+
+    g = torch.Generator(device="cuda").manual_seed(hidden + rank + rows)
+    x = torch.randn(rows, HC * hidden, device="cuda", dtype=torch.bfloat16, generator=g)
+    w_down = torch.randn(rank, HC * hidden, device="cuda", generator=g).to(torch.float8_e4m3fn)
+    w_up = torch.randn(HC * hidden, rank, device="cuda", generator=g).to(torch.float8_e4m3fn)
+    s_down = torch.full((), (HC * hidden) ** -0.5, device="cuda")
+    s_up = torch.full((), rank ** -0.5, device="cuda")
+
+    down = F.silu((x.float() @ w_down.float().T) * s_down)
+    if rows > 4:
+        down = down.bfloat16().float()
+    up = (down @ w_up.float().T) * s_up
+    expected = (up.sigmoid() * x.float()).reshape(rows, HC, hidden).mean(dim=1)
+    _close(hyper_mix_fp8_cuda(x, w_down, s_down, w_up, s_up, hidden), expected)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 10, 16])
+def test_qwen4_routed_moe_matches_cutlass(rows):
+    from flashinfer.fused_moe import cutlass_fused_moe
+    from hibana.kernels.qwen4_moe import qwen4_routed_moe
+    from hibana.model.flashnext.moe import swizzle_block_scales_batched
+
+    dev = torch.device("cuda")
+    E, H, I, topk = 256, 2048, 512, 8
+    g = torch.Generator(device=dev).manual_seed(100 + rows)
+    x = torch.randn(rows, H, device=dev, dtype=torch.bfloat16, generator=g) * 0.5
+    w13 = torch.randint(0, 256, (E, 2 * I, H // 2), device=dev, dtype=torch.uint8, generator=g)
+    s13 = swizzle_block_scales_batched((torch.rand(E, 2 * I, H // 16, device=dev, generator=g) * 2.0 + 0.1).to(torch.float8_e4m3fn))
+    w2 = torch.randint(0, 256, (E, H, I // 2), device=dev, dtype=torch.uint8, generator=g)
+    s2 = swizzle_block_scales_batched((torch.rand(E, H, I // 16, device=dev, generator=g) * 2.0 + 0.1).to(torch.float8_e4m3fn))
+    g1 = torch.full((E,), 1e-3, device=dev, dtype=torch.float32)
+    g2 = torch.full((E,), 1e-3, device=dev, dtype=torch.float32)
+    gs1 = torch.tensor(20.0, device=dev, dtype=torch.float32)
+    gs2 = torch.tensor(20.0, device=dev, dtype=torch.float32)
+    ids = torch.stack([torch.randperm(24, device=dev, dtype=torch.int32, generator=g)[:topk] for _ in range(rows)])
+    wts = torch.softmax(torch.randn(rows, topk, device=dev, generator=g), dim=-1).float()
+    wts[:, 4:] = 0.0
+    ref = cutlass_fused_moe(
+        input=x, token_selected_experts=ids, token_final_scales=wts,
+        fc1_expert_weights=w13.view(torch.long), fc2_expert_weights=w2.view(torch.long),
+        output_dtype=torch.bfloat16, quant_scales=[gs1, s13, g1, gs2, s2, g2],
+        tune_max_num_tokens=max(1, 1 << (rows - 1).bit_length()),
+    )[0]
+    got = qwen4_routed_moe(x, ids, wts, w13, s13, w2, s2, g1, g2, gs1, gs2)
+    cos = F.cosine_similarity(ref.float().flatten(), got.float().flatten(), dim=0).item()
+    assert cos > 0.998, f"cosine {cos} below 0.998"
+
+
+@pytest.mark.parametrize("rows", [1, 4, 8, 10, 16])
+@pytest.mark.parametrize("n,k", [(2048, 512), (4096, 2048)])
+def test_nvfp4_w4a16_tc_matches_bf16_reference(rows, n, k):
+    from hibana.kernels.nvfp4_tc import nvfp4_w4a16_tc, pack_weight_mma
+
+    g = torch.Generator(device="cuda").manual_seed(rows * 31 + n + k)
+    x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16, generator=g)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
+    gs_w = (2688.0 / w.float().abs().amax().clamp_min(1e-12)).reshape(1)
+    _, _, w_pack, sf_pack = pack_weight_mma(w, gs_w)
+    got = nvfp4_w4a16_tc(x, w_pack, sf_pack, (1.0 / gs_w).reshape(1), n)
+    ref = x.float() @ w.float().T
+    cos = F.cosine_similarity(got.float().flatten(), ref.flatten(), dim=0).item()
+    assert cos > 0.994, f"cosine {cos} below 0.994"
+
+
+
 @pytest.mark.parametrize("shape", [(1, 2560), (4, 6144), (3, 640)])
 def test_quant_small_matches_draft_quant(shape):
     from hibana.kernels.draft_fp8 import quant_dynamic

@@ -58,8 +58,8 @@ class DecoderLayer:
         self.index, self.kind = index, kind
         hc, hidden, eps = target.hc_count, target.hidden_size, target.rms_norm_eps
         self.ple = PleLayer(w, snap, f"{p}.ple", device, target, TrunkLinear, precision) if (index + 1) in target.ple_layer_ids else None
-        self.attn_hc = HyperConnection.load(w, f"{p}.attn_hyper_connection", hc, hidden, eps, device)
-        self.mlp_hc = HyperConnection.load(w, f"{p}.mlp_hyper_connection", hc, hidden, eps, device)
+        self.attn_hc = HyperConnection.load(w, f"{p}.attn_hyper_connection", hc, hidden, eps, device, precision=precision)
+        self.mlp_hc = HyperConnection.load(w, f"{p}.mlp_hyper_connection", hc, hidden, eps, device, precision=precision)
         if kind == "full_attention":
             self.mixer = FlashNextAttention(w, f"{p}.self_attn", index, device, rope, ragged, target, precision)
         else:
@@ -109,7 +109,17 @@ class FlashNext:
         # MTP draft head is replicated and builds from the whole geometry.
         self.full_target = target
         self._extras = None
-        self.precision = precision or current().flashnext_trunk  # bf16 | fp8
+        self.precision = precision or current().flashnext_trunk  # bf16 | fp8 | nvfp4
+        mix_rows = current().hyper_mix_cuda
+        # Prefixes produced with these kernels use different arithmetic from the reference chain.
+        identity = {"hyper_mix_cuda": mix_rows} if mix_rows else {}
+        if current().trunk_tc_rows:
+            identity["trunk_tc_rows"] = current().trunk_tc_rows
+        if current().flashnext_experts == "cuda":
+            identity["flashnext_experts"] = "cuda"
+        if self.precision == "nvfp4":
+            identity["flashnext_trunk"] = "nvfp4"
+        self.arithmetic_identity = identity or None
         # The calibrated 3-bit copies (HIBANA_W3_DECODE with HIBANA_W3_CHECKPOINT). When the checkpoint carries the
         # routed experts and HIBANA_FLASHNEXT_EXPERTS is not nvfp4, those are the only expert copy: the NVFP4
         # experts are never read. Under tensor parallelism each rank holds half of them, whole (expert parallel).
@@ -119,7 +129,7 @@ class FlashNext:
                 raise ValueError("Flash-Next's 3-bit copies are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT")
             from hibana.weights.w3_checkpoint import CalibratedWeights
             calibrated = CalibratedWeights(current().w3_checkpoint, revision=target.model_revision)
-        expert_layers = calibrated.expert_layers() if calibrated and current().flashnext_experts != "nvfp4" else set()
+        expert_layers = calibrated.expert_layers() if calibrated and current().flashnext_experts == "w3" else set()
         if expert_layers and expert_layers != set(range(target.num_layers)):
             raise ValueError(f"the W3 checkpoint carries routed experts for {len(expert_layers)} of {target.num_layers} layers")
         vision = current().vision
@@ -165,10 +175,12 @@ class FlashNext:
         if log and expert_layers:
             log(f"  experts: 3-bit from {current().w3_checkpoint} ({sum(layer.moe.expert_bytes for layer in self.layers) / 2**30:.1f} GiB)")
         self.mixer = HyperConnection.load(w, f"{PREFIX}.hyper_connection_mixer", target.hc_count, target.hidden_size, target.rms_norm_eps, self.device,
-                                          combine=False)
+                                          combine=False, precision=self.precision)
         # Vocabulary-parallel: each rank scores its rows of the vocabulary and `logits` gathers them.
-        self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, self.precision,
-                                        ColumnParallel((div_even(target.vocab_size, tp.size),)))
+        head_precision = self.precision
+        self.lm_head = TrunkLinear.load(w, ["lm_head.weight"], self.device, head_precision,
+                                        ColumnParallel((div_even(target.vocab_size, tp.size),)),
+                                        keep_fp8=(head_precision == "nvfp4"))
         self.vision = tower.load(w, self.device, cfg, current().vision_max_pixels, log) if vision else None
         w.close()
         torch.cuda.synchronize()
@@ -230,13 +242,17 @@ class FlashNext:
         """Calibrated 3-bit decode copies (hibana/weights/flashnext_w3_calibrate.py) over the FP8 trunk, by `linears()` name;
         calls of at most 64 rows then read them (`TrunkLinear.__call__`), prefill keeps the FP8 weights. The routed
         experts' entries (`layers.N.experts.*`) were loaded with the layers, or skipped."""
-        if self.precision != "fp8":
-            raise ValueError("calibrated 3-bit trunk copies go over the FP8 trunk (HIBANA_FLASHNEXT_TRUNK=fp8)")
         if isinstance(calibrated, (str, Path)):
             from hibana.weights.w3_checkpoint import CalibratedWeights
             calibrated = CalibratedWeights(calibrated, revision=self.full_target.model_revision)
-        linears = dict(self.linears())
         names = [name for name in calibrated.weights if ".experts." not in name]
+        if not names:
+            if log:
+                log(f"  w3: experts-only checkpoint from {calibrated.directory}")
+            return calibrated.identity
+        if self.precision != "fp8":
+            raise ValueError("calibrated 3-bit trunk copies go over the FP8 trunk (HIBANA_FLASHNEXT_TRUNK=fp8)")
+        linears = dict(self.linears())
         missing = sorted(set(names) - set(linears))
         if missing:
             raise ValueError(f"calibrated names not in this model: {missing[:4]}")

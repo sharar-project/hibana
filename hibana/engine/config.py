@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -106,10 +107,12 @@ class EngineConfig:
     ssm_state: str = "fp32"                   # HIBANA_SSM_STATE: fp32 | int8, int4 (per-window, lossy) | fp16_sr (Mamba-2); cache/ssm_format.py
     ssm_window: int = 16                      # HIBANA_SSM_WINDOW: committed tokens per requantization (8, 16, 32)
     ssm_compensators: int | None = None       # HIBANA_SSM_COMPENSATORS: FP16 rank-one outlier terms kept beside the quantized state (0-16; unset: 4, or 8 for int4)
-    flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8
+    flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8 | nvfp4
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
+    trunk_tc_rows: int = 0                    # HIBANA_TRUNK_TC_ROWS: Flash-Next FP8 TrunkLinear calls of 5..N rows (<= 16) run via inkling.qkv BF16-act TC (0: off)
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
-    flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
+    hyper_mix_cuda: int = 0                   # HIBANA_HYPER_MIX_CUDA: Flash-Next calls of at most this many rows (<= 16) mix in kernels/hyper_mix_cuda.py, BF16 activations (0: off)
+    flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4 | cuda (SM120/121 Qwen4 NVFP4 MoE for <=16 rows)
     bolt_experts: str = "b12x"                # HIBANA_BOLT_EXPERTS: b12x fused MoE (BF16 activations) | fp8 grouped native IQ2 | bf16 Triton weight-only
     vision: bool = False                      # HIBANA_VISION: load the checkpoint's vision encoder for image input
     vision_max_pixels: int = 16_777_216       # HIBANA_VISION_MAX_PIXELS: the Qwen targets' resize cap per image (16,384 tokens)
@@ -119,6 +122,7 @@ class EngineConfig:
     spec_depths: str | None = None            # HIBANA_SPEC_DEPTHS: verify depth per batch bucket, "8:1,16:0" (0: plain decode; unset: HIBANA_SPEC everywhere)
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
+    ngram_draft: str = ""                      # HIBANA_NGRAM_DRAFT: N:L prompt lookup drafts at one request (empty: off)
     draft_dir: str | None = None              # HIBANA_DRAFT
     draft_pages: bool | None = None           # HIBANA_DRAFT_PAGES: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_DRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
     draft_budget: int = 0                     # HIBANA_DRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
@@ -140,7 +144,7 @@ class EngineConfig:
     accept_soft_gate: str = "off"             # HIBANA_ACCEPT_SOFT_GATE: K:M gate on sampled accept_soft
     qsa_sparse_graphs: bool = True            # HIBANA_QSA_SPARSE_GRAPHS=0: rows past the indexer budget run eagerly
     qsa_prefill_backend: str = "original"    # HIBANA_QSA_PREFILL_BACKEND: original, auto, optimized (SM121 TP1/TP2, <=32K)
-    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off
+    ple_resident: str = "auto"                 # HIBANA_PLE_RESIDENT: Flash-Next's PLE table in device memory, each tensor-parallel rank its share of the heads; auto: on two Sparks, 0: off, 1: resident on one Spark
     # --- the SSD tier (cache/ssd.py) under the GPU prefix cache
     ssd: bool = False                         # HIBANA_SSD
     ssd_gib: float = 200.0                    # HIBANA_SSD_GIB: its capacity
@@ -172,6 +176,12 @@ class EngineConfig:
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
+        if not 0 <= self.hyper_mix_cuda <= 16:
+            raise ValueError("HIBANA_HYPER_MIX_CUDA must be between 0 and 16")
+        if not 0 <= self.trunk_tc_rows <= 16:
+            raise ValueError("HIBANA_TRUNK_TC_ROWS must be between 0 and 16")
+        if self.flashnext_trunk not in ("bf16", "fp8", "nvfp4"):
+            raise ValueError(f"HIBANA_FLASHNEXT_TRUNK must be bf16, fp8 or nvfp4; got {self.flashnext_trunk!r}")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
@@ -184,6 +194,12 @@ class EngineConfig:
         for name, v in (("HIBANA_DRAFT_POOL_GIB", self.draft_pool_gib), ("HIBANA_DRAFT_SSD_GIB", self.draft_ssd_gib)):
             if v < 0:
                 raise ValueError(f"{name}={v}: must be non-negative")
+        if self.ngram_draft:
+            if not re.fullmatch(r"\d+:\d+", self.ngram_draft):
+                raise ValueError(f"HIBANA_NGRAM_DRAFT={self.ngram_draft}: use N:L")
+            n, length = (int(v) for v in self.ngram_draft.split(":"))
+            if not 2 <= n <= 32 or not 1 <= length <= 31:
+                raise ValueError("HIBANA_NGRAM_DRAFT needs 2 <= N <= 32 and 1 <= L <= 31")
 
     @property
     def ssd_buffers(self) -> dict[str, int]:
@@ -217,7 +233,9 @@ class EngineConfig:
             ssm_compensators=_int(e, "HIBANA_SSM_COMPENSATORS", None),
             flashnext_trunk=_str(e, "HIBANA_FLASHNEXT_TRUNK", "fp8"),
             trunk_keep_bf16=_str(e, "HIBANA_TRUNK_KEEP_BF16"),
+            trunk_tc_rows=_int(e, "HIBANA_TRUNK_TC_ROWS", 0),
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
+            hyper_mix_cuda=_int(e, "HIBANA_HYPER_MIX_CUDA", 0),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             bolt_experts=_str(e, "HIBANA_BOLT_EXPERTS", "b12x"),
             vision=_flag(e, "HIBANA_VISION"),
@@ -227,6 +245,7 @@ class EngineConfig:
             spec_depths=_str(e, "HIBANA_SPEC_DEPTHS"),
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
+            ngram_draft=_str(e, "HIBANA_NGRAM_DRAFT", "") or "",
             draft_dir=_str(e, "HIBANA_DRAFT"),
             draft_pages=None if _str(e, "HIBANA_DRAFT_PAGES") is None else _flag(e, "HIBANA_DRAFT_PAGES"),
             draft_budget=_int(e, "HIBANA_DRAFT_BUDGET", 0),
