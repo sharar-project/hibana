@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4-35B-A3B's image input: the Qwen3.8 vision tower (`model/qwen_vision.py`) in its reference's BF16 arithmetic,
-bitwise against transformers' `Qwen4ExpVisionModel` on the pinned checkpoint.
+"""Qwen4-35B-A3B's image and video input: the Qwen3.8 vision tower (`model/qwen_vision.py`) in its reference's BF16
+arithmetic, bitwise against transformers' `Qwen4ExpVisionModel` on the pinned checkpoint.
 
 The checkpoint's tower has the Qwen3.8 tower's shape, preprocessing, grid and encoder protocol, but `QwenVision` follows
 the FP32 reference and fuses its norms and GELU, which round differently from the BF16 reference. This tower keeps the
 reference's rounding: the Conv3d patch embedding, the position table's four taps summed in FP32 with a tensor divisor,
 rotary angles in FP32 from BF16-rounded frequencies, unfused norms and GELU, and the merger's erf GELU.
+
+A video's frame pair (`qwen_vision.encode_pair`) goes where an image puts one frame twice: the pair's two frames in the
+patch embedding's two temporal slices, then the image path's blocks.
 """
 
 from __future__ import annotations
@@ -23,9 +26,11 @@ class Qwen4Vision(qwen_vision.QwenVision):
     """`QwenVision`'s weights, interface (engine/contracts.VisionEncoder) and workspace (34 KB a patch measured at the
     cap, under its 38 KB) with the reference's BF16 arithmetic."""
 
-    def __init__(self, w, device: torch.device, max_pixels: int = qwen_vision.MAX_PIXELS):
-        super().__init__(w, device, max_pixels)
+    def __init__(self, w, device: torch.device, max_pixels: int = qwen_vision.MAX_PIXELS,
+                 max_frames: int = qwen_vision.DEFAULT_MAX_FRAMES):
+        super().__init__(w, device, max_pixels, max_frames)
         self.identity = self.identity.rstrip(b"\n") + b", reference bf16 tower (qwen4)\n"
+        self.video_identity = self.video_identity.rstrip(b"\n") + b", reference bf16 tower (qwen4)\n"
         self.pos = self.pos.float()
         # the reference casts its rotary frequencies to BF16 with the model and computes the angles in FP32
         self.inv_freq = self.inv_freq.to(torch.bfloat16).float()
@@ -58,10 +63,25 @@ class Qwen4Vision(qwen_vision.QwenVision):
     @torch.inference_mode()
     def encode(self, pixels) -> torch.Tensor:
         """`preprocess`'s (patches, rows, cols) -> [rows * cols / 4, hidden] BF16 embeddings in block order."""
-        from hibana.kernels.vision import rope_qk
         patches, gh, gw = pixels
         frame = patches.to(self.device, torch.bfloat16).view(-1, 3, PATCH, PATCH)
         x = torch.stack((frame, frame), dim=2)  # the frame in both temporal slices, as its processor fills them
+        return self._embed(x, gh, gw)
+
+    @torch.inference_mode()
+    def encode_pair(self, pixels) -> torch.Tensor:
+        """`preprocess_pair`'s (patches, rows, cols), two frames -> [rows * cols / 4, hidden] BF16 in block order: the
+        image path's tower with the pair's frames in the patch embedding's two temporal slices. `encode_pair` of a
+        frame with itself is `encode` of it."""
+        patches, gh, gw = pixels
+        # channel, then temporal slice: the layout `preprocess_pair` writes, as the reference fills them
+        x = patches.to(self.device, torch.bfloat16).view(-1, 3, TEMPORAL, PATCH, PATCH)
+        return self._embed(x, gh, gw)
+
+    def _embed(self, x: torch.Tensor, gh: int, gw: int) -> torch.Tensor:
+        """The patch embedding's input [n, 3, 2, 16, 16] -> [n / 4, hidden]: the patch embedding, the 27 blocks, the
+        merger."""
+        from hibana.kernels.vision import rope_qk
         rows, cols = self._block_coords(gh, gw)
         h = F.conv3d(x, self.patch_w.view(WIDTH, 3, TEMPORAL, PATCH, PATCH), self.patch_b).reshape(-1, WIDTH)
         h = h + self._positions(rows, cols, gh, gw)
@@ -81,6 +101,7 @@ class Qwen4Vision(qwen_vision.QwenVision):
         return F.linear(F.gelu(F.linear(x, f1w, f1b)), f2w, f2b)  # erf GELU, as the reference's merger
 
 
-def load(w, device: torch.device, cfg: dict, max_pixels: int, log=print) -> Qwen4Vision:
+def load(w, device: torch.device, cfg: dict, max_pixels: int, log=print,
+         max_frames: int = qwen_vision.DEFAULT_MAX_FRAMES) -> Qwen4Vision:
     """`qwen_vision.load` with this tower: the checkpoint's vision config checked against the shared constants."""
-    return qwen_vision.load(w, device, cfg, max_pixels, log, tower=Qwen4Vision)
+    return qwen_vision.load(w, device, cfg, max_pixels, log, max_frames, tower=Qwen4Vision)
