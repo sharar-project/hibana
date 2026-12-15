@@ -18,9 +18,10 @@ and a vision tower, served with `HIBANA_VISION=1` ([images](api.md#images)).
 Serving formats: the trunk is quantized to FP8 at load (per-tensor, dynamic activation scale), with calibrated
 3-bit decode copies in `fast` and `throughput`. The routed experts are 3-bit too when those copies are on and the W3
 checkpoint carries them, as the pinned one does: GPTQ-calibrated on routed activations, read by `kernels/w3_moe.py`
-in decode and prefill, and the only resident expert copy (46.1 GiB instead of 63.3; 53 GiB of weights in all). On two
-Sparks each rank holds half of them, whole experts ([tensor parallel](tensor-parallel.md#flash-next)). In `exact` (no
-3-bit copies), without a W3 checkpoint or its expert entries, or with `HIBANA_FLASHNEXT_EXPERTS=nvfp4`, the experts
+in decode and prefill, and the only resident expert copy (46.1 GiB instead of 63.3; 53 GiB of weights in all).
+Gated expert calls with up to 16 rows use two-warp CUDA blocks to keep more blocks in flight. The 13,312 by 2,560
+3-bit trunk projection uses four K splits for its 16-row GEMM tile. On two Sparks each rank holds half of the whole
+experts ([tensor parallel](tensor-parallel.md#flash-next)). In `exact` (no 3-bit copies), without a W3 checkpoint or its expert entries, or with `HIBANA_FLASHNEXT_EXPERTS=nvfp4`, the experts
 are the checkpoint's NVFP4 through FlashInfer's `cutlass_fused_moe` ([calibration](w3-calibration.md)). `fast` and
 `throughput` do not start without the W3 checkpoint unless `HIBANA_W3_DECODE=0` asks for that fallback (FP8 trunk, NVFP4
 experts, about 24% slower single-stream). The PLE table
