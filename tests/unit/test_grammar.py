@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from hibana.engine.grammar import GrammarState, Grammars, apply_bitmask, host_bitmask, sample_masks
+from hibana.engine.grammar import (GrammarState, Grammars, InklingState, apply_bitmask, grammar_state, host_bitmask,
+                                   sample_masks)
 from hibana.engine.request import Request
 from hibana.engine.sampler import Sampler, SamplingParams
 from hibana.engine.spec import SpecDecoder
@@ -164,3 +165,75 @@ def test_whitespace_is_bounded_before_and_inside_the_json(grammars):
 def test_json_object_takes_any_object(grammars):
     state = GrammarState(grammars.json_object(armed=True))
     assert all(state.accept(t) for t in ids('{"', 'a', '":', ' ', '1', ',', ' ', '"', 'b', '":', ' ', '2', '}', '<|im_end|>'))
+
+
+# Inkling 2 frames each message with special tokens (api/parsers/inkling.py); InklingState enforces the frame and the
+# grammar covers one message's body.
+FRAME = ['<|message_model|>', '<|end_message|>', '<|content_text|>', '<|content_thinking|>',
+         '<|content_invoke_tool_json|>', '<|content_invoke_tool_text|>', '<|content_model_end_sampling|>',
+         '<|content_tool_error|>']
+INK = FRAME + ['{', '{"', '"', '":', '":"', '","', ',"', '}', ' ', 'name', 'args', 'get_weather', 'send_email', 'city',
+               'to', 'Paris', 'hi', 'temp', '2']
+IK = {p: i for i, p in enumerate(INK)}
+MSG, END, TEXT, THINK, CALL, END_TURN = (IK[t] for t in ('<|message_model|>', '<|end_message|>', '<|content_text|>',
+    '<|content_thinking|>', '<|content_invoke_tool_json|>', '<|content_model_end_sampling|>'))
+INK_TOOLS = TOOLS + [{'type': 'function', 'function': {'name': 'send_email', 'parameters': {
+    'type': 'object', 'properties': {'to': {'type': 'string'}}}}}]
+WEATHER_CALL = [IK[p] for p in ('{"', 'name', '":"', 'get_weather', '","', 'args', '":', '{"', 'city', '":"', 'Paris',
+                                '"', '}', '}')]
+
+
+@pytest.fixture(scope='module')
+def inkling():
+    return Grammars(INK, V, [END_TURN], None, byte_level=False, inkling_ids=tuple(range(len(FRAME))))
+
+
+def ink_allowed(state):
+    mask = host_bitmask(1, V)
+    state.fill(mask, 0)
+    return allowed(mask)
+
+
+def test_inkling_required_call_bans_text_and_a_second_thought(inkling):
+    """With text banned and thinking free the model answered inside thinking until max_tokens."""
+    state = grammar_state(inkling.inkling_tool_call(INK_TOOLS, None))
+    assert state.accept(MSG) and TEXT not in ink_allowed(state) and END_TURN not in ink_allowed(state)
+    assert state.accept(THINK) and state.accept(IK['hi']) and state.accept(END) and state.accept(MSG)
+    assert THINK not in ink_allowed(state) and CALL in ink_allowed(state)
+    for _ in range(InklingState.HEADER_MAX):
+        assert state.accept(IK['hi'])
+    assert ink_allowed(state) == {CALL}
+    assert state.accept(CALL) and all(state.accept(t) for t in WEATHER_CALL)
+    assert ink_allowed(state) == {END}  # the body's grammar is complete; no framing token inside it
+    assert state.accept(END) and TEXT in ink_allowed(state) and END_TURN in ink_allowed(state)
+
+
+def test_inkling_named_call_takes_only_that_tool_then_ends_the_turn(inkling):
+    state = grammar_state(inkling.inkling_tool_call(INK_TOOLS, 'send_email'))
+    assert state.accept(MSG) and state.accept(CALL)
+    assert not all(state.accept(t) for t in WEATHER_CALL[:4])
+    state = grammar_state(inkling.inkling_tool_call(INK_TOOLS, 'send_email'))
+    body = [IK[p] for p in ('{"', 'name', '":"', 'send_email', '","', 'args', '":', '{"', 'to', '":"', 'hi', '"', '}', '}')]
+    assert state.accept(CALL) and all(state.accept(t) for t in body) and state.accept(END)
+    assert ink_allowed(state) == {END_TURN}
+
+
+def test_inkling_json_format_constrains_the_text_message_after_free_calls(inkling):
+    state = grammar_state(inkling.inkling_json(None))
+    assert END_TURN not in ink_allowed(state)
+    assert state.accept(MSG) and state.accept(CALL) and all(state.accept(t) for t in WEATHER_CALL) and state.accept(END)
+    assert END_TURN in ink_allowed(state)  # a call may end the turn (the tool result comes next)
+    assert state.accept(MSG) and state.accept(TEXT)
+    assert IK['hi'] not in ink_allowed(state) and MSG not in ink_allowed(state)
+    assert all(state.accept(IK[p]) for p in ('{"', 'temp', '":', ' ', '2', '}')) and state.accept(END)
+    assert ink_allowed(state) == {END_TURN}
+
+
+def test_inkling_verify_walk_restores_the_frame_and_the_body(inkling):
+    state = grammar_state(inkling.inkling_tool_call(INK_TOOLS, None))
+    assert state.accept(CALL) and all(state.accept(t) for t in WEATHER_CALL[:5])
+    drafted = WEATHER_CALL[5:] + [END, TEXT]
+    mask = host_bitmask(len(drafted) + 1, V)
+    state.fill_draft(drafted, mask, 0)
+    assert allowed(mask, len(drafted) - 2) == {END} and TEXT in allowed(mask, len(drafted) - 1)  # before / after END
+    assert all(state.accept(t) for t in WEATHER_CALL[5:]) and state.accept(END) and state.calls == 1
