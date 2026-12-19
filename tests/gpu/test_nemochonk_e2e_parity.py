@@ -386,14 +386,20 @@ class NemoChonkReference:
 # ---------------------------------------------------------------------------
 
 def _apply_profile_config(profile: str, ssd_dir: str) -> tuple[dict, dict[str, str]]:
-    from hibana.launch import settings as launch_settings
+    from hibana.launch import preflight, settings as launch_settings
 
-    resolved = launch_settings.resolve("nemochonk", profile=profile, env={}).values
+    settings = launch_settings.resolve("nemochonk", profile=profile, env={})
+    resolved = settings.values
     b_raw = resolved.get("HIBANA_MOE_BUDGET", "0")
     p_str, b_str = b_raw.split(":", 1) if ":" in b_raw else ("0", b_raw)
+    w3_decode = resolved.get("HIBANA_W3_DECODE", "0") == "1"
+    w3_checkpoint = config.current().w3_checkpoint
+    if w3_decode and not w3_checkpoint:
+        w3_path = preflight.ensure_w3(launch_settings.resolve("nemochonk", profile=profile), fetch=False)
+        w3_checkpoint = str(w3_path) if w3_path is not None else None
     overrides = dict(
         target="nemochonk", profile=profile, kv_format="fp8", ssd=True, ssd_dir=ssd_dir, ssd_gib=2.0, max_batch=4, max_context=8192,
-        w3_decode=resolved.get("HIBANA_W3_DECODE", "0") == "1", nemochonk_lm_head=resolved.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
+        w3_decode=w3_decode, w3_checkpoint=w3_checkpoint, nemochonk_lm_head=resolved.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
         nemochonk_trunk=resolved.get("HIBANA_NEMOCHONK_TRUNK", "nf12"), draft_head=resolved.get("HIBANA_DRAFT_HEAD", "w3"),
         draft_head_rescore=int(resolved.get("HIBANA_DRAFT_HEAD_RESCORE", "16")), device_accept=resolved.get("HIBANA_DEVICE_ACCEPT", "0") == "1",
         mtp_sample=resolved.get("HIBANA_MTP_SAMPLE", "0") == "1", accept_default=resolved.get("HIBANA_ACCEPT_DEFAULT", "off"),

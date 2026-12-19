@@ -313,3 +313,35 @@ def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
     expected_peak = preflight.load_peak_kib("nemochonk")
     assert expected_peak == 74 * 2**20
     assert [peak for _, peak in seen] == [expected_peak, expected_peak, preflight.LOAD_PEAK_KIB]
+
+
+def test_fetch_pre_downloads_snapshots_and_3bit_copy(home, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(preflight, "ensure_snapshots", lambda s, log=print, fetch=True: calls.append(("snap", s.target, fetch)) or [])
+    monkeypatch.setattr(
+        preflight,
+        "ensure_w3",
+        lambda s, log=print, fetch=True: (
+            calls.append(("w3", s.target, s.get("HIBANA_W3_DECODE"), fetch))
+            or (home / "w3" if s.get("HIBANA_W3_DECODE") == "1" else None)
+        ),
+    )
+    assert cli.main(["fetch", "nemochonk"]) == 0
+    out = capsys.readouterr().out
+    assert "model snapshots ready" in out and "3-bit copies on" in out
+    assert calls == [("snap", "nemochonk", True), ("w3", "nemochonk", "1", True)]
+
+    calls.clear()
+    assert cli.main(["fetch", "nemochonk", "--w3-only"]) == 0
+    out = capsys.readouterr().out
+    assert "model snapshots" not in out and "3-bit copies on" in out
+    assert calls == [("w3", "nemochonk", "1", True)]
+
+    calls.clear()
+    assert cli.main(["fetch", "nemochonk", "--exact"]) == 0
+    out = capsys.readouterr().out
+    assert "model snapshots ready" in out and "3-bit copies off" in out
+    assert calls == [("snap", "nemochonk", True), ("w3", "nemochonk", "0", True)]
+
+    with pytest.raises(SystemExit, match="no published 3-bit checkpoint"):
+        cli.main(["fetch", "bolt", "--w3-only"])

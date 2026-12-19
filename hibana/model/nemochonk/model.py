@@ -577,6 +577,8 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
         ).to(dev)
 
     cfg = current()
+    if cfg.w3_decode and not cfg.w3_checkpoint:
+        raise ValueError("NemoChonk's 3-bit copies are calibrated only: HIBANA_W3_DECODE=1 needs HIBANA_W3_CHECKPOINT")
     use_w3 = bool(cfg.w3_decode and cfg.w3_checkpoint)
     w3_calibrated = None
     w3_expert_blocks: set[int] = set()
