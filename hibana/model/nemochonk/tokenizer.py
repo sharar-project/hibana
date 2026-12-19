@@ -13,6 +13,13 @@ from pathlib import Path
 import regex
 
 THINKING_OFF_EFFORT = "low"  # the model has no off level (low, high, max); thinking off asks for the cheapest one
+# Tekken v15's pre-tokenizer. Its digit rule splits a digit run into 1-3 digits then threes from the left, with a
+# lookahead over the rest of the run: quadratic in the run's length, so `_chunks` splits runs itself.
+_V15_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+    r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # Every Tekken special token starts with "[" or "<". The template writes request text with them swapped for private-use
 # characters, so no control token matches inside it (mistral_common encodes it as plain text); one char for one.
 _ESCAPE, UNESCAPE = {ord("["): "\ue001", ord("<"): "\ue002"}, {ord("\ue001"): "[", ord("\ue002"): "<"}
@@ -99,6 +106,7 @@ class TekkenTokenizer:
         self.num_special_tokens = int(cfg["default_num_special_tokens"])
         self.vocab_size = int(cfg["num_vocab_tokens"])
         self._pattern = regex.compile(cfg["pattern"])
+        self._digit_runs = regex.compile(r"\p{N}+") if cfg["pattern"] == _V15_PATTERN else None
 
         self._special_id_to_str: dict[int, str] = {}
         self._special_str_to_id: dict[str, int] = {}
@@ -161,16 +169,36 @@ class TekkenTokenizer:
         out._special_re = out._compile_special_re(disabled)
         return out
 
+    def _chunks(self, text: str):
+        """(start, chunk) as the pattern's matches. Only digits match a digit rule, and no rule looks past one character
+        but the digit rule, so the text between runs is matched with the next run's first digit after it."""
+        if self._digit_runs is None:
+            yield from ((m.start(), m.group(0)) for m in self._pattern.finditer(text))
+            return
+        pos = 0
+        for run in self._digit_runs.finditer(text):
+            a, b = run.span()
+            for m in self._pattern.finditer(text, pos, a + 1):
+                if m.start() >= a:
+                    break
+                yield m.start(), m.group(0)
+            cut = a + ((b - a) % 3 or 3)
+            yield a, text[a:cut]
+            for i in range(cut, b, 3):
+                yield i, text[i:i + 3]
+            pos = b
+        for m in self._pattern.finditer(text, pos):
+            yield m.start(), m.group(0)
+
     def _encode_plain(self, text: str, base_offset: int, ids: list[int], offsets: list[tuple[int, int]] | None) -> None:
         shift, ranks, text = self.num_special_tokens, self._ranks, text.translate(UNESCAPE)
-        for m in self._pattern.finditer(text):
-            chunk = m.group(0)
+        for start, chunk in self._chunks(text):
             chunk_bytes = chunk.encode("utf-8")
             parts = self._bpe_parts(chunk_bytes)
             if offsets is None:
                 ids.extend(shift + ranks[p] for p in parts)
                 continue
-            c_start, b = base_offset + m.start(), 0
+            c_start, b = base_offset + start, 0
             if len(chunk_bytes) == len(chunk):
                 for p in parts:
                     ids.append(shift + ranks[p])

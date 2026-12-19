@@ -6,6 +6,8 @@ import base64
 import dataclasses
 import hashlib
 import json
+import random
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -135,6 +137,16 @@ def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
     det_html.update(html_ids)
     assert det_html.text == "<s>old</s> new price"
 
+    # Digit runs are split without the pattern's lookahead (quadratic in a run), into the same chunks.
+    regex_only = TekkenTokenizer(synth_dir)
+    regex_only._digit_runs = None
+    rng = random.Random(0)
+    for n in [1, 2, 3, 4, 7, 40] * 400:
+        text = "".join(rng.choice("0123456789 \n.a²٣Ⅻ") for _ in range(n))
+        assert tok.encode_with_offsets(text) == regex_only.encode_with_offsets(text)
+    long_run = "x " + "1234567890" * 10_000
+    start, digits = time.perf_counter(), tok.encode(long_run)
+    assert time.perf_counter() - start < 2 and tok.decode(digits) == long_run
     for bad in ("\ud800", "prefix \udfff suffix"):
         with pytest.raises((UnicodeEncodeError, ValueError)):
             tok.encode(bad)
