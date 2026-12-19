@@ -87,7 +87,7 @@ class NemoChonkMtpHead(nn.Module):
         ).to(self.device)
         self.moe.ensure_expert_buffers(self.device)
 
-        bf16_kv_target = dataclasses.replace(t, kv_row_bytes=0, separate_v=True, index_row_bytes=PAGE_AUX_BYTES)
+        bf16_kv_target = dataclasses.replace(t, kv_row_bytes=0, index_row_bytes=PAGE_AUX_BYTES)
         self.kv = KvPool(num_pages, self.device, layer_ids=[0], dtype=torch.bfloat16, target=bf16_kv_target, padding_rows=padding_rows)
         self._graph_side = None
         if w is not None:

@@ -129,8 +129,6 @@ def test_nemochonk_launch_settings_and_preflight(tmp_path, monkeypatch):
     assert launch.resolve("nemochonk", "fast", env=env, overrides={"HIBANA_NEMOCHONK_LM_HEAD": "fp8"}).get("HIBANA_NEMOCHONK_LM_HEAD") == "fp8"
     assert launch.resolve("nemochonk", "exact", env=env, overrides={"HIBANA_NEMOCHONK_TRUNK": "bf16"}).get("HIBANA_NEMOCHONK_TRUNK") == "bf16"
     assert EngineConfig.from_env(fast.engine_env(None)).draft_head == "w2"
-    with pytest.raises(ValueError, match="packed KV"):
-        NEMOCHONK.split_kv_bytes(element_bytes=2)
     for kw, msg in (({"overrides": {"HIBANA_KV_FORMAT": "nvfp4"}}, "FP8 KV cache only"), ({"tp": 2}, "one Spark"),
                     ({"overrides": {"HIBANA_SSM_STATE": "int8"}}, "HIBANA_SSM_STATE must be fp32"),
                     ({"overrides": {"HIBANA_NEMOCHONK_LM_HEAD": "int4"}}, "HIBANA_NEMOCHONK_LM_HEAD"),

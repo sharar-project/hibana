@@ -47,10 +47,8 @@ class KvPool:
                 raise ValueError("the NVFP4 KV pool has one token a page")
             dtype = torch.uint8
         self.target = target or DEFAULT_TARGET
-        packed_kv = bool(self.target.kv_row_bytes)
-        if packed_kv:
-            if nvfp4:
-                raise ValueError(f"{self.target.name} uses packed {self.target.kv_row_bytes}B KV rows, not nvfp4")
+        packed = self.target.kv_row_bytes  # a token's K and V in one uint8 row of `k`: `v` holds None
+        if packed:
             dtype = torch.uint8
         self.num_pages = num_pages
         self.page_size = page_size
@@ -62,22 +60,18 @@ class KvPool:
         self.padding_rows = padding_rows
         self.padding_pages = torch.arange(num_pages, num_pages + padding_rows, dtype=torch.int32, device=device)
         if window_pages:
-            if nvfp4 or packed_kv or page_size != 1 or not self.target.window_layer_ids:
+            if nvfp4 or page_size != 1 or not self.target.window_layer_ids:
                 raise ValueError("a sliding pool needs sliding-window layers, FP8 or BF16 pages and one token a page")
             window = [i for i in layer_ids if i in self.target.window_layer_ids]
             self.sliding = SlidingPool(window_pages, num_pages, self.target.sliding_window, window, device, self.num_kv_heads,
                                        self.head_dim, dtype, padding_rows, rounding)
             layer_ids = [i for i in layer_ids if i not in self.sliding.layers]
         self.layer_ids = layer_ids
-        if packed_kv:
-            shape = (num_pages + padding_rows, page_size, 1, self.target.kv_row_bytes)
-            self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
-            self.v = ({i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
-                      if self.target.separate_v else {i: None for i in self.layer_ids})
-        else:
-            shape = (num_pages + padding_rows, page_size, self.num_kv_heads, self.head_dim // 2 if nvfp4 else self.head_dim)
-            self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
-            self.v = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
+        shape = (num_pages + padding_rows, page_size, self.num_kv_heads, self.head_dim // 2 if nvfp4 else self.head_dim)
+        if packed:
+            shape = (*shape[:2], 1, packed)
+        self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
+        self.v = {i: None if packed else torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
         # Per-page rows that belong to a token like its K/V and travel with the page
         # through the prefix cache and the SSD tier (sparse-attention index keys).
         self.page_aux: dict[str, torch.Tensor] = {}
@@ -154,10 +148,6 @@ class KvPool:
         """Write [T, H, D] bf16 K/V for tokens whose (page, offset) are given
         with page_size 1: pages[t] is the token's page."""
         assert self.page_size == 1
-        if self.v[layer_id] is None:
-            from hibana.kernels.sparse_mqa import write_fp8_kv_cache
-            write_fp8_kv_cache(k, v, self.k[layer_id], pages)
-            return
         if self.nvfp4:
             from flashinfer.page import nvfp4_quantize_append_paged_kv_cache_with_slot_mapping as append
             append(k.contiguous(), v.contiguous(), pages, (self.k[layer_id], self.v[layer_id]), self._scales[layer_id],

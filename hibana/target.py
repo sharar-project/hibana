@@ -140,13 +140,11 @@ class Target:
     ffn_layer_types: tuple[str, ...] = ()
     # Householder updates per token in Gated Delta Product (1 for GDN, 3 for NemoChonk GDP).
     linear_num_householder: int = 1
-    # Packed KV / indexer / attention layout hooks (0 / True = standard separate K/V FlashInfer layout).
+    # A layer's K and V of a token as one packed row of this many bytes (0: separate K and V tensors), its packed
+    # index row (0: a raw and a compressed BF16 key), and whether attention plans through FlashInfer.
     kv_row_bytes: int = 0
-    separate_v: bool = True
     index_row_bytes: int = 0
-    mtp_index_row_bytes: int = 0
     use_flashinfer: bool = True
-    supports_tp: bool = True
 
     def __post_init__(self):
         if len(self.layer_types) != self.num_layers or any(t not in ("full_attention", "linear_attention", "moe") for t in self.layer_types):
@@ -162,8 +160,6 @@ class Target:
         each KV head is replicated across `size // num_kv_heads` ranks so every rank keeps one KV head for its queries."""
         if size == 1:
             return self
-        if not self.supports_tp:
-            raise ValueError(f"{self.name} serves on one GPU (tp=1 only)")
         split = ("num_attention_heads", "linear_num_key_heads", "linear_num_value_heads",
                  "intermediate_size", "moe_intermediate_size", "shared_expert_intermediate_size")
         updates = {name: div_even(getattr(self, name), size) for name in split if getattr(self, name)}
@@ -200,12 +196,7 @@ class Target:
     def split_kv_bytes(self, element_bytes: int | None = None) -> tuple[int, int]:
         """(full, window) K/V bytes a token holds with the window layers in their own pool: the full layers' with the
         index keys, and the window layers'. `element_bytes` defaults to the FP8 pool's."""
-        if self.kv_row_bytes:
-            if element_bytes not in (None, self.kv_bytes_per_element):
-                raise ValueError(f"{self.name} uses fixed {self.kv_row_bytes}-byte packed KV rows")
-            per_layer = self.kv_row_bytes
-        else:
-            per_layer = 2 * self.num_kv_heads * self.head_dim * (element_bytes or self.kv_bytes_per_element)
+        per_layer = self.kv_row_bytes or 2 * self.num_kv_heads * self.head_dim * (element_bytes or self.kv_bytes_per_element)
         window = per_layer * len(self.window_layer_ids)
         return per_layer * len(self.attention_layer_ids) - window + self.index_bytes_per_token, window
 
@@ -560,9 +551,7 @@ def _nemochonk() -> Target:
         mtp_layers=c.MTP_LAYERS, stop_token_ids=c.STOP_TOKEN_IDS,
         recurrence="gdp", mtp_prefix=c.MTP_PREFIX, first_text_token=c.FIRST_TEXT_TOKEN,
         kv_formats=("fp8",), chat_format="mistral",
-        kv_row_bytes=c.PACKED_KV_ROW_BYTES, separate_v=False,
-        index_row_bytes=c.PAGE_AUX_BYTES, mtp_index_row_bytes=c.PAGE_AUX_BYTES,
-        use_flashinfer=False, supports_tp=False,
+        kv_row_bytes=c.PACKED_KV_ROW_BYTES, index_row_bytes=c.PAGE_AUX_BYTES, use_flashinfer=False,
         w3_repo=c.W3_REPO, w3_revision=c.W3_REVISION,
         template_efforts=tuple(c.TEMPLATE_EFFORTS.items()), text_tokens=c.TEXT_TOKENS,
     )

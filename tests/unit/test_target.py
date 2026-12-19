@@ -72,7 +72,7 @@ def test_inkling_numbers_its_layer_visits():
     assert (t.chat_format, t.stop_token_ids, t.kv_formats) == ("inkling", (200006,), ("fp8", "sim-bf16"))
 
 
-def test_nemochonk_target_geometry_and_tp_guard():
+def test_nemochonk_target_geometry():
     t = NEMOCHONK
     assert get("nemochonk") is t and t.family == "nemochonk" and t.recurrence == "gdp"
     assert (t.num_layers, len(t.gdn_layer_ids), len(t.attention_layer_ids)) == (40, 32, 8)
@@ -81,6 +81,3 @@ def test_nemochonk_target_geometry_and_tp_guard():
     assert (t.linear_num_householder, t.conv_dim, t.conv_state_len) == (3, 16896, 3)
     assert t.kv_bytes_per_token == (528 + 132) * 8 == 5280
     assert (t.mtp_prefix, t.kv_formats, t.chat_format, t.stop_token_ids) == ("mtp_", ("fp8",), "mistral", (2,))
-    assert t.shard(1) is t
-    with pytest.raises(ValueError, match="tp=1"):
-        t.shard(2)
