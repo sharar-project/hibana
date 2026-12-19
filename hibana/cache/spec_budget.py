@@ -58,7 +58,7 @@ def verify_bytes(batch, steps, strategy, target=None):
     if t.recurrence == 'mamba2':  # kernels/mamba2.AcceptedState: x | B | C, dt and exp(dt A), the verified positions
         return layers * batch * steps * (t.conv_dim * 2 + t.linear_num_value_heads * 2 * 4) + batch * steps * 4 + conv
     if t.recurrence == 'gdp':  # kernels/gdp.AcceptedState: U Householder raw K/V + gates + betas
-        u = getattr(t, 'linear_num_householder', 3)
+        u = t.linear_num_householder
         compact = layers * batch * steps * (
             u * (t.linear_num_key_heads * t.linear_key_head_dim + t.linear_num_value_heads * t.linear_value_head_dim) * 2
             + t.linear_num_value_heads * (1 + u) * 4
