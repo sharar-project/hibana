@@ -23,6 +23,7 @@ from hibana.model.nemochonk.config import (
     SUBLAYER_BLOCKS,
     WIDE_RESIDUAL_MAX_FORGET,
     check_config,
+    exact_arithmetic,
 )
 from hibana.model.nemochonk.extras import NemoChonkExtras
 from hibana.model.nemochonk.gdp import NemoChonkGdp
@@ -600,7 +601,7 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
         raise ValueError(f"unpaired quantized weights in {snap}: {sorted(pending)[:8]}")
 
     trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
-    moe_trunk = "bf16" if (trunk == "nf12" and cfg.accept_default == "off" and not cfg.accept_soft) else trunk
+    moe_trunk = "bf16" if (trunk == "nf12" and exact_arithmetic(cfg)) else trunk
     for block in model.layers:
         if isinstance(block.mixer, NemoChonkGdp):
             block.mixer.pack_fused_projections(trunk=trunk)

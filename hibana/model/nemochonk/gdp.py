@@ -15,6 +15,7 @@ from hibana.kernels.gdp import causal_conv1d_rowmajor_split, gdp_decode, gdp_dec
 from hibana.kernels.gdp_prefill import BT as GDP_BT, gdp_g_beta_fused, gdp_prefill
 from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
+from hibana.model.nemochonk.config import exact_arithmetic
 
 
 class NemoChonkGdp(nn.Module):
@@ -42,6 +43,7 @@ class NemoChonkGdp(nn.Module):
         self.conv_kernel_size = conv_kernel_size
         self.num_householder = num_householder
         self.eps = eps
+        self.exact = exact_arithmetic(current())
 
         self.q_dim = num_k_heads * head_k_dim
         self.k_dim = num_k_heads * num_householder * head_k_dim
@@ -222,9 +224,7 @@ class NemoChonkGdp(nn.Module):
         k = k_flat.view(t, self.num_k_heads, self.num_householder, self.head_k_dim)
         v = v_flat.view(t, self.num_v_heads, self.num_householder, self.head_v_dim)
 
-        cfg = current()
-        exact = (cfg.accept_default == "off" and not cfg.accept_soft)
-        if not exact and decay.is_cuda and beta_logits.is_cuda:
+        if not self.exact and decay.is_cuda and beta_logits.is_cuda:
             g, beta = gdp_g_beta_fused(decay, beta_logits, self.A_log, self.dt_bias)
         else:
             g = -torch.exp(self.A_log.float()) * F.softplus(decay.float() + self.dt_bias.float())
@@ -235,7 +235,7 @@ class NemoChonkGdp(nn.Module):
             q, k, v, g, beta, initial_state=ssm_states, initial_state_indices=plan.cache_indices,
             has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc, seq_lens_cpu=plan.seq_lens,
             inplace_state=True, return_chunk_states=has_ckpts,
-            stable_numerics=exact or cfg.stable_numerics,
+            stable_numerics=self.exact,
         )
         if has_ckpts:
             core, h_chunks = res

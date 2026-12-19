@@ -20,7 +20,7 @@ from hibana.kernels.mxfp8 import Mxfp8Linear
 from hibana.kernels.sparse_mqa import sparse_mqa_decode_bf16, verify_splits, write_bf16_kv_cache
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.nemochonk.attention import NemoChonkIndexer
-from hibana.model.nemochonk.config import ACTIVATION_TANH_CLAMP_SCALE, INDEXER_NORM_EPS
+from hibana.model.nemochonk.config import ACTIVATION_TANH_CLAMP_SCALE, INDEXER_NORM_EPS, exact_arithmetic
 from hibana.model.nemochonk.model import _copy_p, _load_attention_tensor, _load_moe_tensor, _pair_mxfp8
 from hibana.model.nemochonk.moe import NemoChonkShortcutMoe
 from hibana.model.nemochonk.wide_residual import rms_norm
@@ -122,7 +122,7 @@ class NemoChonkMtpHead(nn.Module):
         cfg = current()
         use_w3 = bool(cfg.w3_decode and cfg.w3_checkpoint)
         trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
-        moe_trunk = "bf16" if (trunk == "nf12" and cfg.accept_default == "off" and not cfg.accept_soft) else trunk
+        moe_trunk = "bf16" if (trunk == "nf12" and exact_arithmetic(cfg)) else trunk
         self.moe.pack_fused_projections(trunk=moe_trunk)
 
     def pack_fused_projections(self) -> Mxfp8Linear | None:

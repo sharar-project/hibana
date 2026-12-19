@@ -196,7 +196,6 @@ class NemoChonkShortcutMoe(nn.Module):
                 router_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale, slots=None, steps=1,
             )
 
-        cfg = current()
         latent = self._linear_proj(moe_in, self.routed_down_fp8, self.routed_expert_down_proj, self.routed_down_w3)
         if self.experts_w3 is not None:
             moe_out = w3_moe.w3_moe(self.experts_w3, latent, ids, weights, pairs_bf16=latent.shape[0] > 64)
@@ -204,7 +203,6 @@ class NemoChonkShortcutMoe(nn.Module):
             moe_out = mxfp4_moe(
                 latent, ids, weights, self.w1, self.s1, self.w2, self.s2,
                 clamp_scale=self.clamp_scale, max_experts=max_experts, scales_swizzled=self.scales_swizzled,
-                allow_sm121=not cfg.stable_numerics,
             )
         moe_normed = rms_norm(moe_out, self.routed_expert_norm, eps=self.eps)
         return self._linear_proj(moe_normed, self.routed_up_fp8, self.routed_expert_up_proj, self.routed_up_w3)

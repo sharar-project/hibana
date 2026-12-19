@@ -537,6 +537,8 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     assert tp_prof.get("HIBANA_SPEC_STEP_COST") == "0.10"
     assert tp_prof.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
     assert tp_prof.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
+    assert (ex.get("HIBANA_STABLE_NUMERICS"), fast.get("HIBANA_STABLE_NUMERICS"), tp_prof.get("HIBANA_STABLE_NUMERICS")) == ("1", "0", "0")
+    assert EngineConfig.from_env(ex.engine_env(None)).stable_numerics and not fast_cfg.stable_numerics
 
     # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
     capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})

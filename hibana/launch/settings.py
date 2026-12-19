@@ -379,10 +379,12 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
         "HIBANA_SSD": "1",
         "HIBANA_SSM_STATE": "fp32",
         "HIBANA_KV_FORMAT": "fp8",
+        "HIBANA_STABLE_NUMERICS": "1",  # the exact arithmetic (model/nemochonk/config.py exact_arithmetic)
     }
     if profile == "exact":
         return p
     p.update(
+        HIBANA_STABLE_NUMERICS="0",
         HIBANA_SPEC="6",
         HIBANA_SPEC_DEPTHS="2:5,4:4",
         HIBANA_SPEC_STEP_COST="0.10",

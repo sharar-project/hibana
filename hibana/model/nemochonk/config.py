@@ -79,6 +79,12 @@ MTP_LAYERS, MTP_PREFIX = 1, "mtp_"
 WEIGHT_LOAD_PEAK_BYTES, PREFILL_CHUNK, SOLO_PREFILL_CHUNK = 74 * 2**30, 2048, 4096
 
 
+def exact_arithmetic(cfg) -> bool:
+    """The exact profile's arithmetic (HIBANA_STABLE_NUMERICS): FP32 GDP gates and stable prefill solve, and BF16
+    routed latent projections over an nf12 trunk."""
+    return cfg.stable_numerics
+
+
 def _check_fields(got: dict, expected: dict, prefix: str, wrong: dict) -> None:
     for k, v in expected.items():
         if got.get(k) != v:
