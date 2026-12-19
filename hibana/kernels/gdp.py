@@ -144,7 +144,6 @@ def gdp_decode_prep(
     *,
     num_heads: int = 24,
     num_householder: int = 3,
-    cu_seqlens: torch.Tensor | None = None,
     conv_windows: torch.Tensor | None = None,
     steps: int = 1,
     inplace_conv: bool = False,
@@ -164,7 +163,6 @@ def gdp_decode_prep(
         _as_i32(slots),
         hidden,
         w_decay_beta,
-        cu_seqlens,
         conv_windows,
         steps,
         inplace_conv,
@@ -188,7 +186,6 @@ def gdp_decode(
     state_indices: torch.Tensor,
     *,
     scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In-place U=3 Householder GDP decode over FP32 `state [slots, HV, 64, 128]`.
 
@@ -197,11 +194,9 @@ def gdp_decode(
     """
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    n_seqs = (cu_seqlens.shape[0] - 1) if cu_seqlens is not None else state_indices.numel()
-    idx = _as_i32(state_indices)
     return _module().gdp_recurrence(
         q, k, v, decay, beta_logits, A_log, dt_bias, float(scale),
-        state, idx, cu_seqlens, n_seqs, True,
+        state, _as_i32(state_indices), True,
         None, None, None, None, None, None, None,
     )
 
@@ -218,16 +213,13 @@ def gdp_verify(
     initial_state_indices: torch.Tensor,
     *,
     scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
     intermediate_states_buffer: torch.Tensor | None = None,
     intermediate_state_indices: torch.Tensor | None = None,
     cache_ring: bool = False,
-    ring_uses_scratch: bool = False,
     replayssm_rawk: torch.Tensor | None = None,
     replayssm_rawv: torch.Tensor | None = None,
     replayssm_g: torch.Tensor | None = None,
     replayssm_beta: torch.Tensor | None = None,
-    **_unused,
 ) -> torch.Tensor:
     """Speculative verify U=3 GDP recurrence (leaves `initial_state_source` untouched).
 
@@ -236,16 +228,15 @@ def gdp_verify(
     """
     if scale is None:
         scale = q.shape[-1] ** -0.5
-    n_seqs = (cu_seqlens.shape[0] - 1) if cu_seqlens is not None else initial_state_indices.numel()
     idx = _as_i32(initial_state_indices)
     ring_idx = (
-        _as_i32(intermediate_state_indices if intermediate_state_indices is not None else torch.arange(n_seqs, dtype=torch.int32, device=q.device))
+        _as_i32(intermediate_state_indices if intermediate_state_indices is not None else torch.arange(idx.numel(), dtype=torch.int32, device=q.device))
         if cache_ring
         else None
     )
     return _module().gdp_recurrence(
         q, k, v, decay, beta_logits, A_log, dt_bias, float(scale),
-        initial_state_source, idx, cu_seqlens, n_seqs, False,
+        initial_state_source, idx, False,
         intermediate_states_buffer,
         intermediate_state_indices if intermediate_states_buffer is not None else None,
         replayssm_rawk if cache_ring else None,
@@ -264,10 +255,9 @@ def gdp_commit(
     betas: torch.Tensor,
     slots: torch.Tensor,
     counts: torch.Tensor,
-    out: torch.Tensor | None = None,
 ) -> None:
     """Replay the first `counts[r]` tokens of row `r` over `state[:, slots[r]]`, bit-identical to `gdp_verify`."""
-    _module().gdp_commit(state, raw_k, raw_v, gates, betas, _as_i32(slots), _as_i32(counts), state if out is None else out)
+    _module().gdp_commit(state, raw_k, raw_v, gates, betas, _as_i32(slots), _as_i32(counts))
 
 
 class AcceptedState:
@@ -286,7 +276,6 @@ class AcceptedState:
         self.layer_inputs = {
             lid: dict(
                 cache_ring=True,
-                ring_uses_scratch=True,
                 replayssm_rawk=self.raw_k[j],
                 replayssm_rawv=self.raw_v[j],
                 replayssm_g=self.gates[j],

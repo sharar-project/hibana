@@ -156,7 +156,6 @@ class NemoChonkGdp(nn.Module):
         slots: torch.Tensor,
         *,
         prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
-        cu: torch.Tensor | None = None,
         conv_windows=None,
         steps: int = 1,
     ):
@@ -185,7 +184,7 @@ class NemoChonkGdp(nn.Module):
         qkv_conv, decay, beta_logits = gdp_decode_prep(
             mixed_qkv, conv_states, self.conv_weight, slots, hidden, w_db,
             num_heads=self.num_v_heads, num_householder=self.num_householder,
-            cu_seqlens=cu, conv_windows=conv_windows, steps=steps, inplace_conv=True, db_in=db_in,
+            conv_windows=conv_windows, steps=steps, inplace_conv=True, db_in=db_in,
         )
         return qkv_conv, z, decay, beta_logits
 
@@ -261,19 +260,15 @@ class NemoChonkGdp(nn.Module):
     def verify(self, x: torch.Tensor, ctx: ForwardContext, *, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         t = x.shape[0]
         conv_states, ssm_states = ctx.state_pool.conv[self.layer_id], ctx.state_pool.ssm[self.layer_id]
-        cu = ctx.cu_seqlens if getattr(ctx, "verify_rows_seq", None) is not None else None
         qkv_conv, z, decay, beta_logits = self._prep_qkvdb(
-            x, conv_states, ctx.seq_slots, prequantized=prequantized, cu=cu,
+            x, conv_states, ctx.seq_slots, prequantized=prequantized,
             conv_windows=ctx.verify_conv_windows[self.layer_id], steps=ctx.verify_steps,
         )
         q, k, v = self._split_qkv(qkv_conv, t)
-        replay = dict(ctx.verify_replay.get(self.layer_id, {}))
-        if replay:
-            replay.setdefault("ring_uses_scratch", True)
         core = gdp_verify(
             q, k, v, decay, beta_logits, self.A_log, self.dt_bias, ssm_states, ctx.seq_slots,
-            cu_seqlens=cu, intermediate_states_buffer=ctx.inter_ssm.get(self.layer_id),
-            intermediate_state_indices=ctx.verify_scratch, **replay,
+            intermediate_states_buffer=ctx.inter_ssm.get(self.layer_id),
+            intermediate_state_indices=ctx.verify_scratch, **ctx.verify_replay.get(self.layer_id, {}),
         )
         return self._finish(core, z, t)
 

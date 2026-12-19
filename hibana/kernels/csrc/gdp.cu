@@ -124,7 +124,6 @@ struct PrepParams {
   __nv_bfloat16* conv_state;       // [slots, D, state_len]
   const __nv_bfloat16* conv_w;     // [D, 4]
   const int32_t* slots;            // [B]
-  const int32_t* cu_seqlens;       // [B+1] or null
   __nv_bfloat16* conv_windows;     // [B, steps, D, 3] or null
   const __nv_bfloat16* hidden;     // [T, H_in]
   const __nv_bfloat16* w_db;       // [N_db, H_in]
@@ -212,14 +211,8 @@ __global__ void __launch_bounds__(128) gdp_decode_prep_kernel(const PrepParams p
   const int32_t slot = p.slots[b];
   if (slot < 0) return;
 
-  int bos, seqlen;
-  if (p.cu_seqlens) {
-    bos = p.cu_seqlens[b];
-    seqlen = p.cu_seqlens[b + 1] - bos;
-  } else {
-    bos = b * p.steps;
-    seqlen = p.steps;
-  }
+  const int bos = b * p.steps;
+  const int seqlen = p.steps;
   if (seqlen <= 0) return;
 
   const bool fast_cs = (p.stride_cs2 == 1) && (p.stride_cs1 == 3) && (c0 + kPrepConvBlock <= p.D);
@@ -325,8 +318,7 @@ struct GdpParams {
   float* h0;  // [slots, HV, V=64, K=128]
   int64_t h0_stride;
   const int32_t* h0_indices;
-  const int32_t* cu_seqlens;
-  int T;  // tokens per seq if cu_seqlens == nullptr
+  int T;  // tokens per sequence
   __nv_bfloat16* o;
   // optional intermediate states
   void* inter;
@@ -367,14 +359,8 @@ __global__ void __launch_bounds__(128) gdp_run_kernel(const GdpParams p) {
   const int sub_lane = lane & 7;      // 0..7 (8 lanes per row, 16 floats/lane)
   const int row = vh * kBlockV + warp * 4 + row_in_warp;
 
-  int bos, T;
-  if (p.cu_seqlens) {
-    bos = p.cu_seqlens[n];
-    T = p.cu_seqlens[n + 1] - bos;
-  } else {
-    bos = n * p.T;
-    T = p.T;
-  }
+  const int bos = n * p.T;
+  const int T = p.T;
 
   const int64_t slot = p.h0_indices[n];
   const int64_t ring_slot = p.ring_k ? p.ring_indices[n] : -1;
@@ -502,8 +488,6 @@ struct GdpCommitParams {
   const __nv_bfloat16 *raw_k, *raw_v;  // [layers, B, H, S, 3, 128], [layers, B, HV, S, 3, 64]
   const float *gates, *betas;          // [layers, B, HV, S], [layers, B, HV, S, 3]
   const int32_t *slots, *counts;
-  float* out;
-  bool inplace;
   int B, H, HV, S;
 };
 
@@ -562,11 +546,9 @@ __global__ void __launch_bounds__(128) gdp_commit_kernel(const GdpCommitParams p
     __syncthreads();
   }
 
-  float* dst = p.inplace
-                   ? p.out + layer * p.state_layer + slot * p.state_slot +
-                         (static_cast<int64_t>(hv) * kV + row) * kK
-                   : p.out + ((lb * p.HV + hv) * kV + row) * static_cast<int64_t>(kK);
-  store_row16(dst, h, sub_lane);
+  store_row16(p.state + layer * p.state_layer + slot * p.state_slot +
+                  (static_cast<int64_t>(hv) * kV + row) * kK,
+              h, sub_lane);
 }
 
 // ================================================================
@@ -683,8 +665,8 @@ const __nv_bfloat16* bf16_ptr(const torch::Tensor& t) { return reinterpret_cast<
 std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
     torch::Tensor x, torch::Tensor conv_state, torch::Tensor conv_w, torch::Tensor slots,
     c10::optional<torch::Tensor> hidden, c10::optional<torch::Tensor> w_db,
-    c10::optional<torch::Tensor> cu_seqlens, c10::optional<torch::Tensor> conv_windows,
-    int64_t steps, bool inplace_conv, c10::optional<torch::Tensor> db_in) {
+    c10::optional<torch::Tensor> conv_windows, int64_t steps, bool inplace_conv,
+    c10::optional<torch::Tensor> db_in) {
   const c10::cuda::CUDAGuard guard(x.device());
   const int T = static_cast<int>(x.size(0)), D = static_cast<int>(x.size(1)), B = static_cast<int>(slots.size(0));
   TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.stride(1) == 1 && D % 4 == 0, "gdp_decode_prep requires BF16 contiguous last dim with D % 4 == 0");
@@ -711,7 +693,7 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
   PrepParams p{};
   p.x = bf16_ptr(x); p.x_out = reinterpret_cast<__nv_bfloat16*>(x_out.data_ptr());
   p.conv_state = reinterpret_cast<__nv_bfloat16*>(conv_state.data_ptr()); p.conv_w = bf16_ptr(conv_w);
-  p.slots = slots.data_ptr<int32_t>(); p.cu_seqlens = cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr;
+  p.slots = slots.data_ptr<int32_t>();
   p.is_verify = conv_windows.has_value();
   if (p.is_verify) {
     TORCH_CHECK(conv_windows->dtype() == torch::kBFloat16 && conv_windows->size(2) == D && conv_windows->size(3) == 3);
@@ -749,8 +731,6 @@ torch::Tensor gdp_recurrence(
     double scale,
     torch::Tensor h0,
     torch::Tensor h0_indices,
-    c10::optional<torch::Tensor> cu_seqlens,
-    int64_t n_seqs,
     bool inplace_update,
     c10::optional<torch::Tensor> inter,
     c10::optional<torch::Tensor> inter_indices,
@@ -760,7 +740,7 @@ torch::Tensor gdp_recurrence(
     c10::optional<torch::Tensor> ring_beta,
     c10::optional<torch::Tensor> ring_indices) {
   const c10::cuda::CUDAGuard guard(q.device());
-  const int64_t tokens = q.size(0);
+  const int64_t tokens = q.size(0), n_seqs = h0_indices.numel();
   const int H = static_cast<int>(q.size(1));
   const int HV = static_cast<int>(v.size(1));
   TORCH_CHECK(q.dtype() == torch::kBFloat16 && k.dtype() == torch::kBFloat16 && v.dtype() == torch::kBFloat16);
@@ -776,7 +756,7 @@ torch::Tensor gdp_recurrence(
   auto o = torch::empty({tokens, HV, kV}, q.options());
   if (tokens == 0) return o;
   TORCH_CHECK(n_seqs > 0, "n_seqs must be positive when tokens > 0");
-  TORCH_CHECK(cu_seqlens || tokens % n_seqs == 0, "tokens must be divisible by n_seqs without cu_seqlens");
+  TORCH_CHECK(tokens % n_seqs == 0, "tokens must be divisible by the number of sequences");
 
   GdpParams p{};
   p.q = bf16_ptr(q); p.k = bf16_ptr(k); p.v = bf16_ptr(v);
@@ -787,8 +767,7 @@ torch::Tensor gdp_recurrence(
 
   p.A_log = A_log.data_ptr<float>(); p.dt_bias = dt_bias.data_ptr(); p.dt_bias_f32 = dt_bias.dtype() == torch::kFloat;
   p.scale = static_cast<float>(scale); p.h0 = h0.data_ptr<float>(); p.h0_stride = h0.stride(0);
-  p.h0_indices = h0_indices.data_ptr<int32_t>(); p.cu_seqlens = cu_seqlens ? cu_seqlens->data_ptr<int32_t>() : nullptr;
-  p.T = cu_seqlens ? 0 : static_cast<int>(tokens / n_seqs);
+  p.h0_indices = h0_indices.data_ptr<int32_t>(); p.T = static_cast<int>(tokens / n_seqs);
   p.o = reinterpret_cast<__nv_bfloat16*>(o.data_ptr()); p.H = H; p.HV = HV; p.inplace_update = inplace_update;
 
   if (inter) {
@@ -813,7 +792,7 @@ torch::Tensor gdp_recurrence(
 
 void gdp_commit(
     torch::Tensor state, torch::Tensor raw_k, torch::Tensor raw_v, torch::Tensor gates,
-    torch::Tensor betas, torch::Tensor slots, torch::Tensor counts, torch::Tensor out) {
+    torch::Tensor betas, torch::Tensor slots, torch::Tensor counts) {
   const c10::cuda::CUDAGuard guard(state.device());
   TORCH_CHECK(state.dtype() == torch::kFloat && state.size(3) == kV && state.size(4) == kK &&
               state.stride(4) == 1 && state.stride(3) == kK && state.stride(2) == kV * kK);
@@ -822,8 +801,7 @@ void gdp_commit(
   GdpCommitParams p{
       state.data_ptr<float>(), state.stride(0), state.stride(1),
       bf16_ptr(raw_k), bf16_ptr(raw_v), gates.data_ptr<float>(), betas.data_ptr<float>(),
-      slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), out.data_ptr<float>(),
-      out.data_ptr() == state.data_ptr(), static_cast<int>(raw_v.size(1)),
+      slots.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), static_cast<int>(raw_v.size(1)),
       static_cast<int>(raw_k.size(2)), static_cast<int>(raw_v.size(2)), static_cast<int>(raw_v.size(3))};
   if (slots.numel() == 0) return;
   gdp_commit_kernel<<<dim3(static_cast<unsigned>(slots.numel()), static_cast<unsigned>(layers * p.HV * 4)),
