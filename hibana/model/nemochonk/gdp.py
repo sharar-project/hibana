@@ -234,7 +234,7 @@ class NemoChonkGdp(nn.Module):
         has_ckpts = bool(plan.checkpoints)
         res = gdp_prefill(
             q, k, v, g, beta, initial_state=ssm_states, initial_state_indices=plan.cache_indices,
-            has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc,
+            has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc, seq_lens_cpu=plan.seq_lens,
             inplace_state=True, return_chunk_states=has_ckpts,
             stable_numerics=exact or cfg.stable_numerics,
         )

@@ -11,13 +11,16 @@ Computes exact U=3 GDP over packed varlen sequences (`cu_seqlens`) without 3x to
 """
 from __future__ import annotations
 
+import functools
+from itertools import accumulate
+
 import torch
 import triton
 import triton.language as tl
 
 from triton.language.extra.cuda import libdevice
 from hibana.engine.config import current
-from hibana.kernels.fla.index import prepare_chunk_indices, prepare_chunk_offsets
+from hibana.engine.upload import upload
 
 BT: tl.constexpr = tl.constexpr(16)  # tokens per chunk; 3 * 16 = 48 Householder steps (3 blocks of 16)
 
@@ -763,6 +766,15 @@ def gdp_g_beta_fused(
     return g_out, b_out
 
 
+@functools.lru_cache(maxsize=4)
+def _chunk_plan(seq_lens: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """The (sequence, chunk) pair of every `BT`-token chunk and each sequence's first chunk, from the CPU lengths:
+    one upload for all the layers of a forward and no length read back from the GPU."""
+    counts = [(n + int(BT) - 1) // int(BT) for n in seq_lens]
+    indices = [(i, c) for i, n in enumerate(counts) for c in range(n)]
+    return upload(indices, dtype, device), upload((0, *accumulate(counts)), torch.int64, device)
+
+
 def gdp_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -774,8 +786,7 @@ def gdp_prefill(
     initial_state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    chunk_indices: torch.Tensor | None = None,
-    chunk_offsets: torch.Tensor | None = None,
+    seq_lens_cpu: tuple[int, ...] | None = None,
     scale: float | None = None,
     inplace_state: bool = True,
     return_chunk_states: bool = False,
@@ -793,6 +804,7 @@ def gdp_prefill(
         initial_state_indices: optional `[N]` int32 pool slots (`-1` skips)
         has_initial_state: optional `[N]` bool
         cu_seqlens: optional `[N + 1]` int32/int64 cumulative sequence lengths
+        seq_lens_cpu: the `N` positive sequence lengths on the CPU, required with `cu_seqlens`
         stable_numerics: optional override for IEEE FP32 recurrence & intermediates (`current().stable_numerics` if None)
     Returns:
         `out` `[T, HV, V]` BF16 (or `(out, h_chunks)` when `return_chunk_states=True`).
@@ -817,10 +829,9 @@ def gdp_prefill(
     is_varlen = cu_seqlens is not None
     if is_varlen:
         n_seqs = cu_seqlens.numel() - 1
-        if chunk_indices is None:
-            chunk_indices = prepare_chunk_indices(cu_seqlens, int(BT))
-        if chunk_offsets is None:
-            chunk_offsets = prepare_chunk_offsets(cu_seqlens, int(BT))
+        if seq_lens_cpu is None or len(seq_lens_cpu) != n_seqs:
+            raise ValueError("gdp_prefill needs the CPU sequence lengths that cu_seqlens accumulates")
+        chunk_indices, chunk_offsets = _chunk_plan(tuple(seq_lens_cpu), cu_seqlens.dtype, cu_seqlens.device)
         nt = chunk_indices.shape[0]
         grid_nh = hv
     else:

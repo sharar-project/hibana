@@ -240,9 +240,13 @@ def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
     hi[0] = False
     pool_ho = pool_init.clone()
 
-    res = gdp_prefill(q, k, v, g, beta, initial_state=pool_ho, initial_state_indices=slots,
-                      has_initial_state=hi if len(seq_lens) > 1 else None, cu_seqlens=cu if len(seq_lens) > 1 else None,
-                      return_chunk_states=chunked, stable_numerics=(T >= 2000))
+    torch.cuda.set_sync_debug_mode("error")  # the chunk plan comes from the CPU lengths: nothing is read back
+    try:
+        res = gdp_prefill(q, k, v, g, beta, initial_state=pool_ho, initial_state_indices=slots,
+                          has_initial_state=hi if len(seq_lens) > 1 else None, cu_seqlens=cu if len(seq_lens) > 1 else None,
+                          seq_lens_cpu=tuple(seq_lens), return_chunk_states=chunked, stable_numerics=(T >= 2000))
+    finally:
+        torch.cuda.set_sync_debug_mode(0)
     out, hc = res if chunked else (res, None)
     ref_hc = []
     for b in range(len(seq_lens)):
