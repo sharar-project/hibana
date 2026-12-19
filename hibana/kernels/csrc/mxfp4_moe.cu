@@ -1172,13 +1172,17 @@ __global__ void __launch_bounds__(256) budget_route_rank_kernel(
     uint32_t* __restrict__ d_core,
     uint32_t* __restrict__ d_top1,
     uint8_t* __restrict__ d_real,
-    int E, int stride_l, int keep, int steps, bool has_bias, bool has_slots) {
+    int E, int stride_l, int keep, int min_keep, int budget, int per_request, int min_cap, int steps,
+    bool has_bias, bool has_slots) {
   __shared__ uint64_t s_sort[kN];
   __shared__ float s_sc[kN];
 
   const int r = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const bool real = (!has_slots || __ldg(slots + (r / steps)) != 0);
+  // a graph captured for b requests also replays fewer: the guarantee follows the live requests, like the cap
+  const bool live_guar = has_slots && min_keep >= 0;
+  const bool live_req = live_guar && (tid + 1) * steps <= static_cast<int>(gridDim.x) && __ldg(slots + tid) != 0;
 
   for (int col = tid; col < kN; col += 256) {
     uint64_t packed = static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(col));
@@ -1193,7 +1197,13 @@ __global__ void __launch_bounds__(256) budget_route_rank_kernel(
     s_sc[col] = sc;
     s_sort[col] = packed;
   }
-  __syncthreads();
+  const int reqs = __syncthreads_count(live_req);  // the barrier the sort needs, counting live requests on the way
+  int guar = keep;
+  if (live_guar) {  // max(min(min_keep, keep), min(keep, 2 * cap / rows)) counted down: a division lengthens the kernel
+    const int cap = per_request > 0 ? min(budget, max(min_cap, per_request * reqs)) : budget;
+    const int floor_g = min(min_keep, keep);
+    while (guar > floor_g && guar * reqs * steps > 2 * cap) --guar;
+  }
 
   block_bitonic_sort_desc<kN>(s_sort, tid);
 
@@ -1203,7 +1213,7 @@ __global__ void __launch_bounds__(256) budget_route_rank_kernel(
     d_cand_sc[r * kBudgetCand + tid] = (eid < E) ? s_sc[eid] : 0.0f;
     if (real && eid < E) {
       if (tid == 0) atomicOr(&d_top1[eid >> 5], 1u << (eid & 31));
-      if (tid < keep) atomicOr(&d_core[eid >> 5], 1u << (eid & 31));
+      if (tid < guar) atomicOr(&d_core[eid >> 5], 1u << (eid & 31));
     }
   }
   if (tid == 0) {
@@ -1619,7 +1629,8 @@ void sigmoid_score_route_budget_cuda(
     int64_t steps,
     int64_t per_request,
     int64_t min_cap,
-    bool strict) {
+    bool strict,
+    int64_t min_keep) {
   const c10::cuda::CUDAGuard guard(logits.device());
   const int R = static_cast<int>(logits.size(0));
   const int E = static_cast<int>(logits.size(1));
@@ -1649,7 +1660,8 @@ void sigmoid_score_route_budget_cuda(
     budget_route_rank_kernel<scalar_t, bias_t, kN><<<static_cast<unsigned>(R), 256, 0, stream>>>(
         reinterpret_cast<const scalar_t*>(logits.data_ptr()),
         bias_ptr, slots_ptr, d_cand_id, d_cand_sc, d_core, d_top1, d_real,
-        E, stride_l, static_cast<int>(keep), static_cast<int>(steps), has_bias, has_slots);
+        E, stride_l, static_cast<int>(keep), static_cast<int>(min_keep), static_cast<int>(budget),
+        static_cast<int>(per_request), static_cast<int>(min_cap), static_cast<int>(steps), has_bias, has_slots);
     budget_route_select_pick_kernel<scalar_t, bias_t, kN, decltype(strict_c)::value>
         <<<1, 256, 0, stream>>>(
             reinterpret_cast<const scalar_t*>(logits.data_ptr()),

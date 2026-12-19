@@ -144,9 +144,12 @@ def sigmoid_score_route_budget(
     per_request: int = 0,
     min_cap: int = 0,
     strict: bool = False,
+    min_keep: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Budgeted expert sharing for sigmoid + score-space bias routing (`routed_scale=3.16`), for CUDA logits of at
-    most `BUDGET_MAX_ROWS` rows and 1024 experts."""
+    most `BUDGET_MAX_ROWS` rows and 1024 experts. Each live row keeps its top `keep`; with `slots` and `min_keep`,
+    `keep` is the most and the kernel guarantees `max(min(min_keep, keep), min(keep, 2 * cap // live rows))` from the
+    live requests on the device."""
     r, e = logits.shape
     dev = logits.device
     ids = torch.empty((r, k), dtype=torch.int32, device=dev)
@@ -162,6 +165,7 @@ def sigmoid_score_route_budget(
         and e <= 1024
         and k <= min(_ROUTE_CANDIDATES, e)
         and keep >= 0
+        and (min_keep is None or min_keep >= 0)
         and (
             router_biases is None
             or (
@@ -178,7 +182,7 @@ def sigmoid_score_route_budget(
         )
     _module().sigmoid_score_route_budget_cuda(
         logits, router_biases, slots, ids, w,
-        k, keep, budget, float(routed_scale), steps, per_request, min_cap, strict,
+        k, keep, budget, float(routed_scale), steps, per_request, min_cap, strict, -1 if min_keep is None else min_keep,
     )
     return ids, w
 

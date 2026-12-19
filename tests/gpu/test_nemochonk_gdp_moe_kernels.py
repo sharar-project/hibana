@@ -377,8 +377,9 @@ def test_k8_k12_r3_r4_mxfp8_router_rmsnorm_and_95b_dims(monkeypatch):
                                       torch.sigmoid(torch.randn(32, 24, 3, device=dev)) * 0.3, initial_state=p95, initial_state_indices=torch.zeros(1, dtype=torch.int32, device=dev))).all()
 
 
-@pytest.mark.parametrize("batch,steps,keep,budget,per_req", [(4, 6, 4, 48, 16), (8, 6, 4, 48, 16), (1, 1, 2, 18, 16)])
-def test_k10_route_budget_strict_skew_and_negative_underflow(batch, steps, keep, budget, per_req):
+@pytest.mark.parametrize("batch,steps,keep,budget,per_req,n_live", [(4, 6, 4, 48, 16, None), (8, 6, 4, 48, 16, None), (1, 1, 2, 18, 16, None),
+                                                                 (16, 4, 6, 128, 24, 9), (16, 4, 6, 128, 24, 11), (16, 4, 6, 128, 24, 13)])
+def test_k10_route_budget_strict_skew_and_negative_underflow(batch, steps, keep, budget, per_req, n_live):
     dev, r, e, k = "cuda", batch * steps, 512, 10
     torch.manual_seed(700 + r)
     logits = torch.full((r, e), -6.0, dtype=torch.bfloat16, device=dev)
@@ -388,8 +389,13 @@ def test_k10_route_budget_strict_skew_and_negative_underflow(batch, steps, keep,
             logits[req * steps + s, base : base + k] = 4.0 + torch.linspace(0.5, 0.05, k, device=dev, dtype=torch.bfloat16)
     bias, slots = torch.randn((e,), dtype=torch.float32, device=dev) * 0.05, torch.arange(1, batch + 1, dtype=torch.int32, device=dev)
     if batch >= 4:
-        slots[-1] = 0
-    ids, wts = sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, per_request=per_req, min_cap=16, strict=True)
+        slots[-1 if n_live is None else n_live:] = 0
+    min_keep = None if n_live is None else 2
+    ids, wts = sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, per_request=per_req, min_cap=16, strict=True, min_keep=min_keep)
+    if n_live is not None:  # a padded call guarantees what the live requests alone would get (6, 5, 4 here)
+        guar = max(2, min(keep, 2 * min(budget, per_req * n_live) // (n_live * steps)))
+        ids_g, wts_g = sigmoid_score_route_budget(logits, bias, k, guar, budget, routed_scale=3.16, slots=slots, steps=steps, per_request=per_req, min_cap=16, strict=True)
+        assert torch.equal(ids, ids_g) and torch.equal(wts, wts_g)
     live = torch.repeat_interleave(slots != 0, steps)
     assert len(set(ids[live].reshape(-1).tolist()) - {e}) <= budget
     for row in range(r):

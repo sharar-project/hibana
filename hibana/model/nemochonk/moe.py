@@ -183,10 +183,12 @@ class NemoChonkShortcutMoe(nn.Module):
             # the budget kernel takes at most BUDGET_MAX_ROWS rows; a larger call keeps each row's own top `keep`
             if self.keep and self.budget and router_logits.shape[0] <= BUDGET_MAX_ROWS:
                 max_experts = self._cap(router_logits.shape[0], steps)
+                # with slots the kernel applies guarantee() to the live requests: a graph's padded rows would shrink it
+                keep, min_keep = (self.keep, self.MIN_GUARANTEE) if slots is not None else (self.guarantee(router_logits.shape[0], steps), None)
                 ids, weights = sigmoid_score_route_budget(
-                    router_logits, self.router_biases, self.topk, self.guarantee(router_logits.shape[0], steps),
+                    router_logits, self.router_biases, self.topk, keep,
                     self.budget, routed_scale=self.routed_scale, slots=slots, steps=steps,
-                    per_request=self.per_request, min_cap=self.MIN_CAP, strict=True,
+                    per_request=self.per_request, min_cap=self.MIN_CAP, strict=True, min_keep=min_keep,
                 )
             else:
                 ids, weights = sigmoid_score_route(
