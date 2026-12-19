@@ -3,7 +3,7 @@
 Computes exact U=3 GDP over packed varlen sequences (`cu_seqlens`) without 3x token expansion into `fla`:
 - Chunk size `BT = 16` tokens -> `3 * 16 = 48` Householder updates partitioned into 3 exact `[16, ...]` blocks.
 - Default fast path (`stable_numerics=False`): GQA-shared Stage 1 (`_gdp_intra_gqa_kernel`)
-  computes `q_norm`, `k_norm`, and `K @ K^T` once per GQA Q/K head (`H=8` vs `HV=24`), solves `(I+A)^{-1}`
+  computes `q_norm`, `k_norm`, and `K @ K^T` once per Q/K head for its `HV // H` value heads, solves `(I+A)^{-1}`
   via exact 4-step Neumann doubling, and writes `W, U`; fused Stage 2+3 (`_gdp_fwd_ho_gqa_kernel`)
   streams recurrence + output in registers without `v_new_buf` or `h_chunks_buf`.
 - Exact precision path (`stable_numerics=True`): `_gdp_intra_hilo_kernel` + `_gdp_fwd_ho_hilo_kernel` keep FP32

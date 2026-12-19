@@ -144,7 +144,7 @@ def test_k3_gdp_decode_verify_and_bit_exact_commit(B, steps):
     from hibana.kernels.gdp import gdp_decode, gdp_verify, rms_norm_gated
 
     torch.manual_seed(21 + B * 10 + steps)
-    dev, layers, H, HV, K, V, U = "cuda", 2, 8, 24, 128, 64, 3
+    dev, layers, H, HV, K, V, U = "cuda", 2, 24, 24, 128, 64, 3
     class _MockPool:
         def __init__(self):
             self.ssm_all = torch.randn((layers, 8, HV, V, K), dtype=torch.float32, device=dev) * 0.25
