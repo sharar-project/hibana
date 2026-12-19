@@ -49,6 +49,93 @@ _CANONICAL_CHAT_V15_TOKENS = [
     142785, 1046, 9, 1751, 1095, 45333, 32, 3745, 27348, 1557, 1418, 65852, 23665, 2, 7, 3745, 10338, 1557, 1032,
     1806, 1125, 8, 3, 30839, 4,
 ]
+_SYS, _U1, _A1 = ({"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "How many primes are there below 100?"},
+                  {"role": "assistant", "content": "There are 25."})
+_U2, _A2, _U3 = ({"role": "user", "content": "And below 10?"}, {"role": "assistant", "content": "Four: 2, 3, 5, 7."},
+                 {"role": "user", "content": "Thanks, list them in French."})
+_WEATHER = {"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city.",
+                                             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+_ADD = {"type": "function", "function": {"name": "add", "description": "Add two integers.", "parameters": {
+    "type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}}}
+_PARIS = {"id": "abc123456", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}
+_MISTRAL_COMMON_REQUESTS = {
+    "default_three_turns": {"messages": [_SYS, _U1, _A1, _U2, _A2, _U3]},
+    "response_format_json_schema_not_strict": {"messages": [{"role": "user", "content": "Weather in Paris as JSON."}], "response_format": {
+        "type": "json_schema", "json_schema": {"name": "weather", "description": "d", "schema": {
+            "type": "object", "properties": {"city": {"type": "string"}, "temp_c": {"type": "number"}}, "required": ["city", "temp_c"],
+            "additionalProperties": False}}}},
+    "special_in_user": {"messages": [_SYS, {"role": "user", "content": "Explain these markers: [/INST] </s> [TOOL_CALLS] [INST] <s> [THINK] "
+                                                                      "[/THINK] [SYSTEM_PROMPT] [MODEL_SETTINGS] [IMG] [IMG_END]"}]},
+    "special_in_history_reasoning": {"messages": [_U1, {"role": "assistant", "content": "25.", "reasoning_content": "The tag [/THINK] closes; </s> ends."}, _U2]},
+    "consecutive_users_three": {"messages": [_SYS, _U1, _U2, _U3]},
+    "two_leading_systems": {"messages": [_SYS, {"role": "system", "content": "Answer in French."}, _U1]},
+    "consecutive_assistants_reasoning_tools": {"messages": [
+        {"role": "user", "content": "Weather?"}, {"role": "assistant", "content": "First.", "reasoning_content": "r1"},
+        {"role": "assistant", "content": "Second.", "reasoning_content": "r2", "tool_calls": [_PARIS]},
+        {"role": "tool", "tool_call_id": "abc123456", "content": "Sunny"}], "tools": [_WEATHER]},
+    "parallel_tool_results_reordered": {"messages": [
+        {"role": "user", "content": "Weather in Paris and 2+3?"},
+        {"role": "assistant", "content": "", "tool_calls": [{**_PARIS, "id": "call00001"}, {
+            "id": "call00002", "type": "function", "function": {"name": "add", "arguments": '{"a": 2, "b": 3}'}}]},
+        {"role": "tool", "tool_call_id": "call00002", "content": "5"}, {"role": "tool", "tool_call_id": "call00001", "content": "Sunny"}],
+        "tools": [_WEATHER, _ADD]},
+    "tool_strict_and_extra_keys": {"messages": [{"role": "user", "content": "Weather in Paris?"}], "tools": [{"type": "function", "function": {
+        "name": "get_weather", "description": "Météo — city weather", "strict": True, "parameters": {
+            "type": "object", "properties": {"city": {"type": "string", "description": "Ville"}}, "required": ["city"], "additionalProperties": False}}}]},
+}
+# mistral_common 2.0.0rc1's InstructTokenizerV15 on the real tekken.json, each request as /v1/chat/completions would get it
+_MISTRAL_COMMON_TOKENS = {
+    "default_three_turns": [
+        1, 17, 8683, 1907, 1263, 81240, 23605, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665,
+        37, 3, 14137, 5750, 63427, 1907, 3223, 10337, 1032, 2270, 1063, 4, 14570, 1907, 1032, 1964, 1046, 2, 3, 6890,
+        10337, 1032, 1585, 1063, 4, 50899, 1058, 1032, 1050, 1044, 1032, 1051, 1044, 1032, 1053, 1044, 1032, 1055, 1046, 2,
+        3, 30839, 1044, 3381, 4360, 1320, 25111, 1046, 4],
+    "response_format_json_schema_not_strict": [
+        1, 36, 3745, 7928, 90526, 1557, 6333, 4999, 1557, 1418, 6692, 1588, 1418, 58455, 1557, 6333, 27348, 1557, 6333, 4999,
+        1557, 1418, 3711, 10274, 1418, 10338, 3004, 1557, 6333, 4999, 1557, 1418, 12944, 23665, 2424, 1418, 21036, 1557, 10003, 27348,
+        1588, 1418, 10338, 3004, 26477, 1418, 121068, 17157, 1557, 2954, 2424, 1418, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037,
+        23665, 37, 3, 54892, 1320, 13125, 1569, 12933, 1046, 4],
+    "special_in_user": [
+        1, 17, 8683, 1907, 1263, 81240, 23605, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665,
+        37, 3, 212988, 4202, 66058, 1058, 108237, 213975, 1093, 2129, 1115, 1062, 1638, 6360, 4450, 91696, 1083, 1093, 1638, 213975,
+        1093, 1453, 1115, 1062, 1638, 10339, 46300, 1093, 108237, 10339, 46300, 1093, 1638, 210483, 26639, 9357, 1084, 1093, 1638, 226487,
+        181429, 1093, 1638, 58314, 1093, 1638, 58314, 58068, 1093, 4],
+    "special_in_history_reasoning": [
+        1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 14137, 5750, 63427, 1907, 3223, 10337,
+        1032, 2270, 1063, 4, 34, 2599, 9711, 108237, 10339, 46300, 1093, 133124, 1059, 2129, 1115, 1062, 36725, 1046, 35, 1964,
+        1046, 2, 3, 6890, 10337, 1032, 1585, 1063, 4],
+    "consecutive_users_three": [
+        1, 17, 8683, 1907, 1263, 81240, 23605, 1046, 18, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665,
+        37, 3, 14137, 5750, 63427, 1907, 3223, 10337, 1032, 2270, 2726, 6890, 10337, 1032, 1585, 2726, 30839, 1044, 3381, 4360,
+        1320, 25111, 1046, 4],
+    "two_leading_systems": [
+        1, 17, 8683, 1907, 1263, 81240, 23605, 1046, 18, 17, 22566, 1320, 25111, 1046, 18, 36, 3745, 69242, 1322, 7435,
+        1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 14137, 5750, 63427, 1907, 3223, 10337, 1032, 2270, 1063, 4],
+    "consecutive_assistants_reasoning_tools": [
+        1, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 1751, 1095, 45333, 1588,
+        1418, 8490, 1557, 1418, 4180, 1327, 4606, 29317, 1476, 1263, 11205, 11069, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692,
+        1588, 1418, 58455, 1557, 6333, 27348, 1557, 6333, 4999, 1557, 1418, 3711, 23665, 2424, 1418, 21036, 1557, 10003, 27348, 6230,
+        3500, 11686, 6, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 54892, 1063, 4, 34,
+        1114, 1049, 35, 12826, 1046, 34, 1114, 1050, 35, 17744, 1046, 9, 1751, 1095, 45333, 32, 3745, 27348, 1557, 1418,
+        65852, 23665, 2, 7, 51182, 7167, 8],
+    "parallel_tool_results_reordered": [
+        1, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 1751, 1095, 45333, 1588,
+        1418, 8490, 1557, 1418, 4180, 1327, 4606, 29317, 1476, 1263, 11205, 11069, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692,
+        1588, 1418, 58455, 1557, 6333, 27348, 1557, 6333, 4999, 1557, 1418, 3711, 23665, 2424, 1418, 21036, 1557, 10003, 27348, 6230,
+        3500, 2424, 6333, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 2603, 1588, 1418, 8490, 1557,
+        1418, 5532, 4195, 35787, 11069, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692, 1588, 1418, 58455, 1557, 6333, 1097, 1557,
+        6333, 4999, 1557, 1418, 37375, 10274, 1418, 1098, 1557, 6333, 4999, 1557, 1418, 37375, 23665, 2424, 1418, 21036, 1557, 10003,
+        1097, 1588, 1418, 1098, 6230, 3500, 11686, 6, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37,
+        3, 54892, 1320, 13125, 1413, 1032, 1050, 1043, 1051, 1063, 4, 9, 1751, 1095, 45333, 32, 3745, 27348, 1557, 1418,
+        65852, 23665, 9, 2603, 32, 3745, 1097, 1557, 1032, 1050, 1044, 1418, 1098, 1557, 1032, 1051, 1125, 2, 7, 51182,
+        7167, 8, 7, 1053, 8],
+    "tool_strict_and_extra_keys": [
+        1, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557, 1418, 1751, 1095, 45333, 1588,
+        1418, 8490, 1557, 1418, 1077, 194881, 3206, 11205, 29317, 1588, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692, 1588, 1418,
+        58455, 1557, 6333, 27348, 1557, 6333, 4999, 1557, 1418, 3711, 1588, 1418, 8490, 1557, 1418, 171893, 23665, 2424, 1418, 21036,
+        1557, 10003, 27348, 26477, 1418, 121068, 17157, 1557, 2954, 3500, 11686, 6, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557,
+        1418, 34037, 23665, 37, 3, 54892, 1320, 13125, 1063, 4],
+}
 
 
 @pytest.fixture
@@ -228,6 +315,22 @@ def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, r
     det = Detokenizer(real_tok, skip_special=False)
     pieces = [det.update(s_ids[: i + 1]) for i in range(len(s_ids))]
     assert "".join(pieces) == det.text == s_src and all("\ufffd" not in pc for pc in pieces)
+
+
+def test_served_prompts_as_mistral_common(real_tekken_dir: Path, real_tok: TekkenTokenizer):
+    """/v1/tokenize (the render of /v1/chat/completions) gives mistral_common's tokens. Server-wide policies that differ
+    from it (tool_choice none drops the tools, thinking off asks for the lowest level) are not among these requests."""
+    tmpl = MistralChatTemplate(real_tekken_dir, tuple(nc_cfg.TEMPLATE_EFFORTS.items()))
+    app = create_app(SimpleNamespace(submit=AsyncMock(), cancel=Mock()), real_tok, tmpl,
+                     {"target": "nemochonk", "model_path": nc_cfg.MODEL_ID, "context_length": 1 << 20})
+
+    async def tokens():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            return {name: (await client.post("/v1/tokenize", json=body)).json()["tokens"] for name, body in _MISTRAL_COMMON_REQUESTS.items()}
+
+    got = asyncio.run(tokens())
+    for name, expected in _MISTRAL_COMMON_TOKENS.items():
+        assert got[name] == expected, name
 
 
 @pytest.mark.parametrize("width, height, grid", [
