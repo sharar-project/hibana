@@ -1,4 +1,4 @@
-"""Tekken v15 tokenizer, Mistral v15 chat template, Detokenizer, MistralParser, xgrammar, and vLLM/mistral_common parity."""
+"""Tekken v15 tokenizer, Mistral v15 chat template, Detokenizer, MistralParser, xgrammar, and the canonical v15 token vectors."""
 from __future__ import annotations
 
 import asyncio
