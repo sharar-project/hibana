@@ -449,11 +449,10 @@ class Mxfp8Linear:
         x2 = x.reshape(-1, x.shape[-1])
         m, k = x2.shape
         if self.w3 is not None:
-            from hibana.kernels import ops
+            from hibana.kernels import ops, w3
 
-            if x2.dtype == torch.bfloat16 and ops.w3_decode(self, m):
-                from hibana.kernels import w3
-
+            # the narrow kernel's rows, the limit NemoChonk's explicit 3-bit calls use, so one layer never mixes formats
+            if x2.dtype == torch.bfloat16 and ops.w3_decode(self, m, w3.NARROW_ROWS):
                 y = w3.w3_linear(x2, self.w3).view(*lead, self.out_features)
                 return y if out_dtype == torch.bfloat16 else y.to(out_dtype)
         if m == 0:

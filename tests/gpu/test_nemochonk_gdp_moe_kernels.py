@@ -313,6 +313,14 @@ def test_k8_k12_r3_r4_mxfp8_router_rmsnorm_and_95b_dims(monkeypatch):
             gr, gf = _cg(lambda: (torch.mm(x, moe.gate_weight.t(), out_dtype=torch.float32), dense_clamped_relu2_ffn(x, w1, w2, 16.0)))
             assert torch.equal(gr, r_mm) and torch.isfinite(gf).all()
 
+    from hibana.kernels import w3
+    w3_lin = Mxfp8Linear.from_bf16(torch.randn((256, D), dtype=torch.bfloat16, device=dev) * 0.25)
+    plain, w3_lin.w3 = Mxfp8Linear(w3_lin.weight, w3_lin.weight_scale), w3.pack(w3_lin.dequantize(), w3.DEFAULT_CODEBOOK)
+    with engine_config.using(engine_config.current().replace(w3_decode=True)):
+        for M in (64, 65):  # the attached 3-bit copy serves w3.NARROW_ROWS rows, as the model's explicit 3-bit calls
+            x = torch.randn((M, D), dtype=torch.bfloat16, device=dev)
+            assert torch.equal(w3_lin(x), w3.w3_linear(x, w3_lin.w3) if M <= w3.NARROW_ROWS else plain(x))
+
     wq, wk = Mxfp8Linear.from_bf16(torch.randn((256, D), dtype=torch.bfloat16, device=dev) * 0.25), Mxfp8Linear.from_bf16(torch.randn((256, D), dtype=torch.bfloat16, device=dev) * 0.25)
     wqkv = Mxfp8Linear.fuse([wq, wk])
     v0 = wqkv.slice(0, 256)

@@ -117,7 +117,4 @@ class NemoChonkAttention(nn.Module):
                 row_seq=side.row_seq if dense else None, positions=ctx.positions if dense else None,
                 sm_scale=self.sm_scale, splits=side.splits or None, workspace=side.splitk_workspace,
             )
-        out_in = attn_out.reshape(t, q_dim)
-        if self.wo.w3 is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
-            return w3.w3_linear(out_in, self.wo.w3)
-        return self.wo(out_in)
+        return self.wo(attn_out.reshape(t, q_dim))
