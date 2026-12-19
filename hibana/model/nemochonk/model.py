@@ -302,7 +302,7 @@ class NemoChonk(nn.Module):
         include_routed_proj: bool = True,
         include_experts: bool = True,
     ) -> str:
-        """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_calibrate.py`) for <=64-row decode/verify."""
+        """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_import.py`) for <=64-row decode/verify."""
         if isinstance(calibrated, (str, Path)):
             from hibana.weights.w3_checkpoint import CalibratedWeights
             calibrated = CalibratedWeights(calibrated, revision=self.target.model_revision)
