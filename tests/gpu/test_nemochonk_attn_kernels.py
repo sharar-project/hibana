@@ -304,3 +304,28 @@ def test_k6_k7_prefill_stride1_boundaries_and_cuda_graph():
         sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions, out=o_cg)
     g.replay()
     torch.testing.assert_close(o_cg, o_qo)
+
+
+@pytest.mark.parametrize("page_size", [1, 64])
+@pytest.mark.parametrize("steps", [2, 5, 7])
+def test_k6_score_mqa_verify_bitwise_and_graph(page_size, steps):
+    seq_lens = [2200, 2350, 2100]
+    q_lens = [steps] * len(seq_lens)
+    page_aux, kv_indices, kv_indptr, row_seq, positions, q_fp8, w_sc = _setup_k6(seq_lens, q_lens, page_size, 1700 + steps + page_size)
+    cap = 4096
+    ref = score_mqa(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, cap, write_masked_inf=True, verify_steps=1)
+    ver = score_mqa(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, cap, write_masked_inf=True, verify_steps=steps)
+    assert torch.equal(ref, ver)
+
+    # Scratch chunk smaller than total rows aligns to whole sequences and matches single-row warp path bit-for-bit.
+    scratch = torch.empty((steps * 2, cap), dtype=torch.float32, device="cuda")
+    tk_ref = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, verify_steps=1)
+    tk_ver = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, scores_scratch=scratch, verify_steps=steps)
+    assert torch.equal(tk_ref, tk_ver)
+
+    out_cg = torch.empty_like(tk_ver)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, scores_scratch=scratch, out=out_cg, verify_steps=steps)
+    g.replay()
+    assert torch.equal(out_cg, tk_ref)

@@ -102,7 +102,7 @@ def test_nemochonk_mtp_head_matches_vllm_reference(prefix_len: int):
     num_pages = prefix_len + 32
     head = NemoChonkMtpHead(w, torch.device("cuda"), model, num_pages=num_pages, padding_rows=4)
     assert head.moe.scales_swizzled is True
-    assert head.kv.k[0].dtype == torch.bfloat16 and head.kv.page_aux["idx.0"].shape == (num_pages + 4, 132)
+    assert head.kv.k[0].dtype == torch.uint8 and head.kv.k[0].shape == (num_pages + 4, 1, 1, 528) and head.kv.page_aux["idx.0"].shape == (num_pages + 4, 132)
 
     total = prefix_len + 3
     g = torch.Generator(device="cpu").manual_seed(55)
@@ -187,13 +187,13 @@ def test_gdp_device_accept_bitwise_and_spec_budget():
 
     with patch.object(Target, "snapshot_dir", return_value=Path("/tmp")), patch("hibana.cache.spec_budget.tensor_bytes", return_value=(1 << 30, 1 << 28)):
         fixed, page_bytes = compute_budget(SpecConfig("mtp", 3, "reconstruct"), batch, target=target)
-    assert page_bytes == 2 * target.num_kv_heads * target.head_dim * 2 + 132 and fixed > verify_bytes(batch, 4, "reconstruct", target)
+    assert page_bytes == target.kv_row_bytes + 132 and fixed > verify_bytes(batch, 4, "reconstruct", target)
 
 
 def test_spec_budget_real_95b_snapshot():
     nemochonk_snapshot_or_skip()
     fixed, page_bytes = compute_budget(SpecConfig("mtp", 3, "reconstruct"), 4, target=NEMOCHONK)
-    assert page_bytes == 2 * NEMOCHONK.num_kv_heads * NEMOCHONK.head_dim * 2 + 132 and fixed > 0
+    assert page_bytes == NEMOCHONK.kv_row_bytes + 132 and fixed > 0
 
 
 @torch.inference_mode()

@@ -139,6 +139,7 @@ def score_mqa(
     row_offset: int = 0,
     chunk_rows: int | None = None,
     write_masked_inf: bool = True,
+    verify_steps: int = 1,
 ) -> torch.Tensor:
     """Native ReLU MQA scoring with causal masking over paged FP8 indexer keys.
 
@@ -146,6 +147,8 @@ def score_mqa(
         score(t, j) = k_scale[j] * sum_h w_scaled[t, h] * relu(q_fp8[t, h] . k_fp8[j])
     for 0 <= j <= min(positions[t], seq_len(row_seq[t]) - 1), and -inf otherwise
     (upper-triangle -inf writes may be skipped internally when `write_masked_inf=False`).
+    When `verify_steps in 2..8` divides `rows`, streams each sequence's `page_aux` once
+    across all `verify_steps` rows of that sequence (CUDA-graph safe, bit-identical).
     """
     rows = q_fp8.shape[0] if chunk_rows is None else chunk_rows
     if out is None:
@@ -156,8 +159,12 @@ def score_mqa(
     kv_indices = _as_int32_contig(kv_indices)
     kv_indptr = _as_int32_contig(kv_indptr)
 
-    use_mma = rows > 32 and not torch.cuda.is_current_stream_capturing()
-    if use_mma:
+    if 2 <= verify_steps <= 8 and rows % verify_steps == 0:
+        mod.score_mqa_verify(
+            q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
+            out, row_offset, rows, max_len, int(verify_steps), bool(write_masked_inf),
+        )
+    elif rows > 32 and not torch.cuda.is_current_stream_capturing():
         tiles, count = _tile_workspace(q_fp8.device, rows)
         mod.score_mqa_mma(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
@@ -166,7 +173,7 @@ def score_mqa(
     else:
         mod.score_mqa_warp(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
-            out, row_offset, rows, max_len,
+            out, row_offset, rows, max_len, bool(write_masked_inf),
         )
     return out
 
@@ -193,6 +200,7 @@ def select_topk(
     output: str = "pages",
     scores_scratch: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    verify_steps: int = 1,
 ) -> torch.Tensor:
     """Score + causal mask + exact Top-K selection (`int32`, `-1` padded).
 
@@ -222,12 +230,17 @@ def select_topk(
         step = max(1, min(rows, (16 << 20) // max(max_len, 1)))  # at most 64 MiB of float32 scores a chunk
         scores_scratch = torch.empty((step, max_len), dtype=torch.float32, device=q_fp8.device)
 
+    grouped_steps = verify_steps if (2 <= verify_steps <= 8 and rows % verify_steps == 0 and step >= verify_steps) else 1
+    if grouped_steps > 1:
+        step = (step // grouped_steps) * grouped_steps
+
     for r0 in range(0, rows, step):
         n = min(step, rows - r0)
         sc = scores_scratch[:n, :max_len]
         score_mqa(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
             max_len, out=sc, row_offset=r0, chunk_rows=n, write_masked_inf=False,
+            verify_steps=grouped_steps if (n % grouped_steps == 0) else 1,
         )
         use_split = (
             n <= 4

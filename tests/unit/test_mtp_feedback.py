@@ -120,3 +120,16 @@ def test_device_feedback_matches_host_feedback(counts):
         (ph, rh), = eh.auxiliary.values()
         (pd, rd), = ed.auxiliary.values()
         assert ph == pd == h.committed_len and torch.equal(rh, rd)
+
+
+def test_stored_pages_skips_packed_none_v_and_tags_identity():
+    k_buf = torch.zeros((8, 1, 1, 528), dtype=torch.uint8)
+    aux_buf = torch.zeros((8, 132), dtype=torch.uint8)
+    packed_target = SimpleNamespace(model_id='m', model_revision='r', kv_row_bytes=528)
+    split_target = SimpleNamespace(model_id='m', model_revision='r', kv_row_bytes=0)
+    kv = SimpleNamespace(layer_ids=[0], k={0: k_buf}, v={0: None}, page_aux={'idx.0': aux_buf})
+    p_packed = MtpProposer(SimpleNamespace(bytes=0, kv=kv, target=packed_target), ProposerContext(torch.device('cpu'), 2, 64))
+    p_split = MtpProposer(SimpleNamespace(bytes=0, kv=kv, target=split_target), ProposerContext(torch.device('cpu'), 2, 64))
+    assert p_packed.stored_pages() == [('draft.0.k', k_buf), ('draft.paux.idx.0', aux_buf)]
+    assert p_packed.cache_identity != p_split.cache_identity
+    assert 'packed-kv-528b-v1' in p_packed.cache_identity
