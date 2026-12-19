@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -105,6 +106,20 @@ class CalibratedWeights:
         """The layers whose routed experts the checkpoint carries (`layers.N.experts.w13` / `.w2`, kernels/w3_moe.py)."""
         return {int(name.split(".")[1]) for name in self.weights if name.startswith("layers.") and ".experts." in name}
 
+    def expert_luts(self, name: str, experts: int, device, base: int = 0) -> tuple[torch.Tensor | None, tuple[tuple[float, ...], ...] | None]:
+        """Optional per-expert codebook LUTs (`[E]` int64 on `device`) when a stacked expert entry mixes codebooks."""
+        entry = self.weights.get(name, {})
+        spec = entry.get("expert_codebooks")
+        if not spec:
+            return None, None
+        from hibana.kernels.w3 import _codebook, lut_of
+        palette = {k: _codebook(v) for k, v in entry.get("expert_codebook_palette", {"L": "lloyd", "Z": "zero8"}).items()}
+        cbs = tuple(palette[c] if isinstance(c, str) and c in palette else _codebook(c) for c in spec[base : base + experts])
+        if len(cbs) != experts:
+            raise ValueError(f"{name}: expert_codebooks length {len(cbs)} != {experts}")
+        luts = torch.tensor([lut_of(cb) for cb in cbs], dtype=torch.int64, device=device)
+        return luts, cbs
+
     def load_experts(self, layer: int, experts: int, inter: int, hidden: int, device):
         """Layer `layer`'s routed experts: fc1 (rows in w3_moe.fc1_order) and fc2 stacked over the experts, whole
         experts; under tensor parallelism this rank's range of them (`sharding.ExpertParallel`)."""
@@ -114,7 +129,10 @@ class CalibratedWeights:
         w13, w2 = self.expert_names(layer)
         fc1 = self._load(w13, (hi - lo) * 2 * inter, hidden, device, ExpertParallel(experts, 2 * inter))
         fc2 = self._load(w2, (hi - lo) * hidden, inter, device, ExpertParallel(experts, hidden))
-        return W3Experts.from_stacked(fc1, fc2, hi - lo, base=lo)
+        fc1_luts, fc1_cbs = self.expert_luts(w13, hi - lo, device, base=lo)
+        fc2_luts, fc2_cbs = self.expert_luts(w2, hi - lo, device, base=lo)
+        return W3Experts.from_stacked(fc1, fc2, hi - lo, base=lo, fc1_luts=fc1_luts, fc1_codebooks=fc1_cbs,
+                                      fc2_luts=fc2_luts, fc2_codebooks=fc2_cbs)
 
     def _load(self, name: str, out_features: int, in_features: int, device, shard: Shard = REPLICATED):
         from hibana.kernels.w3 import W3Weight, _codebook, lut_of
@@ -181,11 +199,24 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
         log(f"fetching {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
         snapshot_download(target.w3_repo, revision=target.w3_revision, local_dir=partial,
                           allow_patterns=["manifest.json", "*.safetensors"])
-        calibrated = CalibratedWeights(partial, revision=target.model_revision)
+        staged = partial
+        if not (partial / "manifest.json").is_file() and (partial / "w3-b00.safetensors").is_file():
+            from hibana.weights.nemochonk_w3_import import import_container
+            staged = dest.with_name(dest.name + ".packed")
+            if staged.exists():
+                shutil.rmtree(staged)
+            log(f"importing portable W3 container {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
+            import_container(
+                partial, staged, target_revision=target.model_revision,
+                source_repo=target.w3_repo, source_revision=target.w3_revision, log=log,
+            )
+        calibrated = CalibratedWeights(staged, revision=target.model_revision)
         for name, entry in calibrated.weights.items():
-            if sha256(partial / entry["file"]) != entry["sha256"]:
+            if sha256(staged / entry["file"]) != entry["sha256"]:
                 raise ValueError(f"fetched W3 checksum mismatch for {name}")
-        partial.rename(dest)
+        staged.rename(dest)
+        if staged != partial:
+            shutil.rmtree(partial, ignore_errors=True)
     if current != dest.name:
         if current is not None and link.exists():
             log(f"{link}: {current} -> {dest.name} (the pinned revision; the old directory is kept)")
