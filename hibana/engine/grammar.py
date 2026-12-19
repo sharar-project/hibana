@@ -147,6 +147,9 @@ def _guarded(req, fill, rows: torch.Tensor) -> None:
         rows.fill_(-1)
 
 
+_STRUCTURAL_PREFIX = "__STRUCTURAL_TAG__:"
+
+
 class Grammars:
     """Builds constraints for one tokenizer: xgrammar's tokenizer table and compiler, made on first use, and
     compiled grammars cached by their source."""
@@ -156,16 +159,30 @@ class Grammars:
     WS = "root ::= [ \\t\\n]{0,4}"
     MAX_WS = 24  # one JSON whitespace run: a newline and deep indentation
 
-    def __init__(self, vocab: list[str], vocab_size: int, stop_ids, think_end: int | None, byte_level: bool = True):
-        """vocab: token strings by id, byte-level BPE encoded (Qwen) or, for tests, plain text (byte_level=False)."""
+    def __init__(self, vocab: list[str] | list[bytes | str], vocab_size: int, stop_ids, think_end: int | None,
+                 byte_level: bool = True, tool_vocab: list[bytes | str] | None = None):
+        """vocab: token strings by id, byte-level BPE encoded (Qwen) or raw bytes/plain text (byte_level=False)."""
         self._vocab, self.vocab_size, self.stop_ids, self.think_end = vocab, vocab_size, list(stop_ids), think_end
         self.byte_level = byte_level
+        self._tool_vocab = tool_vocab
         self._compiler = None
+        self._tool_compiler = None
         self._lock = threading.Lock()
 
     @classmethod
+    def from_tekken(cls, tokenizer, vocab_size: int, stop_ids) -> "Grammars":
+        """`tokenizer` is a `TekkenTokenizer` or its `_tok` adapter (`VocabType.RAW`)."""
+        adapter = getattr(tokenizer, "_tok", tokenizer)
+        vocab = adapter.raw_vocab()
+        tool_vocab = adapter.raw_vocab(("[TOOL_CALLS]", "[ARGS]"))
+        return cls(vocab, vocab_size, stop_ids, adapter.token_to_id("[/THINK]"),
+                   byte_level=False, tool_vocab=tool_vocab)
+
+    @classmethod
     def from_tokenizer(cls, tokenizer, vocab_size: int, stop_ids) -> "Grammars":
-        """`tokenizer` is a `tokenizers.Tokenizer` (byte-level BPE, as Qwen's)."""
+        """`tokenizer` is a `tokenizers.Tokenizer` (byte-level BPE, as Qwen's) or a Tekken adapter."""
+        if getattr(tokenizer, "is_tekken", False):
+            return cls.from_tekken(tokenizer, vocab_size, stop_ids)
         ids = tokenizer.get_vocab(with_added_tokens=True)
         vocab = [""] * (max(ids.values()) + 1)
         for text, i in ids.items():
@@ -182,12 +199,26 @@ class Grammars:
                 self._compiler = xgr.GrammarCompiler(info, cache_enabled=True)
             return self._compiler
 
+    @property
+    def tool_compiler(self):
+        if self._tool_vocab is None:
+            return self.compiler
+        with self._lock:
+            if self._tool_compiler is None:
+                info = xgr.TokenizerInfo(self._tool_vocab, vocab_type=xgr.VocabType.RAW, vocab_size=self.vocab_size,
+                                         stop_token_ids=self.stop_ids, add_prefix_space=False)
+                self._tool_compiler = xgr.GrammarCompiler(info, cache_enabled=True)
+            return self._tool_compiler
+
     def _compile(self, grammar, kind: str, armed: bool) -> Constraint:
         ebnf = str(xgr.Grammar.concat(xgr.Grammar.from_ebnf(self.WS), grammar))
         return Constraint(self.compiler.compile_grammar(ebnf), kind, armed, self.think_end, ebnf)
 
     def recompile(self, constraint: Constraint) -> Constraint:
         """A constraint received from the primary tensor-parallel rank, compiled here from its source."""
+        if constraint.ebnf.startswith(_STRUCTURAL_PREFIX):
+            st = xgr.StructuralTag.model_validate_json(constraint.ebnf.removeprefix(_STRUCTURAL_PREFIX))
+            return replace(constraint, compiled=self.tool_compiler.compile_structural_tag(st))
         return replace(constraint, compiled=self.compiler.compile_grammar(constraint.ebnf))
 
     def json_schema(self, schema: dict, armed: bool) -> Constraint:
@@ -204,8 +235,27 @@ class Grammars:
         return self._compile(grammar, "json_object", armed)
 
     def tool_call(self, tools: list[dict], name: str | None, armed: bool) -> Constraint:
-        """Qwen3.8's XML tool calls (api/parsers/tools.py): one call to `name`, or one or more calls to any tool.
-        Function and parameter names come from the schemas; values are free text without `</`."""
+        """Tool-call grammar: Mistral `[TOOL_CALLS]name[ARGS]{...}` on Tekken, or Qwen3.8 XML blocks."""
+        if self._tool_vocab is not None:
+            specs = []
+            for tool in tools:
+                fn = tool.get("function", tool)
+                if name is not None and fn.get("name") != name:
+                    continue
+                schema = fn.get("parameters") or {"type": "object"}
+                specs.append(xgr.structural_tag.SequenceFormat(elements=[
+                    xgr.structural_tag.TokenFormat(token="[TOOL_CALLS]"),
+                    xgr.structural_tag.ConstStringFormat(value=fn["name"]),
+                    xgr.structural_tag.TokenFormat(token="[ARGS]"),
+                    xgr.structural_tag.JSONSchemaFormat(json_schema=schema),
+                ]))
+            if not specs:
+                raise ValueError(f"tool_choice names {name!r}, which is not among the tools")
+            one = specs[0] if len(specs) == 1 else xgr.structural_tag.OrFormat(elements=specs)
+            fmt = one if name is not None else xgr.structural_tag.PlusFormat(content=one)
+            st = xgr.StructuralTag(format=fmt)
+            return Constraint(self.tool_compiler.compile_structural_tag(st), "tool_call", armed, self.think_end,
+                              _STRUCTURAL_PREFIX + st.model_dump_json())
         calls = []
         for tool in tools:
             fn = tool.get("function", tool)

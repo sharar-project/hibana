@@ -179,7 +179,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         rendered = tmpl.render(folded, enable_thinking=thinking, tools=tools, **kwargs)
         ids, at = _message_boundary(markers or tok, rendered, head)
         ids, at, prompt_media = media.expand(ids, at, images, vision) if images else (ids, at, ())
-        return ids, thinking and rendered.rstrip().endswith("<think>"), at, prompt_media
+        think_tag = "[THINK]" if chat_format == "mistral" else "<think>"
+        return ids, thinking and rendered.rstrip().endswith(think_tag), at, prompt_media
 
     async def _submit(ids: list[int], params, prompt_media: tuple = ()) -> Ticket:
         try:
@@ -801,6 +802,9 @@ def _chat_parser(chat_format: str, in_reasoning: bool, tools: list | None):
     if chat_format == "inkling":
         from hibana.api.parsers.inkling import InklingParser
         return InklingParser(in_reasoning, tools=bool(tools))
+    if chat_format == "mistral":
+        from hibana.api.parsers.mistral import MistralParser
+        return MistralParser(in_reasoning, tools=bool(tools))
     return ReasoningParser(in_reasoning, tools=bool(tools))
 
 

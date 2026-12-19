@@ -64,7 +64,7 @@ def serve(args) -> int:
     if args.detach:
         argv = [a for a in sys.argv[1:] if a not in ("--detach", "-d")]
         try:
-            preflight.check_host(guard.floor_kib(s.values))
+            preflight.check_host(guard.floor_kib(s.values), peak_kib=preflight.load_peak_kib(s.target, tp=args.tp))
             preflight.ensure_snapshots(s)  # downloads show here, not in the service's log
             preflight.ensure_w3(s)
             service.start(s.service, [*argv, "--no-fetch"], s.log_file(), f"Hibana {s.target}")
@@ -75,7 +75,7 @@ def serve(args) -> int:
     if ctl.server_info(str(s.port)) is not None:
         sys.exit(f"hibana serve: something already serves {s.url} (hibana stop, or stop the server in its terminal)")
     try:
-        host = preflight.check_host(guard.floor_kib(s.values))
+        host = preflight.check_host(guard.floor_kib(s.values), peak_kib=preflight.load_peak_kib(s.target, tp=args.tp))
         missing = preflight.ensure_snapshots(s, fetch=not args.no_fetch)
         if missing:
             raise preflight.PreflightError(f"missing from the model cache: {', '.join(missing)}")

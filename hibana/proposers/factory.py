@@ -28,21 +28,27 @@ def draft_snapshot(proposer, draft_dir=None, target=None):
 
 def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', draft_dir=None, padding_rows=0):
     if proposer == "mtp":
-        from hibana.model.mtp import MtpHead
         from hibana.proposers.mtp import MtpProposer
-        from hibana.weights.safetensors import SnapshotWeights
-        w = SnapshotWeights(model.target.snapshot_dir())
-        try:
-            if model.target.family == "flashnext":
-                from hibana.model.flashnext.mtp import FlashNextMtpHead
-                head = FlashNextMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
-            elif model.target.family == "nemotron":
-                from hibana.model.nemotron.mtp import NemotronMtpHead
-                head = NemotronMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
-            else:
-                head = MtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
-        finally:
-            w.close()
+        if model.target.family == "nemochonk":
+            from hibana.model.nemochonk.mtp import NemoChonkMtpHead
+            from hibana.weights.mistral import MistralWeights
+            w = MistralWeights(model.target.snapshot_dir())
+            head = NemoChonkMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+        else:
+            from hibana.model.mtp import MtpHead
+            from hibana.weights.safetensors import SnapshotWeights
+            w = SnapshotWeights(model.target.snapshot_dir())
+            try:
+                if model.target.family == "flashnext":
+                    from hibana.model.flashnext.mtp import FlashNextMtpHead
+                    head = FlashNextMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+                elif model.target.family == "nemotron":
+                    from hibana.model.nemotron.mtp import NemotronMtpHead
+                    head = NemotronMtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+                else:
+                    head = MtpHead(w, context.device, model, num_pages, padding_rows=padding_rows)
+            finally:
+                w.close()
         head.target = getattr(model, "full_target", model.target)  # a tensor-parallel draft is whole on every rank
         from hibana.engine.config import current
         cfg = current()

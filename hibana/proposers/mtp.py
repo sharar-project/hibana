@@ -10,6 +10,7 @@ from hibana.target import DEFAULT_TARGET
 from hibana.engine.config import current
 from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerContext, ProposerRequirements
 from hibana.engine.rejection import DraftColumns, Proposal
+from hibana.engine.upload import upload
 
 
 @dataclass
@@ -101,14 +102,26 @@ class MtpProposer:
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
         self._host_tokens = torch.empty(context.max_batch * (k + 1), dtype=torch.int64,
                                         pin_memory=context.device.type == "cuda")
+        self._host_positions = torch.empty(context.max_batch * (k + 1), dtype=torch.int64,
+                                           pin_memory=context.device.type == "cuda")
         self._upload_done = torch.cuda.Event() if context.device.type == "cuda" else None
         self._upload_pending = False
-        # Each drafted column's host copy, behind its step (DraftColumns): Flash-Next reads a draft
-        # token's PLE rows while the next step runs.
-        self._host_drafts = torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
-        self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
         target = getattr(head, 'target', DEFAULT_TARGET)
         self.target = target
+        self._need_columns = target.family == "flashnext"
+        self._steps_col = torch.arange(k, dtype=torch.int64, device=context.device).unsqueeze(1)
+        # Each drafted column's host copy, behind its step (DraftColumns): Flash-Next reads a draft
+        # token's PLE rows while the next step runs.
+        self._host_drafts = (
+            torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
+            if self._need_columns
+            else None
+        )
+        self._draft_events = (
+            [torch.cuda.Event() for _ in range(k)]
+            if (self._need_columns and context.device.type == "cuda")
+            else None
+        )
         self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
         self.cache_hits = self.cache_fallbacks = 0
 
@@ -125,10 +138,19 @@ class MtpProposer:
         return self.cache_identity, export, import_
 
     def stored_pages(self):
-        """The draft layer's KV, indexed by the target's page ids: stored with the target's KV blocks, so a restored
-        prefix keeps the draft's attention history too."""
+        """The draft layer's KV (and any indexer `page_aux`), indexed by the target's page ids: stored with the target's
+        KV blocks, so a restored prefix keeps the draft's attention history too."""
         kv = self.head.kv
-        return [(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
+        pages = [
+            (f"draft.{j}.{t}", pool)
+            for j, lid in enumerate(kv.layer_ids)
+            for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))
+            if pool is not None
+        ]
+        for name, pool in kv.page_aux.items():
+            if pool is not None:
+                pages.append((f"draft.paux.{name}", pool))
+        return pages
 
     def _state(self, req) -> MtpState:
         if req.proposer_state is None:
@@ -155,7 +177,7 @@ class MtpProposer:
                 self.cache_fallbacks += 1
         first = max(1, start)
         if first < end:
-            toks = torch.tensor(new_ids[first - start:], dtype=torch.int64, device=self.context.device)
+            toks = upload(new_ids[first - start:], torch.int64, self.context.device)
             if first == start:
                 hid = torch.cat([state.last_hidden.unsqueeze(0), norm_rows[:n - 1]], dim=0)
             else:
@@ -197,15 +219,15 @@ class MtpProposer:
             # every step's attended pages, built once a round: step j (from 1) attends the first pos - 1 + j of them
             full.append(torch.cat([req.pages[1:pos], pages[i, :depth]]))
         # each step's positions and pages, [depth, batch], so a step's row is a contiguous view and not a launch
-        steps = torch.arange(depth, dtype=inputs.positions.dtype, device=inputs.positions.device).unsqueeze(1)
-        positions = inputs.positions.unsqueeze(0) + steps
-        step_pages = pages[:, :depth].t().contiguous()
+        positions = inputs.positions.unsqueeze(0) + self._steps_col[:depth]
+        step_pages = pages[0, :depth].unsqueeze(1) if len(requests) == 1 else pages[:, :depth].t().contiguous()
         sampled = self.sample and any(not r.params.greedy for r in requests)
         laws, supports = [], []
         if sampled and self.context.device.type == "cuda":
             self._rows = draft_rows(requests, depth, self.sample_width, self.context.device)
         drafts, confs = [], []
-        hidden, token = torch.cat(hids), inputs.tokens
+        hidden = hids[0] if len(hids) == 1 else torch.cat(hids)
+        token = inputs.tokens
         for j in range(1, depth + 1):
             kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
@@ -213,7 +235,8 @@ class MtpProposer:
                 token = self._draw(cand, requests, j - 1, laws, supports)
             drafts.append(token)
             confs.append(conf)
-            self._column(j - 1, token)
+            if self._need_columns:
+                self._column(j - 1, token)
         columns = DraftColumns(self._host_drafts, self._draft_events, len(requests)) if self._draft_events is not None else None
         confidence = torch.stack(confs, dim=1) if self.with_confidence else None
         if sampled:
@@ -241,9 +264,12 @@ class MtpProposer:
             hidden, token, conf = self.graphs.run(tokens, hidden, positions, pages, kv, step=step)
             # graph outputs are borrowed until the next replay: the drafts are kept, the hidden row only feeds the next
             # step, whose run copies it into the graph's input before replaying
-            token, conf = token.clone(), conf.clone() if conf is not None else None
+            conf = conf.clone() if conf is not None else None
             if sampled:
-                cand = tuple(t.clone() for t in self.graphs.candidates(tokens.shape[0]))
+                cand_ids, cand_vals = self.graphs.candidates(tokens.shape[0])
+                cand = (cand_ids.clone(), cand_vals)
+            else:
+                token = token.clone()
         else:
             hidden = self.head.forward(tokens, hidden, positions, pages, [1] * len(kv), kv)
             token, conf, cand = draft_outputs(self.head, hidden, self.with_confidence, self.sample_width if self.sample else 0)
@@ -259,6 +285,8 @@ class MtpProposer:
         if not 0 < len(requests) == len(emitted) <= self.context.max_batch:
             raise ValueError("invalid MTP feedback batch")
         offset = 0
+        batch_write = bool(getattr(self.head, "BATCH_WRITE_KV", False))
+        host_pos = self._host_positions
         for row, (req, tokens) in enumerate(zip(requests, emitted)):
             state = self._state(req)
             count = len(tokens)
@@ -271,11 +299,33 @@ class MtpProposer:
             self._host_tokens[offset] = state.pending_token
             for j, token in enumerate(tokens[:-1], 1):
                 self._host_tokens[offset + j] = token
+            if batch_write:
+                start = req.committed_len - count
+                for j in range(count):
+                    host_pos[offset + j] = start + j
             offset += count
         device_tokens = self._host_tokens[:offset].to(self.context.device, non_blocking=True)
+        device_positions = host_pos[:offset].to(self.context.device, non_blocking=True) if batch_write else None
         if self._upload_done is not None:
             self._upload_done.record()
             self._upload_pending = True
+        if batch_write:
+            hids, page_slices = [], []
+            for row, (req, tokens) in enumerate(zip(requests, emitted)):
+                state = self._state(req)
+                count = len(tokens)
+                start, end = req.committed_len - count, req.committed_len
+                norm = features.norm[row, :count]
+                hids.append(state.pending_hidden if count == 1 else torch.cat([state.pending_hidden, norm[:count - 1]]))
+                page_slices.append(req.pages[start:end])
+                state.last_hidden = norm[-1].clone()
+                state.pending_token = None if req.finished else int(tokens[-1])
+                state.pending_hidden = None if req.finished else features.norm[row, count - 1:count]
+                state.draft_pos = req.committed_len
+            all_hidden = hids[0] if len(hids) == 1 else torch.cat(hids, dim=0)
+            all_pages = page_slices[0] if len(page_slices) == 1 else torch.cat(page_slices, dim=0)
+            self.head.write_kv(device_tokens, all_hidden, device_positions, all_pages)
+            return
         offset = 0
         for row, (req, tokens) in enumerate(zip(requests, emitted)):
             self._accepted(req, tokens, features, row, device_tokens[offset:offset + len(tokens)])
@@ -299,11 +349,10 @@ class MtpProposer:
     # ---- device-resident acceptance (engine/accept_graphs.py, HIBANA_DEVICE_ACCEPT=1) ----
     def _feedback_buffers(self) -> dict:
         """Static rows a captured acceptance pass reads and writes: each request's pending hidden (staged
-        by accepted_prepare), its verify rows and the row its accepted block ends on."""
+        by accepted_prepare) and the row its accepted block ends on."""
         if self._fb is None:
             b, w, d = self.context.max_batch, self.head.hidden_width, self.context.device
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
-                        "rows": torch.zeros((b, self.k + 1, w), dtype=torch.bfloat16, device=d),
                         "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d)}
         return self._fb
 
@@ -316,7 +365,8 @@ class MtpProposer:
         if any(s.pending_token is None or s.pending_hidden is None or s.draft_pos != req.committed_len
                for s, req in zip(states, requests)):
             raise ValueError("MTP feedback does not follow the pending input")
-        self._feedback_buffers()["pending"][:len(requests)].copy_(torch.cat([s.pending_hidden for s in states]))
+        pending_src = states[0].pending_hidden if len(states) == 1 else torch.cat([s.pending_hidden for s in states])
+        self._feedback_buffers()["pending"][:len(requests)].copy_(pending_src)
         return [req.committed_len for req in requests], [0] * len(requests)
 
     def feedback_device(self, features, starts, ring_slots, counts, steps, *, norm=None, tokens=None, pages=None):
@@ -338,10 +388,18 @@ class MtpProposer:
         positions = (starts[:, None] + offsets[None, :]).reshape(-1)
         valid = (offsets[None, :] < counts[:, None]).reshape(-1)
         spare = self.head.kv.padding_pages
-        dummy = spare[:b * steps].to(pages.dtype) if spare.numel() >= b * steps else torch.zeros_like(pages[:b * steps])
-        write = torch.where(valid, pages[:b * steps], dummy)
+        n_rows = b * steps
+        if spare.numel() >= n_rows:
+            dummy = spare[:n_rows].to(pages.dtype)
+        elif spare.numel() > 0:
+            idx = torch.arange(n_rows, device=spare.device) % spare.numel()
+            dummy = spare[idx].to(pages.dtype)
+        elif getattr(self.head, "USES_SPARSE_MQA", False):
+            dummy = torch.full_like(pages[:n_rows], -1)
+        else:
+            dummy = torch.zeros_like(pages[:n_rows])
+        write = torch.where(valid, pages[:n_rows], dummy)
         self.head.write_kv(tokens[:b * steps], hidden, positions, write)
-        fb["rows"][:b, :steps].copy_(rows)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
 
     def accepted_publish(self, requests, emitted):

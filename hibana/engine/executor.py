@@ -161,9 +161,9 @@ class Executor:
                 raise MemoryError(f"{exc}: HIBANA_KV_POOL_TOKENS={num_pages} leaves less than the plan's headroom; "
                                   f"the plan alone gives {plan.kv_tokens} KV tokens") from None
             raise
-        # One write-only page per padded graph row: the widest bucket's padding times the widest verify block any
-        # proposer may use (speculation can be enabled after construction).
-        self.kv_pool = KvPool(num_pages, self.device, target=self.target, padding_rows=(max(capture_sizes(max_batch)) - 1) * width,
+        # One write-only page per padded graph row and unaccepted verify-block row (`MtpProposer.feedback_device`
+        # scatters up to `max(capture_sizes(max_batch)) * width` rows).
+        self.kv_pool = KvPool(num_pages, self.device, target=self.target, padding_rows=max(capture_sizes(max_batch)) * width,
                               dtype=kv_dtype, rounding=rounding, nvfp4=nvfp4, window_pages=window_pages)
         model.register_pages(self.kv_pool)  # per-page rows beyond K/V, e.g. Flash-Next's sparse-attention index keys (KvPool.page_aux)
         self.ledger.record_cuda_allocated("kv_pool")
