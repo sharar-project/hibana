@@ -585,15 +585,7 @@ def load_model(target: Target, snap: Path, **kwargs):
     elif target.family == "inkling":
         from hibana.model.inkling.model import Inkling as cls
     elif target.family == "nemochonk":
-        from hibana.distributed import get_tp_info
-        from hibana.engine.config import current
-        from hibana.kernels import builds
-        from hibana.model.nemochonk.model import load_nemochonk
-        from hibana.weights.mistral import snapshot_identity
-        builds.start(target, current(), get_tp_info().size)
-        model = load_nemochonk(snap, target=target, **kwargs)
-        model.weights_identity = snapshot_identity(snap)
-        return model
+        from hibana.model.nemochonk.model import load_nemochonk as cls
     else:
         raise ValueError(f"no loader for target {target.name!r}")
     from hibana.distributed import get_tp_info
@@ -601,6 +593,8 @@ def load_model(target: Target, snap: Path, **kwargs):
     from hibana.kernels import builds
     builds.start(target, current(), get_tp_info().size)  # compile the first-use kernels while the weights load
     from hibana.weights.safetensors import snapshot_identity
+    if target.family == "nemochonk":  # a Mistral snapshot: params.json and the consolidated shards
+        from hibana.weights.mistral import snapshot_identity
     model = cls(snap, target=target, **kwargs)
     model.weights_identity = snapshot_identity(snap)
     return model
