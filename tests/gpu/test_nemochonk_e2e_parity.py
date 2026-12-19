@@ -401,6 +401,7 @@ def _apply_profile_config(profile: str, ssd_dir: str) -> tuple[dict, dict[str, s
         moe_keep=int(resolved.get("HIBANA_MOE_KEEP", "0")), moe_budget_per_request=int(p_str), moe_budget=int(b_str),
         spec_depths=resolved.get("HIBANA_SPEC_DEPTHS", ""), spec_step_cost=float(resolved.get("HIBANA_SPEC_STEP_COST", "0.0")),
         spec_adaptive_batch=int(resolved.get("HIBANA_SPEC_ADAPTIVE_BATCH", "0")),
+        stable_numerics=resolved.get("HIBANA_STABLE_NUMERICS", "0") == "1",
     )
     return overrides, resolved
 
