@@ -247,9 +247,10 @@ class MistralChatTemplate:
         self.effort_values, self.effort_default = tuple(effort.get("values") or ()), effort.get("default")
         self.effort_off = THINKING_OFF_EFFORT if THINKING_OFF_EFFORT in self.effort_values else self.effort_default
 
-    def _settings(self, enable_thinking: bool, effort) -> str:
-        """The [MODEL_SETTINGS] block mistral_common writes once, before the first turn: a level it accepts, always."""
-        settings = {}
+    def _settings(self, enable_thinking: bool, effort, json_schema) -> str:
+        """The [MODEL_SETTINGS] block mistral_common writes once, before the first turn: a level it accepts, always, and
+        a response_format's schema."""
+        settings = {} if json_schema is None else {"json_schema": json_schema}
         if self.effort_values:
             settings["reasoning_effort"] = (self.effort_off if not enable_thinking else
                                             effort if effort in self.effort_values else self.effort_default)
@@ -265,7 +266,7 @@ class MistralChatTemplate:
         if tools:
             parts.append(f"[AVAILABLE_TOOLS]{json.dumps(tools, ensure_ascii=False)}[/AVAILABLE_TOOLS]")
         if self.has_model_settings:
-            parts.append(self._settings(enable_thinking, kwargs.get("reasoning_effort")))
+            parts.append(self._settings(enable_thinking, kwargs.get("reasoning_effort"), kwargs.get("json_schema")))
 
         continue_final, rest = bool(kwargs.get("continue_final_message", False)), messages[idx:]
         for pos, msg in enumerate(rest):

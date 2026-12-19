@@ -266,6 +266,11 @@ def test_xgrammar_and_server_mistral_chat(synth_dir, stream):
         app = create_app(engine, tok, tmpl, {"target": "nemochonk", "model_path": nc_cfg.MODEL_ID, "context_length": 4096})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
             resp = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Weather?"}], "tools": tools, "stream": stream})
+            for fmt, written in (({"type": "json_schema", "json_schema": {"name": "w", "schema": {"type": "object", "required": ["b", "a"]}}},
+                                  '{"type": "object", "required": ["b", "a"]}'),
+                                 ({"type": "json_object"}, '{"anyOf": [{"type": "object"}, {"type": "array"}]}')):
+                r = await client.post("/v1/tokenize", json={"messages": [{"role": "user", "content": "Weather?"}], "response_format": fmt})
+                assert f'[MODEL_SETTINGS]{{"json_schema": {written}, "reasoning_effort": "high"}}[/MODEL_SETTINGS]' in tok.decode(r.json()["tokens"])
         assert resp.status_code == 200
         if not stream:
             ch = resp.json()["choices"][0]

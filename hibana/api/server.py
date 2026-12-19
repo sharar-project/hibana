@@ -73,6 +73,11 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     def chat_detok(stop) -> Detokenizer:
         """A chat reply's detokenizer: Inkling frames its turn with special tokens the parser reads as text."""
         return Detokenizer(tok, stop, skip_special=chat_format != "inkling")
+
+    def _schema_setting(kwargs: dict, body: dict) -> None:
+        """mistral_common writes a JSON response_format into the prompt's [MODEL_SETTINGS], json_object as this schema."""
+        if chat_format == "mistral" and (spec := _output_spec(body)) is not None and spec[0] != "tool_call":
+            kwargs["json_schema"] = spec[1] if spec[0] == "json_schema" else {"anyOf": [{"type": "object"}, {"type": "array"}]}
     @asynccontextmanager
     async def lifespan(app):
         yield
@@ -278,6 +283,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             if not isinstance(messages, list) or not messages:
                 raise InvalidRequest("messages must be a non-empty list")
             kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
+            _schema_setting(kwargs, body)
             if body.get("add_generation_prompt") is not None:
                 if not isinstance(body["add_generation_prompt"], bool):
                     raise InvalidRequest("add_generation_prompt must be a boolean")
@@ -439,6 +445,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
             raise HTTPException(400, "messages required")
         messages = _text_only(messages, images=vision is not None)
         kwargs, thinking = _template_kwargs(body, default_effort, efforts=efforts)
+        _schema_setting(kwargs, body)
         tools = None if body.get("tool_choice") == "none" else body.get("tools")  # "none": generate without tool schemas
         messages, stopped = _guard(messages, body)
         if stopped is not None:
