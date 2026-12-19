@@ -147,9 +147,6 @@ def _guarded(req, fill, rows: torch.Tensor) -> None:
         rows.fill_(-1)
 
 
-_STRUCTURAL_PREFIX = "__STRUCTURAL_TAG__:"
-
-
 class Grammars:
     """Builds constraints for one tokenizer: xgrammar's tokenizer table and compiler, made on first use, and
     compiled grammars cached by their source."""
@@ -216,9 +213,6 @@ class Grammars:
 
     def recompile(self, constraint: Constraint) -> Constraint:
         """A constraint received from the primary tensor-parallel rank, compiled here from its source."""
-        if constraint.ebnf.startswith(_STRUCTURAL_PREFIX):
-            st = xgr.StructuralTag.model_validate_json(constraint.ebnf.removeprefix(_STRUCTURAL_PREFIX))
-            return replace(constraint, compiled=self.tool_compiler.compile_structural_tag(st))
         return replace(constraint, compiled=self.compiler.compile_grammar(constraint.ebnf))
 
     def json_schema(self, schema: dict, armed: bool) -> Constraint:
@@ -264,7 +258,7 @@ class Grammars:
                 compiled = self.tool_compiler.compile_structural_tag(st)
             except Exception as exc:  # noqa: BLE001 - xgrammar raises RuntimeError for unsupported tool schemas
                 raise ValueError(f"unsupported tool schema: {exc}") from exc
-            return Constraint(compiled, "tool_call", armed, self.think_end, _STRUCTURAL_PREFIX + st.model_dump_json())
+            return Constraint(compiled, "tool_call", armed, self.think_end)
         calls = []
         for tool in tools:
             fn = tool.get("function", tool)
