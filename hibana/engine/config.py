@@ -113,7 +113,7 @@ def rehome(path: str, src_home: str, dst_home: str) -> str:
 class EngineConfig:
     # --- target and files
     profile: str = "fast"                     # HIBANA_PROFILE: exact / fast / throughput (resolved by the launcher, reported here)
-    target: str | None = None                 # HIBANA_TARGET: qwen38 (default), flashnext, nemotron, bolt, inkling, qwen4 or nemochonk
+    target: str | None = None                 # HIBANA_TARGET: qwen38 (default) or flashnext
     model_alias: str = ""                     # HIBANA_MODEL_ALIAS: the served model name (the id in /v1/models and in responses); root stays the checkpoint id
     hf_cache: str | None = None               # HIBANA_HF_CACHE, else HF_HOME: the 27B's model cache
     flashnext_cache: str | None = None        # HIBANA_FLASHNEXT_CACHE: Flash-Next's model cache
