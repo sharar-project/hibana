@@ -119,9 +119,11 @@ The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/laun
 
 Measured on NVIDIA GB10 (`W3-GPTQ` calibrated checkpoint, `min_p=0.005`, `T=1.0, top_p=1.0`, `reasoning_effort=high`, `64K` cap for LiveCodeBench v6; `speedbench-v1`, `effort=low` for throughput):
 
-- **GPQA Diamond (198 problems, C=8)**: `exact` **`88.9%` (`176/198`)** vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`, `3:2:0.25`) **`89.4%` (`177/198`)** (`+0.5 pp [-3.3, +4.3]`, `p = 1.000`).
-- **LiveCodeBench v6 (175 problems, C=8)**: `exact` (`bf16`) **`86.9%` (`152/175`)** vs `W3-GPTQ + 3:2:0.25 + 6/24:128` **`84.6%` (`148/175`)** (`-2.3 pp [-5.8, +1.2]`, `p = 0.344`, `0` compile errors). Tighter caps (`6 / 24:96` and `4 / 16:48`) both dropped to `80.6%` (`p <= 0.013`).
-- **ToolEval (69 scenarios, greedy, C=8)**: `exact` (`nf12`) **`95/100`** (`131/138` pts) vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`) **`93/100`** (`129/138` pts, both ★★★★★ Excellent).
+- **GPQA Diamond (198 problems, `high`, `64K`, C=8)**: `exact` **`88.9%` (`176/198`)** vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`, `3:2:0.25`) **`89.4%` (`177/198`)** (`+0.5 pp [-3.3, +4.3]`, `p = 1.000`).
+- **LiveCodeBench v6 (175 problems, `high`, `64K`, C=8)**: `exact` (`bf16`) **`86.9%` (`152/175`)** vs `W3-GPTQ + 3:2:0.25 + 6/24:128` **`84.6%` (`148/175`)** (`-2.3 pp [-5.8, +1.2]`, `p = 0.344`, `0` compile errors). Tighter caps (`6 / 24:96` and `4 / 16:48`) both dropped to `80.6%` (`p <= 0.013`).
+- **ToolEval (69 scenarios, `high`, greedy, C=8)**: `exact` (`nf12`) **`95/100`** (`131/138` pts) vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`) **`93/100`** (`129/138` pts, both ★★★★★ Excellent).
+- **IFBench (300 prompts, `high`, `64K`, C=8)**: `exact` (`nf12`) **`83.3%`** loose (`250/300`) / `77.7%` strict (`233/300`) vs `throughput` (`W3-GPTQ`) **`80.7%`** loose (`242/300`) / `72.7%` strict (`218/300`) (loose `-2.7 pp [-7.1, +1.8]`, `p = 0.302`).
+- **MMLU-Pro (1,400 items, `effort=low`, `16K`, C=8)**: `exact` (`nf12`) **`83.0%` (`1,162/1,400`)** vs `throughput` (`W3-GPTQ`) **`81.6%` (`1,143/1,400`)** (`-1.4 pp [-2.8, +0.1]`, `p = 0.076`, `5` vs `6` capped).
 - **SPEED-Bench (`fast` / `throughput`: `W3-GPTQ`, `6 / 24:128`, `3:2:0.25`)**: `C=1` **`89.4`** per-stream (`85.9` block), `C=2` **`117.7`**, `C=4` **`156.1`**, `C=8` **`220.3`**, `C=16` **`369.9 tok/s`** (`27.1 tok/s` per-stream, TTFT `275 ms`).
 
 ## Tokenizer, chat format, and vision
