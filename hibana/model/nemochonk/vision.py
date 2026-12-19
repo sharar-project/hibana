@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 
 import numpy as np
 import torch
@@ -12,7 +11,7 @@ import torch.nn.functional as F
 from hibana.model.nemochonk.wide_residual import rms_norm
 
 IMAGE_TOKEN, IMAGE_BREAK, IMAGE_END, MARKER = 10, 12, 13, "[IMG]"
-IDENTITY = b"nemochonk pixtral: 14-pixel patches, 2x2 merge, max 1540px, CLIP normalized\n"
+IDENTITY = b"nemochonk pixtral: 14-pixel patches, 2x2 merge, max 1540px rounded, CLIP normalized\n"
 NORM_MEAN, NORM_STD = (0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711)
 # One encode's device memory beyond its output, on the executor's side stream: 871 MiB at the peak of a largest image
 # (110 x 110 patches), 1,022 MiB with the allocator's blocks (measured on GB10)
@@ -20,12 +19,14 @@ ENCODE_BYTES = 1100 * 2**20
 
 
 def _target_size(width: int, height: int, max_image_size: int, patch_size: int, merge_size: int) -> tuple[int, int]:
-    """Return `(h_patches, w_patches)` divisible by `merge_size` within `max_image_size`."""
+    """`(h_patches, w_patches)` as mistral_common's `ImageEncoder._image_to_num_tokens`, times `merge_size`: an image
+    larger than `max_image_size` is scaled to fit with each side rounded, then each side rounds up to whole tokens."""
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid image size {width}x{height}")
-    max_patches = (max_image_size // (patch_size * merge_size)) * merge_size
-    ratio, step = max(height / max_image_size, width / max_image_size, 1.0), patch_size * merge_size
-    return tuple(min(max_patches, max(merge_size, int(math.ceil(max(step, int(math.floor(dim / ratio))) / step)) * merge_size)) for dim in (height, width))
+    ratio, step = max(height / max_image_size, width / max_image_size), patch_size * merge_size
+    if ratio > 1:
+        width, height = max(round(width / ratio), 1), max(round(height / ratio), 1)
+    return tuple(((dim - 1) // step + 1) * merge_size for dim in (height, width))
 
 
 def _precompute_freqs_cis_2d(dim: int, height: int, width: int, theta: float, device: torch.device) -> torch.Tensor:

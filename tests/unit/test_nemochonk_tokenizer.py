@@ -19,6 +19,7 @@ from hibana.api.server import _message_boundary, create_app
 from hibana.engine.grammar import GrammarState, Grammars, host_bitmask
 from hibana.model.nemochonk import config as nc_cfg
 from hibana.model.nemochonk.tokenizer import UNESCAPE, MistralChatTemplate, TekkenTokenizer
+from hibana.model.nemochonk.vision import PixtralVision
 from hibana.target import NEMOCHONK
 
 _TEKKEN_PATTERN = (
@@ -212,6 +213,14 @@ def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, r
     det = Detokenizer(real_tok, skip_special=False)
     pieces = [det.update(s_ids[: i + 1]) for i in range(len(s_ids))]
     assert "".join(pieces) == det.text == s_src and all("\ufffd" not in pc for pc in pieces)
+
+
+@pytest.mark.parametrize("width, height, grid", [
+    (1, 1, (1, 1)), (84, 56, (2, 3)), (1540, 1540, (55, 55)), (2571, 656, (15, 55)), (29, 1541, (55, 2)),
+    (2854, 3922, (55, 41)), (1576, 985, (35, 55)), (1688, 211, (7, 55))])
+def test_pixtral_grid_as_mistral_common(width, height, grid):
+    """(rows, cols) of mistral_common's ImageEncoder: a large image's sides are rounded after scaling, not floored."""
+    assert PixtralVision(8, hidden_size=16, num_layers=0, num_heads=2, intermediate_size=16).grid(width, height) == grid
 
 
 @pytest.mark.parametrize("step", [1, 2, 5, 13, 1000])
