@@ -4,13 +4,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
+import numpy as np
 import pytest
+import torch
 
 from hibana.api.detok import Detokenizer
 from hibana.api.parsers.mistral import MistralParser
@@ -19,7 +22,7 @@ from hibana.api.server import _message_boundary, create_app
 from hibana.engine.grammar import GrammarState, Grammars, host_bitmask
 from hibana.model.nemochonk import config as nc_cfg
 from hibana.model.nemochonk.tokenizer import UNESCAPE, MistralChatTemplate, TekkenTokenizer
-from hibana.model.nemochonk.vision import PixtralVision
+from hibana.model.nemochonk.vision import PixtralVision, _resize_axis
 from hibana.target import NEMOCHONK
 
 _TEKKEN_PATTERN = (
@@ -221,6 +224,21 @@ def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, r
 def test_pixtral_grid_as_mistral_common(width, height, grid):
     """(rows, cols) of mistral_common's ImageEncoder: a large image's sides are rounded after scaling, not floored."""
     assert PixtralVision(8, hidden_size=16, num_layers=0, num_heads=2, intermediate_size=16).grid(width, height) == grid
+
+
+def test_pixtral_preprocess_as_mistral_common():
+    """Pixels as mistral_common's ImageEncoder (cv2 INTER_AREA): bf16 hashes of synthetic sources, and one axis of
+    cv2.resize, including the cell where OpenCV's float fraction rounds to a whole tap (479, 479)."""
+    vision = PixtralVision(8, hidden_size=16, num_layers=0, num_heads=2, intermediate_size=16)
+    for w, h, sha in ((5, 5, "d9592f362db8fa7322a0ca3575e2874602d3ca4ad18aaf47f6f0c827c6c330a0"),
+                      (100, 20, "194aa04926b84525ae33af655f882721b85472fb752aeb4103f654fdcf8443a3")):
+        y, x, c = np.meshgrid(np.arange(h), np.arange(w), np.arange(3), indexing="ij")
+        pixels = vision.preprocess(((x * 7 + y * 13 + c * 101 + (x * y) % 17) % 256).astype(np.uint8))
+        assert hashlib.sha256(pixels.view(torch.int16).numpy().tobytes()).hexdigest() == sha
+    assert _resize_axis(torch.arange(640.0).view(1, 1, 640), 2, 644, False)[0, 0, 480:487].tolist() == [
+        477.01251220703125, 478.0062255859375, 479.0, 479.0, 480.9937438964844, 481.98748779296875, 482.98126220703125]
+    assert _resize_axis(torch.arange(10.0).view(1, 1, 10), 2, 4, True)[0, 0].tolist() == [
+        0.800000011920929, 3.200000047683716, 5.800000190734863, 8.199999809265137]
 
 
 @pytest.mark.parametrize("step", [1, 2, 5, 13, 1000])

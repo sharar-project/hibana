@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 
 import numpy as np
 import torch
@@ -11,7 +12,7 @@ import torch.nn.functional as F
 from hibana.model.nemochonk.wide_residual import rms_norm
 
 IMAGE_TOKEN, IMAGE_BREAK, IMAGE_END, MARKER = 10, 12, 13, "[IMG]"
-IDENTITY = b"nemochonk pixtral: 14-pixel patches, 2x2 merge, max 1540px rounded, CLIP normalized\n"
+IDENTITY = b"nemochonk pixtral: 14-pixel patches, 2x2 merge, max 1540px rounded, cv2 INTER_AREA resize, CLIP normalized\n"
 NORM_MEAN, NORM_STD = (0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711)
 # One encode's device memory beyond its output, on the executor's side stream: 871 MiB at the peak of a largest image
 # (110 x 110 patches), 1,022 MiB with the allocator's blocks (measured on GB10)
@@ -27,6 +28,47 @@ def _target_size(width: int, height: int, max_image_size: int, patch_size: int, 
     if ratio > 1:
         width, height = max(round(width / ratio), 1), max(round(height / ratio), 1)
     return tuple(((dim - 1) // step + 1) * merge_size for dim in (height, width))
+
+
+def _area_taps(src: int, dst: int, area: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    """One axis of OpenCV's INTER_AREA resize (mistral_common's) as (first, weights): output pixel d is the sum over k
+    of weights[d, k] * x[first[d] + k]. Shrinking both axes (`area`), each output pixel averages the source cell it
+    covers; otherwise OpenCV takes two taps with its own fractions. Its arithmetic: scale is 1 / (dst / src)."""
+    inv = dst / src
+    scale, first, rows = 1.0 / inv, [], []
+    for d in range(dst):
+        if area:
+            lo, hi = d * scale, d * scale + scale
+            cell = min(scale, src - lo)
+            s2 = min(math.floor(hi), src - 1)
+            s1 = min(math.ceil(lo), s2)
+            lead = s1 - lo > 1e-3  # a partly covered source pixel before s1
+            start, w = (s1 - 1, [(s1 - lo) / cell]) if lead else (s1, [])
+            w += [1.0 / cell] * (s2 - s1)
+            if hi - s2 > 1e-3:
+                w.append(min(hi - s2, 1.0, cell) / cell)
+        else:
+            start = math.floor(d * scale)
+            f = float(np.float32((d + 1) - (start + 1) * inv))  # OpenCV's float: 0.99999999999994 is 1, a whole tap
+            f = 0.0 if f <= 0 else f - math.floor(f)
+            if start >= src - 1:
+                start, f = src - 1, 0.0
+            w = [1.0 - f, f]
+        first.append(start)
+        rows.append(w)
+    taps = max(map(len, rows))
+    return torch.tensor(first), torch.tensor([w + [0.0] * (taps - len(w)) for w in rows], dtype=torch.float32)
+
+
+def _resize_axis(t: torch.Tensor, dim: int, dst: int, area: bool) -> torch.Tensor:
+    first, weights = _area_taps(t.shape[dim], dst, area)
+    shape = [1] * t.dim()
+    shape[dim] = dst
+    out = None
+    for k in range(weights.shape[1]):  # taps in source order, as OpenCV sums them
+        term = t.index_select(dim, (first + k).clamp_max(t.shape[dim] - 1)) * weights[:, k].view(shape)
+        out = term if out is None else out + term
+    return out
 
 
 def _precompute_freqs_cis_2d(dim: int, height: int, width: int, theta: float, device: torch.device) -> torch.Tensor:
@@ -99,13 +141,14 @@ class PixtralVision(nn.Module):
 
     def preprocess(self, rgb: np.ndarray) -> torch.Tensor:
         h_p, w_p = _target_size(rgb.shape[1], rgb.shape[0], self.max_image_size, self.patch_size, self.spatial_merge_size)
-        t = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).unsqueeze(0).to(torch.float32)
-        target_hw = (h_p * self.patch_size, w_p * self.patch_size)
-        if t.shape[-2:] != target_hw:
-            t = F.interpolate(t, size=target_hw, mode="bicubic", align_corners=False, antialias=True)
-        mean = torch.tensor(NORM_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
-        std = torch.tensor(NORM_STD, dtype=torch.float32).view(1, 3, 1, 1)
-        return ((t / 255.0 - mean) / std)[0].to(torch.bfloat16)
+        t = torch.from_numpy(np.ascontiguousarray(rgb)).permute(2, 0, 1).to(torch.float32)
+        (h, w), (oh, ow) = t.shape[-2:], (h_p * self.patch_size, w_p * self.patch_size)
+        if (h, w) != (oh, ow):  # mistral_common resizes with cv2.INTER_AREA: across the row first, then down
+            area = h >= oh and w >= ow
+            t = _resize_axis(_resize_axis(t, 2, ow, area), 1, oh, area)
+        mean = torch.tensor(NORM_MEAN, dtype=torch.float32).view(3, 1, 1)
+        std = torch.tensor(NORM_STD, dtype=torch.float32).view(3, 1, 1)
+        return ((t / 255.0 - mean) / std).to(torch.bfloat16)
 
     @torch.inference_mode()
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
