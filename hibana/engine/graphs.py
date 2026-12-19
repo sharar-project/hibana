@@ -11,6 +11,7 @@ replay (host side) and run() is inside the graph.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING
 
 import torch
@@ -54,7 +55,6 @@ class DecodeGraphs:
         self._wrappers: dict[int, flashinfer.BatchDecodeWithPagedKVCacheWrapper | None] = {}
         self._ws = (torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
                     if executor.attention.geometry.use_flashinfer else None)
-        self._pad_page = torch.zeros(1, dtype=torch.int32, device=self.device)
 
     def _make_static(self, b: int) -> dict:
         d = self.device
@@ -65,7 +65,6 @@ class DecodeGraphs:
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "out_pages": torch.zeros(b, dtype=torch.int32, device=d),
             "indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "indptr_host": torch.empty(b + 1, dtype=torch.int32, pin_memory=d.type == "cuda"),
             "indices": torch.zeros(b * self.max_context, dtype=torch.int32, device=d),
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "last_page_len_host": torch.ones(b, dtype=torch.int32),
@@ -77,32 +76,17 @@ class DecodeGraphs:
     def _plan(self, b: int, counts: list[int], pages: list[torch.Tensor]) -> None:
         check_context_capacity(counts, self.max_context)
         st = self._static[b]
-        host = st["indptr_host"]
-        host_np = host.numpy()
-        host_np[0] = 0
-        total = 0
-        for i, c in enumerate(counts):
-            total += c
-            host_np[i + 1] = total
-        if not self.ex.attention.geometry.use_flashinfer:
-            st["indptr"].copy_(host, non_blocking=True)
-            if total:
-                if len(pages) == 1:
-                    st["indices"][:total].copy_(pages[0])
-                else:
-                    torch.cat(pages, out=st["indices"][:total])
+        indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)  # host: no sync in plan()
+        indices = torch.cat(pages)
+        if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
+            st["indptr"].copy_(indptr, non_blocking=True)
+            st["indices"][:indices.shape[0]].copy_(indices)
             return
-        indices = pages[0] if len(pages) == 1 else torch.cat(pages)
-        self.ex.attention.decode(self._wrappers[b], host, indices, st["last_page_len_host"], guard=False)  # graph-bound buffers
+        self.ex.attention.decode(self._wrappers[b], indptr, indices, st["last_page_len_host"], guard=False)  # graph-bound buffers
 
     def _ctx(self, b: int, variant: str = "dense") -> ForwardContext:
         st = self._static[b]
-        extras = st["side"]
-        if variant == "selecting":
-            extras = self.ex.extras.selecting(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context)
-        elif not self.ex.attention.geometry.use_flashinfer and self.ex.extras is not None:
-            extras = self.ex.extras.dense(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context)
-        return ForwardContext(
+        ctx = ForwardContext(
             feature_request=self.ex.spec.proposer.requirements.features if self.ex.spec is not None else FeatureRequest(),
             mode="decode",
             kv_pool=self.ex.kv_pool,
@@ -113,17 +97,20 @@ class DecodeGraphs:
             out_pages=st["out_pages"],
             decode_wrapper=self._wrappers[b],
             batch_size=b,
-            extras=extras,
+            extras=st["side"],
         )
+        if variant == "selecting":
+            ctx = dataclasses.replace(ctx, extras=self.ex.extras.selecting(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
+        elif not self.ex.attention.geometry.use_flashinfer:
+            ctx = dataclasses.replace(ctx, extras=self.ex.extras.dense(st["side"], st["indices"], st["indptr"], st["row_seq"], self.max_context))
+        return ctx
 
     def capture(self, log=print) -> None:
-        use_flashinfer = self.ex.attention.geometry.use_flashinfer
-        if use_flashinfer:
-            import flashinfer
+        import flashinfer
         for b in self.sizes:
             st = self._make_static(b)
             self._static[b] = st
-            self._wrappers[b] = (flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            self._wrappers[b] = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
                 self._ws,
                 "NHD",
                 use_cuda_graph=True,
@@ -131,7 +118,7 @@ class DecodeGraphs:
                 paged_kv_indptr_buffer=st["indptr"],
                 paged_kv_indices_buffer=st["indices"],
                 paged_kv_last_page_len_buffer=st["last_page_len"],
-            ) if use_flashinfer else None)
+            ) if self._ws is not None else None
             # Dummy rows: slot 0, one page (page 0). Position 0 keeps rope in range.
             dummy_pages = [torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(b)]
             self._plan(b, [1] * b, dummy_pages)
@@ -160,7 +147,7 @@ class DecodeGraphs:
         size = self.pick(b)
         st = self._static[size]
         pad = size - b
-        if st["side"] is not None and side is not None:
+        if st["side"] is not None:
             self.ex.extras.fill(st["side"], side[0], None, side[1], b)
         # through pinned buffers: a copy from pageable memory synchronizes the stream (about 0.2-0.7 ms each on GB10).
         # The step's sampled tokens are read back before the next run, so the buffers are free to overwrite.
@@ -179,15 +166,9 @@ class DecodeGraphs:
             dst.copy_(buf, non_blocking=True)
         st["out_pages"][:b].copy_(out_pages)
         if pad:
-            if st.get("_last_pad") != pad:
-                st["out_pages"][b:].copy_(self.ex.kv_pool.pad_pages(pad))
-                st["_last_pad"] = pad
-            counts = [p.shape[0] for p in pages] + [1] * pad
-            all_pages = list(pages) + [self._pad_page] * pad
-        else:
-            st["_last_pad"] = 0
-            counts = [p.shape[0] for p in pages]
-            all_pages = pages
+            st["out_pages"][b:].copy_(self.ex.kv_pool.pad_pages(pad))
+        counts = [p.shape[0] for p in pages] + [1] * pad
+        all_pages = list(pages) + [torch.zeros(1, dtype=torch.int32, device=self.device) for _ in range(pad)]
         self._plan(size, counts, all_pages)
         self._graphs[size, variant].replay()
         out, logits = st["out", variant], st["logits", variant]
