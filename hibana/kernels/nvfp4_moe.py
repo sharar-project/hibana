@@ -44,7 +44,7 @@ assert all(s.max_rows <= MAX_ROWS for s in SHAPES.values())
 
 @lru_cache(maxsize=1)
 def _module():
-    from torch.utils.cpp_extension import load
+    from hibana.kernels.jit import load
 
     from hibana.engine.config import current
     os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
