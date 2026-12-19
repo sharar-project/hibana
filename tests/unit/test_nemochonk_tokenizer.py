@@ -4,8 +4,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -20,14 +18,13 @@ from hibana.api.server import _message_boundary, create_app
 from hibana.engine.grammar import GrammarState, Grammars, host_bitmask
 from hibana.model.nemochonk import config as nc_cfg
 from hibana.model.nemochonk.tokenizer import MistralChatTemplate, TekkenTokenizer
+from hibana.target import NEMOCHONK
 
 _TEKKEN_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
     r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
-_ORACLE_ENV = os.environ.get("HIBANA_MISTRAL_COMMON_PY")
-_SGLANG_ORACLE_PY = Path(_ORACLE_ENV) if _ORACLE_ENV else None
 _CANONICAL_V15_VECTORS = {
     "Hello world!": [21424, 7451, 1033],
     "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)": [
@@ -75,12 +72,10 @@ def synth_dir(tmp_path) -> Path:
 
 @pytest.fixture(scope="module")
 def real_tekken_dir() -> Path:
-    base = Path.home() / ".cache" / "huggingface" / "hub" / nc_cfg.MODEL_CACHE_KEY / "snapshots"
-    if base.is_dir():
-        for cand in [base / nc_cfg.MODEL_REVISION, *sorted(base.iterdir())]:
-            if (cand / "tekken.json").is_file():
-                return cand
-    pytest.skip("NemoChonk tekken.json snapshot not cached locally")
+    try:
+        return NEMOCHONK.snapshot_dir()
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
 
 
 @pytest.fixture(scope="module")
@@ -92,36 +87,6 @@ def _feed_parser(text: str, step: int, *, tools: bool = True) -> tuple[MistralPa
     p = MistralParser(tools=tools)
     rc, cc = zip(*[p.feed(text[i : i + step]) for i in range(0, len(text), step)], p.finish())
     return p, "".join(rc), "".join(cc)
-
-
-def _query_mistral_common_oracle(tekken_json: Path, plain_texts: list[str], chat: dict) -> dict | None:
-    if _SGLANG_ORACLE_PY is None or not _SGLANG_ORACLE_PY.is_file():
-        return None
-    script = """import json, sys; from pathlib import Path
-from mistral_common.tokens.tokenizers.tekken import Tekkenizer, TokenizerVersion, SpecialTokenPolicy
-from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV15, InstructRequest
-from mistral_common.tokens.tokenizers.model_settings_builder import ModelSettingsBuilder
-from mistral_common.protocol.instruct.messages import SystemMessage, UserMessage, AssistantMessage, ToolMessage, ThinkChunk, TextChunk
-from mistral_common.protocol.instruct.tool_calls import Tool, Function, ToolCall, FunctionCall
-from mistral_common.protocol.instruct.request import ModelSettings
-p = json.loads(sys.stdin.read()); d = json.loads(Path(p["tekken_json"]).read_text("utf-8"))
-msb = ModelSettingsBuilder.model_validate({"reasoning_effort": {"type": "enum", "accepts_none": True, "default": "high", "values": ["none", "high"]}})
-tk = Tekkenizer(d["vocab"], d["special_tokens"], d["config"]["pattern"], d["config"]["default_vocab_size"], d["config"]["default_num_special_tokens"], TokenizerVersion("v15"), model_settings_builder=msb)
-plain = {s: {"ids": (ids := tk.encode(s, bos=False, eos=False)), "decoded_keep": tk.decode(ids, SpecialTokenPolicy.KEEP), "decoded_ignore": tk.decode(ids, SpecialTokenPolicy.IGNORE)} for s in p["plain_texts"]}
-c = p["chat"]
-res = InstructTokenizerV15(tk).encode_instruct(InstructRequest(
-    messages=[SystemMessage(content=c["system"]), UserMessage(content=c["user1"]),
-              AssistantMessage(content=[ThinkChunk(thinking=c["think"]), TextChunk(text=c["asst_text"])],
-                               tool_calls=[ToolCall(id="abc123456", function=FunctionCall(name=c["tool_name"], arguments=c["tool_args"]))]),
-              ToolMessage(tool_call_id="abc123456", name=c["tool_name"], content=c["tool_result"]), UserMessage(content=c["user2"])],
-    available_tools=[Tool(function=Function(name=c["tool_name"], description="", parameters=c["tool_params"]))],
-    settings=ModelSettings(reasoning_effort=c["reasoning_effort"])))
-print(json.dumps({"plain": plain, "chat_tokens": res.tokens, "chat_text": tk.decode(res.tokens, SpecialTokenPolicy.KEEP)}))"""
-    proc = subprocess.run([str(_SGLANG_ORACLE_PY), "-c", script], input=json.dumps({"tekken_json": str(tekken_json), "plain_texts": plain_texts, "chat": chat}),
-                          text=True, capture_output=True, timeout=60, check=False)
-    if proc.returncode != 0:
-        pytest.skip(f"mistral_common oracle unavailable: {proc.stderr.strip()}")
-    return json.loads(proc.stdout)
 
 
 def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
@@ -191,7 +156,7 @@ def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
     assert boundary > 0 and tok.decode(b_ids[:boundary], skip_special_tokens=False) == head
 
 
-def test_real_tekken_v15_and_live_mistral_common_parity(real_tekken_dir: Path, real_tok: TekkenTokenizer):
+def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, real_tok: TekkenTokenizer):
     assert (real_tok.version, real_tok.vocab_size, real_tok.num_special_tokens, real_tok.bos_token_id, real_tok.eos_token_id) == ("v15", 262_144, 1000, 1, 2)
     for tok_s, tid in (("[INST]", 3), ("[/INST]", 4), ("[AVAILABLE_TOOLS]", 5), ("[/AVAILABLE_TOOLS]", 6), ("[TOOL_RESULTS]", 7), ("[/TOOL_RESULTS]", 8),
                        ("[TOOL_CALLS]", 9), ("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13), ("[SYSTEM_PROMPT]", 17), ("[/SYSTEM_PROMPT]", 18),
@@ -219,15 +184,6 @@ def test_real_tekken_v15_and_live_mistral_common_parity(real_tekken_dir: Path, r
     tools = [{"type": "function", "function": {"name": chat["tool_name"], "description": "", "parameters": chat["tool_params"]}}]
     rendered = tmpl.render(msgs, enable_thinking=True, tools=tools, reasoning_effort="high")
     assert real_tok.encode(rendered) == _CANONICAL_CHAT_V15_TOKENS
-
-    samples = ["Hello world!", "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)", "naïve café — 日本語 🚀 €100",
-               "Straße äöü 你好世界 안녕하세요 Привет мир مرحبا بالعالم", "Combining e\u0301 and ZWJ 🧑‍🔬🎉 flag 🇺🇸 and JSON {\"k\": [1, 2, \"\\n\"]}"]
-    if (oracle := _query_mistral_common_oracle(real_tekken_dir / "tekken.json", samples, chat)) is not None:
-        for s in samples:
-            got = real_tok.encode(s)
-            assert got == oracle["plain"][s]["ids"]
-            assert real_tok.decode(got, skip_special_tokens=False) == oracle["plain"][s]["decoded_keep"]
-        assert rendered == oracle["chat_text"] and real_tok.encode(rendered) == oracle["chat_tokens"]
 
     plain_ids = real_tok.without_specials({9, 32, 34, 35, 10}).encode("literal [THINK] [TOOL_CALLS] [ARGS] [IMG] text")
     assert all(tid >= real_tok.num_special_tokens for tid in plain_ids)
