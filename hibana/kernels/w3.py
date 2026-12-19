@@ -438,6 +438,8 @@ def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None
     if m > NARROW_ROWS:  # two-bit copies: the narrow kernel in parts
         tail = None if scale.numel() == 1 else scale
         if out is not None:
+            if out.shape != (m, n):
+                raise ValueError(f"w3_linear: out shape {tuple(out.shape)} != ({m}, {n})")
             for i in range(0, m, NARROW_ROWS):
                 j = min(m, i + NARROW_ROWS)
                 w3_linear(x_q[i:j], w3, scale if tail is None else tail[i:j], splits, out=out[i:j])

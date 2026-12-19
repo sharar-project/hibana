@@ -518,7 +518,7 @@ __global__ void __launch_bounds__(256) gdp_commit_kernel(const GdpCommitParams p
   const int row = vh * kCommitBlockV + warp * 4 + row_in_warp;
 
   const int64_t slot = p.slots[r];
-  const int count = p.counts[r];
+  const int count = min(p.counts[r], p.S);
   if (slot < 0 || count <= 0) return;
 
   float h[16];

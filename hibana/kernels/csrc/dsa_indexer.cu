@@ -1386,7 +1386,29 @@ void score_mqa_verify(
   if (chunk_rows == 0 || max_len == 0) return;
   TORCH_CHECK(verify_steps >= 2 && verify_steps <= 8 && (chunk_rows % verify_steps == 0),
               "score_mqa_verify: verify_steps must be in [2, 8] and divide chunk_rows");
-  const c10::cuda::CUDAGuard guard(q_fp8.device());
+  const auto dev = q_fp8.device();
+  TORCH_CHECK(q_fp8.is_cuda() && q_fp8.dim() == 3 && q_fp8.size(1) == IDX_HEADS && q_fp8.size(2) == IDX_DIM &&
+                  q_fp8.stride(2) == 1 && (q_fp8.stride(0) % 16 == 0) && (q_fp8.stride(1) % 16 == 0) &&
+                  (reinterpret_cast<uintptr_t>(q_fp8.data_ptr()) % 16 == 0),
+              "score_mqa_verify: q_fp8 must be a 16B-aligned [T, 4, 128] CUDA tensor");
+  TORCH_CHECK(row_offset >= 0 && row_offset + chunk_rows <= q_fp8.size(0),
+              "score_mqa_verify: row range out of bounds");
+  TORCH_CHECK(w_scaled.is_cuda() && w_scaled.device() == dev && w_scaled.dtype() == torch::kFloat32 &&
+                  w_scaled.dim() == 2 && w_scaled.size(0) >= row_offset + chunk_rows && w_scaled.size(1) == IDX_HEADS &&
+                  w_scaled.stride(1) == 1,
+              "score_mqa_verify: w_scaled must be [>=T, 4] fp32 CUDA tensor");
+  TORCH_CHECK(page_aux.is_cuda() && page_aux.device() == dev && page_aux.dtype() == torch::kUInt8 &&
+                  page_aux.stride(-1) == 1 && page_aux.size(-1) == AUX_ROW_BYTES,
+              "score_mqa_verify: page_aux layout mismatch");
+  TORCH_CHECK(kv_indices.is_cuda() && kv_indices.device() == dev && kv_indices.dtype() == torch::kInt32 && kv_indices.is_contiguous() &&
+                  kv_indptr.is_cuda() && kv_indptr.device() == dev && kv_indptr.dtype() == torch::kInt32 && kv_indptr.is_contiguous() &&
+                  row_seq.is_cuda() && row_seq.device() == dev && row_seq.is_contiguous() && row_seq.numel() >= row_offset + chunk_rows &&
+                  positions.is_cuda() && positions.device() == dev && positions.is_contiguous() && positions.numel() >= row_offset + chunk_rows,
+              "score_mqa_verify: index/row_seq/positions must be contiguous CUDA tensors on q_fp8's device");
+  TORCH_CHECK(scores.is_cuda() && scores.device() == dev && scores.dtype() == torch::kFloat32 && scores.dim() == 2 &&
+                  scores.stride(1) == 1 && scores.size(0) >= chunk_rows && scores.size(1) >= max_len,
+              "score_mqa_verify: scores must be [>=chunk_rows, >=max_len] fp32 CUDA tensor on q_fp8's device");
+  const c10::cuda::CUDAGuard guard(dev);
   int64_t page_size, aux_s0, aux_s1;
   unpack_page_aux(page_aux, page_size, aux_s0, aux_s1);
   auto stream = c10::cuda::getCurrentCUDAStream(q_fp8.device().index());

@@ -158,6 +158,8 @@ def score_mqa(
     mod = _module()
     kv_indices = _as_int32_contig(kv_indices)
     kv_indptr = _as_int32_contig(kv_indptr)
+    row_seq = row_seq.contiguous()
+    positions = positions.contiguous()
 
     if 2 <= verify_steps <= 8 and rows % verify_steps == 0:
         mod.score_mqa_verify(
@@ -219,6 +221,8 @@ def select_topk(
 
     kv_indices = _as_int32_contig(kv_indices)
     kv_indptr = _as_int32_contig(kv_indptr)
+    row_seq = row_seq.contiguous()
+    positions = positions.contiguous()
     if max_len is None:
         max_len = int(kv_indices.shape[0])
 

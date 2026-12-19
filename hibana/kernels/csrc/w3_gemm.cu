@@ -1364,8 +1364,8 @@ torch::Tensor w3_gemm(torch::Tensor x, torch::Tensor x_scale, torch::Tensor plan
   torch::Tensor y;
   if (out.has_value()) {
     y = *out;
-    TORCH_CHECK(y.is_cuda() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
-                "w3_gemm: out must be a contiguous [M, N] bf16 CUDA matrix");
+    TORCH_CHECK(y.is_cuda() && y.device() == x.device() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
+                "w3_gemm: out must be a contiguous [M, N] bf16 CUDA matrix on x's device");
   } else {
     y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
   }
@@ -1461,8 +1461,8 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
   torch::Tensor y;
   if (out.has_value()) {
     y = *out;
-    TORCH_CHECK(y.is_cuda() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
-                "w3_gemm_wide: out must be a contiguous [M, N] bf16 CUDA matrix");
+    TORCH_CHECK(y.is_cuda() && y.device() == x.device() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
+                "w3_gemm_wide: out must be a contiguous [M, N] bf16 CUDA matrix on x's device");
   } else {
     y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
   }
