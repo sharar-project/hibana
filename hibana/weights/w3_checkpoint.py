@@ -173,6 +173,51 @@ def is_fetched(target, name: str) -> bool:
     return len(rest) == 12 and all(c in "0123456789abcdef" for c in rest)
 
 
+def import_portable(target, partial: Path, dest: Path, log=print) -> None:
+    """Import the portable container downloaded into `partial` (NemoChonk's) into `dest`, through a staging directory
+    of this process's own that a failure removes and only a finished import renames to `dest`."""
+    from hibana.weights.nemochonk_w3_import import import_container
+    _sweep(dest)
+    # The packed copy is smaller than the container, and both are on disk until the rename.
+    need, free = sum(p.stat().st_size for p in partial.glob("w3-*.safetensors")), shutil.disk_usage(dest.parent).free
+    if free < need:
+        raise OSError(f"importing {target.w3_repo} needs about {need / 1e9:.0f} GB free in {dest.parent} beside the "
+                      f"download; {free / 1e9:.0f} GB are free")
+    staged = dest.with_name(f"{dest.name}.packed-{os.getpid()}")
+    log(f"importing portable W3 container {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
+    try:
+        import_container(partial, staged, target_revision=target.model_revision,
+                         source_repo=target.w3_repo, source_revision=target.w3_revision, log=log)
+        CalibratedWeights(staged, revision=target.model_revision)
+        try:
+            staged.rename(dest)
+        except OSError:
+            if not (dest / "manifest.json").is_file():
+                raise
+            log(f"{dest} was imported by another fetch meanwhile")
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+    if not _sweep(dest):  # no other fetch still imports from the download
+        shutil.rmtree(partial, ignore_errors=True)
+
+
+def _sweep(dest: Path) -> bool:
+    """Remove the import staging directories beside `dest` that no running process owns (a killed import's); whether
+    a running one remains."""
+    live = False
+    for path in dest.parent.glob(f"{dest.name}.packed*"):
+        pid = path.name.rpartition(".packed-")[2]
+        try:
+            os.kill(int(pid), 0)
+        except (ValueError, ProcessLookupError):
+            shutil.rmtree(path, ignore_errors=True)
+            continue
+        except PermissionError:  # another user's process
+            pass
+        live = True
+    return live
+
+
 def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
     """Keep root/<target>-current on `target`'s published copies (`w3_repo` at the pinned `w3_revision`).
 
@@ -199,31 +244,14 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
         log(f"fetching {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
         snapshot_download(target.w3_repo, revision=target.w3_revision, local_dir=partial,
                           allow_patterns=["manifest.json", "*.safetensors"])
-        staged = partial
         if not (partial / "manifest.json").is_file() and (partial / "w3-b00.safetensors").is_file():
-            from hibana.weights.nemochonk_w3_import import import_container
-            staged = dest.with_name(dest.name + ".packed")
-            if staged.exists():
-                shutil.rmtree(staged)
-            # The packed copy is smaller than the container, and both are on disk until the rename.
-            need, free = sum(p.stat().st_size for p in partial.glob("w3-*.safetensors")), shutil.disk_usage(root).free
-            if free < need:
-                raise OSError(f"importing {target.w3_repo} needs about {need / 1e9:.0f} GB free in {root} beside the "
-                              f"download; {free / 1e9:.0f} GB are free")
-            log(f"importing portable W3 container {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
-            import_container(
-                partial, staged, target_revision=target.model_revision,
-                source_repo=target.w3_repo, source_revision=target.w3_revision, log=log,
-            )
-        calibrated = CalibratedWeights(staged, revision=target.model_revision)
-        # Freshly imported containers were just written and hashed by save_weight(); skip re-reading ~36 GiB.
-        if staged == partial:
+            import_portable(target, partial, dest, log)
+        else:
+            calibrated = CalibratedWeights(partial, revision=target.model_revision)
             for name, entry in calibrated.weights.items():
-                if sha256(staged / entry["file"]) != entry["sha256"]:
+                if sha256(partial / entry["file"]) != entry["sha256"]:
                     raise ValueError(f"fetched W3 checksum mismatch for {name}")
-        staged.rename(dest)
-        if staged != partial:
-            shutil.rmtree(partial, ignore_errors=True)
+            partial.rename(dest)
     if current != dest.name:
         if current is not None and link.exists():
             log(f"{link}: {current} -> {dest.name} (the pinned revision; the old directory is kept)")

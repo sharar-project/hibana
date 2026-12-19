@@ -1,5 +1,6 @@
 """Fetching a target's published calibrated 3-bit copies on first serve (weights/w3_checkpoint.fetch)."""
 import json
+import os
 import sys
 import types
 from dataclasses import replace
@@ -169,6 +170,7 @@ def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch, 
             w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=notes.append)
         assert not (tmp_path / "nemochonk-current").exists()
         assert not (tmp_path / f"nemochonk-{NEMOCHONK.w3_revision[:12]}").exists()
+        assert not list(tmp_path.glob("*.packed*")) and list(tmp_path.glob("*.partial"))  # the download is kept
         return
     dest = w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=notes.append)
     assert any("WARNING" in n and detected in n for n in notes) == (pin == "")
@@ -196,3 +198,29 @@ def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch, 
     # Second fetch is a no-op
     w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=lambda *_: None)
     assert len(calls) == 1
+
+
+def test_a_portable_import_stages_apart_from_other_fetches(tmp_path, monkeypatch):
+    from hibana.weights import nemochonk_w3_import
+    dest = tmp_path / w3_checkpoint.fetched_name(NEMOCHONK, NEMOCHONK.w3_revision)
+    stale = [tmp_path / f"{dest.name}.packed", tmp_path / f"{dest.name}.packed-{2**31 - 1}"]  # no process owns these
+    running = tmp_path / f"{dest.name}.packed-{os.getppid()}"
+    for directory in (*stale, running):
+        directory.mkdir()
+    staged = []
+
+    def snapshot_download(repo_id, revision, local_dir, allow_patterns):
+        local_dir.mkdir(parents=True, exist_ok=True)
+        (local_dir / "w3-b00.safetensors").write_bytes(b"")
+
+    def import_container(source, output, **kwargs):
+        staged.append(output)
+        publish(output, NEMOCHONK)
+        publish(dest, NEMOCHONK)  # another fetch renames its import first
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
+    monkeypatch.setattr(nemochonk_w3_import, "import_container", import_container)
+    assert w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=lambda *_: None) == dest
+    assert staged == [tmp_path / f"{dest.name}.packed-{os.getpid()}"] and not staged[0].exists()
+    assert not any(directory.exists() for directory in stale) and running.is_dir()
+    assert (tmp_path / f"{dest.name}.partial").is_dir()  # the running import still reads the download
