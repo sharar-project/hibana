@@ -46,10 +46,13 @@ def _alloc_gdp_workspaces(
         aligned = (total_bytes + 255) & ~255
         offsets.append((aligned, elems * eb, shape, dtype))
         total_bytes = aligned + elems * eb
-    pool = _GDP_WORKSPACE_POOL.get(device)
-    if pool is None or pool.numel() < total_bytes:
+    pool = _GDP_WORKSPACE_POOL.pop(device, None)
+    # Shrink as well as grow, so one long prefill does not hold its workspaces for the process's life; the old pool
+    # goes first so the allocator can reuse its block.
+    if pool is None or not total_bytes <= pool.numel() <= 2 * total_bytes:
+        del pool
         pool = torch.empty((total_bytes,), dtype=torch.uint8, device=device)
-        _GDP_WORKSPACE_POOL[device] = pool
+    _GDP_WORKSPACE_POOL[device] = pool
     return [pool[off : off + nbytes].view(dtype).view(shape) for off, nbytes, shape, dtype in offsets]
 
 

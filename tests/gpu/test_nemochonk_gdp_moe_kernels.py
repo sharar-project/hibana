@@ -272,6 +272,11 @@ def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
         want = torch.stack([ref_hc[chunk0[i] + local // bt] for i, local in ((2, 64), (3, 64), (3, 128))])
         assert hc.shape[0] == 3 and hc.dtype == torch.float32 and _cos(hc, want) > 0.9999
         torch.testing.assert_close(pool_ho[-2:], pool_init[-2:])
+    if len(seq_lens) == 1:  # a short prefill after a long one releases the long one's workspaces
+        from hibana.kernels.gdp_prefill import _GDP_WORKSPACE_POOL
+        held = _GDP_WORKSPACE_POOL[q.device].numel()
+        gdp_prefill(q[:16], k[:16], v[:16], g[:16], beta[:16], stable_numerics=(T >= 2000))
+        assert _GDP_WORKSPACE_POOL[q.device].numel() < held
 
 
 @pytest.mark.parametrize("fast", [False, True])
