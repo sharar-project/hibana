@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hibana import kernels
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.engine.contracts import ForwardResult
@@ -18,6 +20,7 @@ from hibana.model.gdn_plan import prepare_gdn_prefill
 from hibana.model.nemochonk.attention import NemoChonkAttention
 from hibana.model.nemochonk.config import (
     ACTIVATION_TANH_CLAMP_SCALE,
+    EXPERTS_PER_TOKEN,
     INDEXER_NORM_EPS,
     NUM_RESIDUAL_STREAMS,
     SUBLAYER_BLOCKS,
@@ -32,6 +35,29 @@ from hibana.model.nemochonk.vision import PixtralVision
 from hibana.model.nemochonk.wide_residual import WideResidualConnection, WideResidualReadout, wide_write_read_norm
 from hibana.target import NEMOCHONK, Target
 from hibana.weights.mistral import MistralWeights
+
+
+# The sources whose arithmetic writes what the SSD tier stores (K/V, GDP state, the MTP head's K/V): the kernels, and
+# the modules that dispatch them
+KERNEL_SOURCES = (tuple(Path(kernels.__file__).parent / name for name in (
+    "csrc/gdp.cu", "csrc/gdp_conv1d.cu", "csrc/dsa_indexer.cu", "csrc/sparse_mqa.cu", "csrc/mxfp4_moe.cu",
+    "csrc/mxfp8_small.cu", "csrc/wide_residual.cu", "csrc/nf12_gemm.cu", "gdp.py", "gdp_prefill.py", "conv1d.py",
+    "dsa_indexer.py", "sparse_mqa.py", "mxfp4_moe.py", "mxfp8.py", "wide_residual.py", "nf12.py", "cute/mxfp4_moe_sm121.py"))
+    + tuple(Path(__file__).parent / name for name in ("model.py", "gdp.py", "attention.py", "moe.py", "mtp.py", "wide_residual.py")))
+W3_SOURCES = tuple(Path(kernels.__file__).parent / name for name in ("csrc/w3_gemm.cu", "w3.py", "w3_moe.py"))
+
+
+def arithmetic_identity(cfg, experts_per_token: int = EXPERTS_PER_TOKEN) -> dict:
+    """What the SSD store keys a NemoChonk server's stored prefixes by beyond the checkpoint: the trunk's format, the
+    exact arithmetic, expert sharing and the kernels' sources, so a server never restores another's."""
+    identity = {"trunk": "bf16" if cfg.nemochonk_trunk == "nf12" else cfg.nemochonk_trunk,  # nf12 computes what bf16 does
+                "exact": exact_arithmetic(cfg),
+                "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
+    if cfg.w3_decode:  # the 3-bit kernels (the checkpoint itself is `w3_identity`)
+        identity["w3_kernels"] = hashlib.sha256(b"".join(p.read_bytes() for p in W3_SOURCES)).hexdigest()[:16]
+    if 0 < cfg.moe_keep < experts_per_token:  # NemoChonkShortcutMoe.keep: sharing on
+        identity["moe_sharing"] = f"{cfg.moe_keep}:{cfg.moe_budget_per_request}:{cfg.moe_budget}"
+    return identity
 
 
 def _copy_p(param: torch.Tensor, tensor: torch.Tensor, dev: torch.device, dtype: torch.dtype = torch.bfloat16) -> None:
@@ -182,6 +208,7 @@ class NemoChonk(nn.Module):
         self.lm_head: Mxfp8Linear | None = None
         self.lm_head_w3: w3.W3Weight | None = None
         self.w3_identity: str | None = None
+        self.arithmetic_identity = arithmetic_identity(current(), target.experts_per_token)
         self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format == "bf16" else None
         self.wide_residual_readout = WideResidualReadout(self.num_streams)
 
