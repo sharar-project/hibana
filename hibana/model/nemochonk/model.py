@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
 
 import torch
@@ -87,9 +86,7 @@ class NemoChonkDecoderBlock(nn.Module):
                 raise ValueError(f"unsupported ffn_type {ffn_type!r}")
 
     def _mixer_can_quantize(self, t: int) -> bool:
-        if t <= 16 or not isinstance(self.mixer, (NemoChonkAttention, NemoChonkGdp)):
-            return False
-        if self.mixer.uses_w3(t):
+        if t <= 16 or self.mixer.uses_w3(t):
             return False
         return self.mixer.can_prequantize_input()
 
@@ -147,7 +144,7 @@ class NemoChonkDecoderBlock(nn.Module):
     ):
         t = streams.shape[0]
         (mixer_in, mixer_q), moe_res = block_input
-        mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q) if isinstance(self.mixer, (NemoChonkAttention, NemoChonkGdp)) else self.mixer(mixer_in, ctx)
+        mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
 
         if self.ffn_connection is None:
             return self._write_and_read_next(streams, self.attention_connection, mixer_out, None, next_block, readout, final_norm, eps, capture=capture)
@@ -227,24 +224,16 @@ class NemoChonk(nn.Module):
             yield "output", self.lm_head
 
     @torch.inference_mode()
-    def forward(self, tokens: torch.Tensor, pos_or_ctx: torch.Tensor | ForwardContext, ctx: ForwardContext | bool | None = None, *, capture: bool = False) -> ForwardResult:
-        if isinstance(pos_or_ctx, ForwardContext):
-            fwd_ctx = pos_or_ctx
-            if isinstance(ctx, bool):
-                capture = ctx
-        else:
-            assert isinstance(ctx, ForwardContext), "forward(tokens, positions, ctx) requires a ForwardContext"
-            fwd_ctx = dataclasses.replace(ctx, positions=pos_or_ctx) if (ctx.positions is None and pos_or_ctx is not None) else ctx
-
-        if fwd_ctx.mode == "prefill":
-            prepare_gdn_prefill(fwd_ctx, len(tokens), tokens.device)
+    def forward(self, tokens: torch.Tensor, ctx: ForwardContext, capture: bool = False) -> ForwardResult:
+        if ctx.mode == "prefill":
+            prepare_gdn_prefill(ctx, len(tokens), tokens.device)
 
         x = F.embedding(tokens, self.tok_embeddings)
-        if fwd_ctx.media_rows is not None and fwd_ctx.media_embeds is not None:
-            x.index_copy_(0, fwd_ctx.media_rows, fwd_ctx.media_embeds.to(x.dtype))
+        if ctx.media_rows is not None and ctx.media_embeds is not None:
+            x.index_copy_(0, ctx.media_rows, ctx.media_embeds.to(x.dtype))
 
         streams = x.repeat(1, self.num_streams)
-        out: ForwardResult = {"input_ids": tokens, "positions": fwd_ctx.positions}
+        out: ForwardResult = {"input_ids": tokens, "positions": ctx.positions}
         if capture:
             out["embed"], out["layers"] = x, []
         if not len(self.layers):
@@ -256,7 +245,7 @@ class NemoChonk(nn.Module):
         for i, block in enumerate(self.layers):
             next_block = self.layers[i + 1] if i + 1 < len(self.layers) else None
             streams, block_input, normed_out = block.forward(
-                streams, block_input, fwd_ctx, next_block, self.wide_residual_readout, self.norm, self.norm_eps, capture=capture,
+                streams, block_input, ctx, next_block, self.wide_residual_readout, self.norm, self.norm_eps, capture=capture,
             )
             if capture:
                 out["layers"].append((streams, None))
@@ -293,19 +282,8 @@ class NemoChonk(nn.Module):
             torch.mm(x[s:e], w_t, out_dtype=torch.float32, out=out[s:e])
         return out
 
-    def attach_calibrated(
-        self,
-        calibrated,
-        log=print,
-        *,
-        include_lm_head: bool = False,
-        include_routed_proj: bool = True,
-        include_experts: bool = True,
-    ) -> str:
+    def attach_calibrated(self, calibrated, log=print, *, include_lm_head: bool = False) -> str:
         """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_import.py`) for <=64-row decode/verify."""
-        if isinstance(calibrated, (str, Path)):
-            from hibana.weights.w3_checkpoint import CalibratedWeights
-            calibrated = CalibratedWeights(calibrated, revision=self.target.model_revision)
         weights = calibrated.weights
         dev = self.device
         attached = 0
@@ -345,19 +323,12 @@ class NemoChonk(nn.Module):
                     f.w2.w3 = w
             if blk.shortcut_moe is not None:
                 s = blk.shortcut_moe
-                if include_routed_proj:
-                    if (w := _take(f"layers.{i}.moe.routed_down", s.latent_size, s.hidden_size)) is not None:
-                        s.routed_down_w3 = w
-                        s.routed_down_nf12 = None
-                    if (w := _take(f"layers.{i}.moe.routed_up", s.hidden_size, s.latent_size)) is not None:
-                        s.routed_up_w3 = w
-                        s.routed_up_nf12 = None
                 sh = s.shared_experts
                 if sh.w1 is not None and (w := _take(f"layers.{i}.shared_experts.w1", sh.w1.out_features, sh.w1.in_features)) is not None:
                     sh.w1.w3 = w
                 if sh.w2 is not None and (w := _take(f"layers.{i}.shared_experts.w2", sh.w2.out_features, sh.w2.in_features)) is not None:
                     sh.w2.w3 = w
-                if include_experts and f"layers.{i}.experts.w1" in weights and f"layers.{i}.experts.w2" in weights:
+                if f"layers.{i}.experts.w1" in weights and f"layers.{i}.experts.w2" in weights:
                     fc1 = calibrated.matrix(f"layers.{i}.experts.w1", s.num_experts * s.moe_intermediate_size, s.latent_size, dev)
                     fc2 = calibrated.matrix(f"layers.{i}.experts.w2", s.num_experts * s.latent_size, s.moe_intermediate_size, dev)
                     fc1_luts, fc1_cbs = calibrated.expert_luts(f"layers.{i}.experts.w1", s.num_experts, dev)
@@ -384,7 +355,7 @@ class NemoChonk(nn.Module):
             lm_eff = "w3" if self.lm_head_w3 is not None else ("fp8" if self.lm_head is not None else "bf16")
             log(
                 f"  w3: attached {attached} calibrated matrices ({total_bytes / 2**30:.2f} GiB){exp_note} from {calibrated.directory}"
-                f" (lm_head={lm_eff}, routed_proj={'w3' if include_routed_proj else 'trunk'})"
+                f" (lm_head={lm_eff})"
             )
         return calibrated.identity
 
@@ -644,20 +615,14 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
     for block in model.layers:
         if isinstance(block.mixer, NemoChonkGdp):
             block.mixer.pack_fused_projections(trunk=trunk)
-        elif hasattr(block.mixer, "pack_fused_projections"):
+        else:
             block.mixer.pack_fused_projections()
         if block.shortcut_moe is not None:
             block.shortcut_moe.swizzle_scales_inplace()
-            if hasattr(block.shortcut_moe, "pack_fused_projections"):
-                block.shortcut_moe.pack_fused_projections(trunk=moe_trunk)
+            block.shortcut_moe.pack_fused_projections(trunk=moe_trunk)
 
     if use_w3:
-        model.attach_calibrated(
-            w3_calibrated, log=kwargs.get("log", print),
-            include_lm_head=cfg.nemochonk_lm_head == "w3",
-            include_routed_proj=False,
-            include_experts=bool(w3_expert_blocks),
-        )
+        model.attach_calibrated(w3_calibrated, log=kwargs.get("log", print), include_lm_head=cfg.nemochonk_lm_head == "w3")
 
     model.eval()
     return model
