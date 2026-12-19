@@ -11,6 +11,7 @@ from pathlib import Path
 
 import regex
 
+
 def _byte_pair_merge(piece: bytes, ranks: dict[bytes, int]) -> tuple[bytes, ...]:
     """Tiktoken-equivalent byte-pair merge over `piece` using `ranks`: the lowest-ranked pair first, the leftmost on
     ties. A heap of (rank, start) keeps a long chunk at O(n log n) where rescanning the pairs per merge is O(n^2)."""
