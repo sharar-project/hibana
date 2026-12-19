@@ -315,19 +315,8 @@ class NemoChonk(nn.Module):
                     m.wqkv.w3 = w
                 if m.wo is not None and (w := _take(f"layers.{i}.mixer.wo", m.wo.out_features, m.wo.in_features)) is not None:
                     m.wo.w3 = w
-            if blk.dense_ffn is not None:
-                f = blk.dense_ffn
-                if f.w1 is not None and (w := _take(f"layers.{i}.ffn.w1", f.w1.out_features, f.w1.in_features)) is not None:
-                    f.w1.w3 = w
-                if f.w2 is not None and (w := _take(f"layers.{i}.ffn.w2", f.w2.out_features, f.w2.in_features)) is not None:
-                    f.w2.w3 = w
             if blk.shortcut_moe is not None:
                 s = blk.shortcut_moe
-                sh = s.shared_experts
-                if sh.w1 is not None and (w := _take(f"layers.{i}.shared_experts.w1", sh.w1.out_features, sh.w1.in_features)) is not None:
-                    sh.w1.w3 = w
-                if sh.w2 is not None and (w := _take(f"layers.{i}.shared_experts.w2", sh.w2.out_features, sh.w2.in_features)) is not None:
-                    sh.w2.w3 = w
                 if f"layers.{i}.experts.w1" in weights and f"layers.{i}.experts.w2" in weights:
                     fc1 = calibrated.matrix(f"layers.{i}.experts.w1", s.num_experts * s.moe_intermediate_size, s.latent_size, dev)
                     fc2 = calibrated.matrix(f"layers.{i}.experts.w2", s.num_experts * s.latent_size, s.moe_intermediate_size, dev)
