@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import accumulate
@@ -17,7 +16,7 @@ from hibana.engine.config import current
 from hibana.engine.upload import upload
 from hibana.kernels.dsa_indexer import INDEX_TOPK, fused_k_norm_scatter, fused_q_quant_scale, layernorm, select_topk
 from hibana.kernels.mxfp8 import Mxfp8Linear
-from hibana.kernels.sparse_mqa import sparse_mqa_decode_bf16, verify_splits, write_bf16_kv_cache
+from hibana.kernels.sparse_mqa import sparse_mqa_decode_fp8, verify_splits, write_fp8_kv_cache
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.nemochonk.attention import NemoChonkIndexer
 from hibana.model.nemochonk.config import ACTIVATION_TANH_CLAMP_SCALE, INDEXER_NORM_EPS, exact_arithmetic
@@ -45,7 +44,7 @@ class _SparseSide:
 
 
 class NemoChonkMtpHead(nn.Module):
-    """NemoChonk MTP head with BF16 Sparse MQA, 132 B/tok FP8 indexer `page_aux`, and single-stream Shortcut MoE."""
+    """NemoChonk MTP head with 528 B/tok FP8 Sparse MQA, 132 B/tok FP8 indexer `page_aux`, and single-stream Shortcut MoE."""
 
     DRAFT_HEADS = True
     USES_SPARSE_MQA = True
@@ -84,8 +83,7 @@ class NemoChonkMtpHead(nn.Module):
         ).to(self.device)
         self.moe.ensure_expert_buffers(self.device)
 
-        bf16_kv_target = dataclasses.replace(t, kv_row_bytes=0)
-        self.kv = KvPool(num_pages, self.device, layer_ids=[0], dtype=torch.bfloat16, target=bf16_kv_target, padding_rows=padding_rows)
+        self.kv = KvPool(num_pages, self.device, layer_ids=[0], dtype=torch.bfloat16, target=t, padding_rows=padding_rows)
         self.kv.register_page_aux("idx.0", (t.index_row_bytes,), torch.uint8)
         self._graph_side = None
         if w is not None:
@@ -224,8 +222,8 @@ class NemoChonkMtpHead(nn.Module):
             k = self.wk(normed_attn).view(t, self.num_kv_heads, self.head_dim)
             v = self.wv(normed_attn).view(t, self.num_kv_heads, self.head_dim)
 
-        k_pool, v_pool = self.kv.k[0], self.kv.v[0]
-        write_bf16_kv_cache(k.squeeze(1), v.squeeze(1), k_pool, v_pool, write_pages)
+        kv_cache = self.kv.k[0]
+        write_fp8_kv_cache(k.squeeze(1), v.squeeze(1), kv_cache, write_pages)
 
         idx, page_aux = self.indexer, self.kv.page_aux["idx.0"]
         kw = F.linear(normed_attn, idx.wk_weights_proj)
@@ -241,8 +239,8 @@ class NemoChonkMtpHead(nn.Module):
             )
 
         dense = topk_indices is None
-        attn_out = sparse_mqa_decode_bf16(
-            q, k_pool, v_pool, topk_indices=topk_indices,
+        attn_out = sparse_mqa_decode_fp8(
+            q, kv_cache, topk_indices=topk_indices,
             kv_indices=side.kv_indices if dense else None, kv_indptr=side.kv_indptr if dense else None,
             row_seq=side.row_seq if dense else None, positions=side.positions if dense else None,
             sm_scale=self.sm_scale, splits=side.splits if side.splits is not None else verify_splits(t), workspace=side.splitk_workspace,
@@ -258,14 +256,14 @@ class NemoChonkMtpHead(nn.Module):
 
     @torch.inference_mode()
     def write_kv(self, tokens: torch.Tensor, hidden: torch.Tensor, positions: torch.Tensor, write_pages: torch.Tensor) -> None:
-        """Populate both BF16 KV and 132 B/tok FP8 indexer `page_aux` for committed/accepted rows."""
+        """Populate both 528 B/tok FP8 KV and 132 B/tok FP8 indexer `page_aux` for committed/accepted rows."""
         del positions
         if tokens.shape[0] == 0:
             return
         normed_attn = rms_norm(self._fuse(tokens, hidden), self.attention_norm, eps=self.eps)
         k = self.wk(normed_attn).view(-1, self.num_kv_heads, self.head_dim)
         v = self.wv(normed_attn).view(-1, self.num_kv_heads, self.head_dim)
-        write_bf16_kv_cache(k.squeeze(1), v.squeeze(1), self.kv.k[0], self.kv.v[0], write_pages)
+        write_fp8_kv_cache(k.squeeze(1), v.squeeze(1), self.kv.k[0], write_pages)
         idx = self.indexer
         k_raw = F.linear(normed_attn, idx.wk_weights_proj)[:, :idx.head_dim]
         fused_k_norm_scatter(k_raw, idx.k_norm_weight, idx.k_norm_bias, self.kv.page_aux["idx.0"], write_pages, eps=idx.eps)

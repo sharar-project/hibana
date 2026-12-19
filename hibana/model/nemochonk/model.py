@@ -282,34 +282,56 @@ class NemoChonk(nn.Module):
         return out
 
     @torch.inference_mode()
-    def head_logits(self, normed: torch.Tensor) -> torch.Tensor:
-        """Project normalized `[T, hidden]` rows to `[T, vocab_size]` FP32 logits."""
+    def head_logits(self, normed: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+        """Project normalized `[T, hidden]` rows to `[T, vocab_size]` logits (BF16 on W3 head, FP32 otherwise)."""
         t = normed.shape[0]
         if t == 0:
-            return torch.empty((0, self.vocab_size), dtype=torch.float32, device=normed.device)
+            if out is not None:
+                return out[:0]
+            dtype = torch.bfloat16 if (self.lm_head_w3 is not None and w3.enabled()) else torch.float32
+            return torch.empty((0, self.vocab_size), dtype=dtype, device=normed.device)
         if self.lm_head_w3 is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
             x = normed.to(torch.bfloat16) if normed.dtype != torch.bfloat16 else normed
-            return w3.w3_linear(x, self.lm_head_w3).float()
+            if out is not None and out.dtype == torch.bfloat16:
+                return w3.w3_linear(x, self.lm_head_w3, out=out)
+            y = w3.w3_linear(x, self.lm_head_w3)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
         if self.lm_head is not None:
             x = normed.to(torch.bfloat16) if normed.dtype != torch.bfloat16 else normed
             if t <= self.LOGITS_CHUNK_ROWS:
-                return self.lm_head(x, out_dtype=torch.float32)
-            out = torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
+                y = self.lm_head(x, out_dtype=torch.float32)
+                if out is not None:
+                    out.copy_(y)
+                    return out
+                return y
+            dst = out if out is not None else torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
             for s in range(0, t, self.LOGITS_CHUNK_ROWS):
                 e = min(t, s + self.LOGITS_CHUNK_ROWS)
-                out[s:e].copy_(self.lm_head(x[s:e], out_dtype=torch.float32))
-            return out
+                dst[s:e].copy_(self.lm_head(x[s:e], out_dtype=torch.float32))
+            return dst
         if self.output_weight is None:
             raise RuntimeError("NemoChonk output head has not been loaded")
         x = normed.to(self.output_weight.dtype) if normed.dtype != self.output_weight.dtype else normed
         w_t = self.output_weight.t()
         if t <= self.LOGITS_CHUNK_ROWS:
-            return torch.mm(x, w_t, out_dtype=torch.float32)
-        out = torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
+            if out is not None and out.dtype == torch.float32:
+                return torch.mm(x, w_t, out_dtype=torch.float32, out=out)
+            y = torch.mm(x, w_t, out_dtype=torch.float32)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
+        dst = out if out is not None else torch.empty((t, self.vocab_size), dtype=torch.float32, device=x.device)
         for s in range(0, t, self.LOGITS_CHUNK_ROWS):
             e = min(t, s + self.LOGITS_CHUNK_ROWS)
-            torch.mm(x[s:e], w_t, out_dtype=torch.float32, out=out[s:e])
-        return out
+            if dst.dtype == torch.float32:
+                torch.mm(x[s:e], w_t, out_dtype=torch.float32, out=dst[s:e])
+            else:
+                dst[s:e].copy_(torch.mm(x[s:e], w_t, out_dtype=torch.float32))
+        return dst
 
     def attach_calibrated(self, calibrated, log=print, *, include_lm_head: bool = False) -> str:
         """Attach calibrated 3-bit decode copies (`hibana/weights/nemochonk_w3_import.py`) for <=64-row decode/verify."""
@@ -379,9 +401,15 @@ class NemoChonk(nn.Module):
 
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Project `[T, hidden]` or `[T, 3 * hidden]` wide residual streams to `[T, vocab_size]` FP32 logits."""
+        """Project `[T, hidden]` or `[T, 3 * hidden]` wide residual streams to `[T, vocab_size]` logits."""
         normed = self.wide_residual_readout.read_normed(hidden, self.norm, eps=self.norm_eps) if hidden.shape[-1] == self.num_streams * self.hidden_size else hidden
         return self.head_logits(normed)
+
+    @torch.inference_mode()
+    def logits_into(self, hidden: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """Project `hidden` directly into pre-allocated `out` (`VerifyGraphs._sparse_body`, zero copy)."""
+        normed = self.wide_residual_readout.read_normed(hidden, self.norm, eps=self.norm_eps) if hidden.shape[-1] == self.num_streams * self.hidden_size else hidden
+        return self.head_logits(normed, out=out)
 
 
 def _quantize_output_mxfp8(weight: torch.Tensor, device: torch.device) -> Mxfp8Linear:

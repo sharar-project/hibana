@@ -204,7 +204,7 @@ def test_nemochonk_ssd_tier_store_and_restore_past_2048(synth_env, tmp_path):
             ex = Executor(model, num_pages=4600, num_slots=6, max_batch=1, max_context=4250, spec_config=SpecConfig("mtp", 3, "reconstruct"))
             try:
                 ex.enable_ssd_tier(log=None)
-                assert ex.cache.ssd is not None and {"draft.0.k", "draft.0.v", "draft.paux.idx.0"} <= {n for n, _ in ex.spec.proposer.stored_pages()}
+                assert ex.cache.ssd is not None and {"draft.0.k", "draft.paux.idx.0"} <= {n for n, _ in ex.spec.proposer.stored_pages()}
                 before, lid = (ex.kv_pool.free_count, ex.state_pool.free_count), target.attention_layer_ids[0]
                 r1 = ex.admit(prompt, SamplingParams(max_new_tokens=8, ignore_eos=True))
                 ex.prefill_batch([(r1, r1.prefill_len - r1.prefill_pos)])
@@ -212,7 +212,7 @@ def test_nemochonk_ssd_tier_store_and_restore_past_2048(synth_env, tmp_path):
                     ex.decode_step([r1])
                 pgs1 = r1.pages[:4096].clone()
                 tkv1, taux1 = ex.kv_pool.k[lid][pgs1].clone(), ex.kv_pool.page_aux[f"idx.{lid}"][pgs1].clone()
-                dk1, dv1, daux1 = ex.spec.proposer.head.kv.k[0][pgs1].clone(), ex.spec.proposer.head.kv.v[0][pgs1].clone(), ex.spec.proposer.head.kv.page_aux["idx.0"][pgs1].clone()
+                dk1, daux1 = ex.spec.proposer.head.kv.k[0][pgs1].clone(), ex.spec.proposer.head.kv.page_aux["idx.0"][pgs1].clone()
                 ex.release(r1)
                 assert ex.persist_prefixes(log=None) > 0 and (ex.kv_pool.free_count, ex.state_pool.free_count) == before
                 hits_before = ex.spec.proposer.cache_hits
@@ -223,7 +223,7 @@ def test_nemochonk_ssd_tier_store_and_restore_past_2048(synth_env, tmp_path):
                 assert r2.prefill_pos >= 4096
                 pgs2 = r2.pages[:4096]
                 assert torch.equal(ex.kv_pool.k[lid][pgs2], tkv1) and torch.equal(ex.kv_pool.page_aux[f"idx.{lid}"][pgs2], taux1)
-                assert torch.equal(ex.spec.proposer.head.kv.k[0][pgs2], dk1) and torch.equal(ex.spec.proposer.head.kv.v[0][pgs2], dv1) and torch.equal(ex.spec.proposer.head.kv.page_aux["idx.0"][pgs2], daux1)
+                assert torch.equal(ex.spec.proposer.head.kv.k[0][pgs2], dk1) and torch.equal(ex.spec.proposer.head.kv.page_aux["idx.0"][pgs2], daux1)
                 if r2.prefill_pos < r2.prefill_len:
                     ex.prefill_batch([(r2, r2.prefill_len - r2.prefill_pos)])
                 while not r2.finished:
