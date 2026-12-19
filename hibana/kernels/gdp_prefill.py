@@ -8,6 +8,7 @@ Computes exact U=3 GDP over packed varlen sequences (`cu_seqlens`) without 3x to
   streams recurrence + output in registers without `v_new_buf` or `h_chunks_buf`.
 - Exact precision path (`stable_numerics=True`): `_gdp_intra_hilo_kernel` + `_gdp_fwd_ho_hilo_kernel` keep FP32
   state & intermediates using RN-rounded hi+lo BF16 Tensor Core dots.
+- Checkpoints: each recurrence kernel stores the FP32 state only at the boundaries the plan's lookup names.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from hibana.engine.upload import upload
 BT: tl.constexpr = tl.constexpr(16)  # tokens per chunk; 3 * 16 = 48 Householder steps (3 blocks of 16)
 
 _GDP_WORKSPACE_POOL: dict[torch.device, torch.Tensor] = {}
-_GDP_DUMMY_POOL: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_GDP_DUMMY_POOL: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _alloc_gdp_workspaces(
@@ -52,22 +53,20 @@ def _alloc_gdp_workspaces(
     return [pool[off : off + nbytes].view(dtype).view(shape) for off, nbytes, shape, dtype in offsets]
 
 
-def _gdp_dummies(device: torch.device, n_seqs: int, capturing: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _gdp_dummies(device: torch.device, n_seqs: int, capturing: bool) -> tuple[torch.Tensor, torch.Tensor]:
     if capturing:
         return (
             torch.empty((1, 1), dtype=torch.float32, device=device),
             torch.zeros((n_seqs,), dtype=torch.int32, device=device),
-            torch.empty((2,), dtype=torch.bfloat16, device=device),
         )
     entry = _GDP_DUMMY_POOL.get(device)
     if entry is None or entry[1].numel() < n_seqs:
         entry = (
             torch.empty((1, 1), dtype=torch.float32, device=device),
             torch.zeros((max(n_seqs, 256),), dtype=torch.int32, device=device),
-            torch.empty((2,), dtype=torch.bfloat16, device=device),
         )
         _GDP_DUMMY_POOL[device] = entry
-    return entry[0], entry[1][:n_seqs], entry[2]
+    return entry[0], entry[1][:n_seqs]
 
 
 @triton.jit
@@ -301,14 +300,27 @@ def _gdp_intra_hilo_kernel(
     tl.store(u_base + (32 + t_idx[:, None]) * V + cols_v[None, :], U2)
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit
+def _store_checkpoint(ckpt_buf, ckpt_starts, b_h, i_n, end, seq_len, every, hv, HV: tl.constexpr, V: tl.constexpr, K: tl.constexpr, v_rows, k_cols, v_mask):
+    """Store the FP32 state after `end` tokens of sequence `i_n` if the lookup (`GdnPrefillPlan.checkpoint_cu_starts`) asks for it."""
+    if end < seq_len and end % every == 0:
+        n_seqs = tl.num_programs(1) // HV
+        j = tl.load(ckpt_starts + n_seqs + 1 + tl.load(ckpt_starts + i_n) + end // every - 1)
+        if j >= 0:
+            ptr = ckpt_buf + (j * HV + hv).to(tl.int64) * (V * K) + v_rows[:, None] * K + k_cols[None, :]
+            tl.store(ptr, b_h, mask=v_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["T", "ckpt_every"])
 def _gdp_fwd_ho_hilo_kernel(
     q_norm_buf,
     k_norm_buf,
     g_cum_buf,
     w_buf,
     u_buf,
-    h_chunks_buf,
+    ckpt_buf,
+    ckpt_starts,
+    ckpt_every,
     o_ptr,
     initial_state,
     initial_state_indices,
@@ -325,7 +337,7 @@ def _gdp_fwd_ho_hilo_kernel(
     USE_INITIAL_STATE: tl.constexpr,
     HAS_INIT_FLAGS: tl.constexpr,
     INPLACE_UPDATE: tl.constexpr,
-    SAVE_H_CHUNKS: tl.constexpr,
+    SAVE_CKPT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     """High-precision Stage 2+3 keeping FP32 state/intermediates via RN hi+lo BF16 Tensor Core dots."""
@@ -371,10 +383,6 @@ def _gdp_fwd_ho_hilo_kernel(
         L = tl.minimum(BT, seq_len - i_t * BT)
         t_valid = t_idx < L
 
-        if SAVE_H_CHUNKS:
-            hc_ptr = h_chunks_buf + (i_c * HV + hv).to(tl.int64) * (V * K) + v_rows[:, None] * K + k_cols[None, :]
-            tl.store(hc_ptr, b_h, mask=v_mask[:, None])
-
         G_tok = tl.load(g_cum_buf + (i_c * HV + hv).to(tl.int64) * 16 + t_idx)
         G_end = tl.sum(tl.where(t_idx == (L - 1), G_tok, 0.0), 0)
         qn = tl.load(q_norm_buf + (i_c * HV + hv).to(tl.int64) * (16 * K) + t_idx[:, None] * K + k_cols[None, :])
@@ -411,6 +419,8 @@ def _gdp_fwd_ho_hilo_kernel(
         o_ptrs = o_ptr + (tok_start + t_idx[:, None]).to(tl.int64) * stride_ot + hv * stride_oh + v_rows[None, :]
         tl.store(o_ptrs, acc.to(tl.bfloat16), mask=t_valid[:, None] & v_mask[None, :])
         b_h = b_h_next
+        if SAVE_CKPT:
+            _store_checkpoint(ckpt_buf, ckpt_starts, b_h, i_n, (i_t + 1) * BT, seq_len, ckpt_every, hv, HV, V, K, v_rows, k_cols, v_mask)
 
     if INPLACE_UPDATE and valid_slot:
         ht_ptr = initial_state + slot * stride_init_state + hv * V * K + v_rows[:, None] * K + k_cols[None, :]
@@ -558,14 +568,16 @@ def _gdp_intra_gqa_kernel(
         tl.store(u_base + (32 + t_idx[:, None]) * V + cols_v[None, :], U2.to(tl.bfloat16))
 
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "ckpt_every"])
 def _gdp_fwd_ho_gqa_kernel(
     q_norm_buf,
     k_norm_buf,
     g_cum_buf,
     w_buf,
     u_buf,
-    h_chunks_buf,
+    ckpt_buf,
+    ckpt_starts,
+    ckpt_every,
     o_ptr,
     initial_state,
     initial_state_indices,
@@ -584,7 +596,7 @@ def _gdp_fwd_ho_gqa_kernel(
     USE_INITIAL_STATE: tl.constexpr,
     HAS_INIT_FLAGS: tl.constexpr,
     INPLACE_UPDATE: tl.constexpr,
-    SAVE_H_CHUNKS: tl.constexpr,
+    SAVE_CKPT: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
     """Fused Stage 2 + Stage 3 reading GQA-shared q_norm_buf / k_norm_buf [nt, H, ...]."""
@@ -631,10 +643,6 @@ def _gdp_fwd_ho_gqa_kernel(
         L = tl.minimum(BT, seq_len - i_t * BT)
         t_valid = t_idx < L
 
-        if SAVE_H_CHUNKS:
-            hc_ptr = h_chunks_buf + (i_c * HV + hv).to(tl.int64) * (V * K) + v_rows[:, None] * K + k_cols[None, :]
-            tl.store(hc_ptr, b_h, mask=v_mask[:, None])
-
         G_tok = tl.load(g_cum_buf + (i_c * HV + hv).to(tl.int64) * 16 + t_idx)
         G_end = tl.sum(tl.where(t_idx == (L - 1), G_tok, 0.0), 0)
         qn = tl.load(q_norm_buf + (i_c * H + head).to(tl.int64) * (16 * K) + t_idx[:, None] * K + k_cols[None, :])
@@ -674,6 +682,8 @@ def _gdp_fwd_ho_gqa_kernel(
         o_ptrs = o_ptr + (tok_start + t_idx[:, None]).to(tl.int64) * stride_ot + hv * stride_oh + v_rows[None, :]
         tl.store(o_ptrs, acc.to(tl.bfloat16), mask=t_valid[:, None] & v_mask[None, :])
         b_h = b_h_next
+        if SAVE_CKPT:
+            _store_checkpoint(ckpt_buf, ckpt_starts, b_h, i_n, (i_t + 1) * BT, seq_len, ckpt_every, hv, HV, V, K, v_rows, k_cols, v_mask)
 
     if INPLACE_UPDATE and valid_slot:
         ht_ptr = initial_state + slot * stride_init_state + hv * V * K + v_rows[:, None] * K + k_cols[None, :]
@@ -789,7 +799,9 @@ def gdp_prefill(
     seq_lens_cpu: tuple[int, ...] | None = None,
     scale: float | None = None,
     inplace_state: bool = True,
-    return_chunk_states: bool = False,
+    checkpoint_cu_starts: torch.Tensor | None = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_count: int = 0,
     stable_numerics: bool | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Native chunked U=3 Householder GDP prefill (without 3x token expansion).
@@ -805,9 +817,11 @@ def gdp_prefill(
         has_initial_state: optional `[N]` bool
         cu_seqlens: optional `[N + 1]` int32/int64 cumulative sequence lengths
         seq_lens_cpu: the `N` positive sequence lengths on the CPU, required with `cu_seqlens`
+        checkpoint_cu_starts, checkpoint_every_n_tokens, checkpoint_count: `GdnPrefillPlan`'s lookup of interior
+            boundaries (multiples of 16 tokens) whose state to keep, its interval and its number of snapshots
         stable_numerics: optional override for IEEE FP32 recurrence & intermediates (`current().stable_numerics` if None)
     Returns:
-        `out` `[T, HV, V]` BF16 (or `(out, h_chunks)` when `return_chunk_states=True`).
+        `out` `[T, HV, V]` BF16, or `(out, snapshots)` with FP32 `[checkpoint_count, HV, V, K]` states.
     """
     t_total, h, k_dim = q.shape
     hv, u, v_dim = v.shape[1], v.shape[2], v.shape[3]
@@ -818,13 +832,12 @@ def gdp_prefill(
 
     cfg = current()
     use_stable = cfg.stable_numerics if stable_numerics is None else bool(stable_numerics)
-    buf_dtype = torch.float32 if use_stable else torch.bfloat16
 
     out = torch.empty((t_total, hv, v_dim), dtype=q.dtype, device=q.device)
+    save_ckpt = checkpoint_count > 0
+    snapshots = torch.empty((checkpoint_count, hv, v_dim, k_dim), dtype=torch.float32, device=q.device) if save_ckpt else None
     if t_total == 0:
-        if return_chunk_states:
-            return out, torch.empty((0, hv, v_dim, k_dim), dtype=buf_dtype, device=q.device)
-        return out
+        return (out, snapshots) if save_ckpt else out
 
     is_varlen = cu_seqlens is not None
     if is_varlen:
@@ -843,7 +856,8 @@ def gdp_prefill(
 
     dev = q.device
     capturing = torch.cuda.is_current_stream_capturing()
-    dummy_state, dummy_indices, dummy_hc = _gdp_dummies(dev, n_seqs, capturing)
+    dummy_state, dummy_indices = _gdp_dummies(dev, n_seqs, capturing)
+    ckpt = (snapshots, checkpoint_cu_starts, checkpoint_every_n_tokens) if save_ckpt else (dummy_state, dummy_indices, 1)
 
     if initial_state is None:
         initial_state = dummy_state
@@ -885,14 +899,8 @@ def gdp_prefill(
             IS_VARLEN=is_varlen, num_warps=4, num_stages=2,
         )
 
-        # FP32 like the live state, so a prefix restored from a checkpoint continues bit for bit.
-        h_chunks_buf = (
-            torch.empty((nt, hv, v_dim, k_dim), dtype=torch.float32, device=dev)
-            if return_chunk_states
-            else dummy_hc.view(torch.float32)
-        )
         _gdp_fwd_ho_gqa_kernel[(triton.cdiv(v_dim, bv), n_seqs * hv)](
-            q_norm_buf, k_norm_buf, g_cum_buf, w_buf, u_buf, h_chunks_buf, out,
+            q_norm_buf, k_norm_buf, g_cum_buf, w_buf, u_buf, *ckpt, out,
             initial_state, initial_state_indices,
             has_initial_state if has_initial_state is not None else initial_state_indices,
             initial_state.stride(0),
@@ -903,11 +911,11 @@ def gdp_prefill(
             USE_INITIAL_STATE=use_init,
             HAS_INIT_FLAGS=has_initial_state is not None,
             INPLACE_UPDATE=inplace_state,
-            SAVE_H_CHUNKS=return_chunk_states,
+            SAVE_CKPT=save_ckpt,
             IS_VARLEN=is_varlen,
             num_warps=4, num_stages=3,
         )
-        return (out, h_chunks_buf) if return_chunk_states else out
+        return (out, snapshots) if save_ckpt else out
 
     q_norm_buf, k_norm_buf, g_cum_buf, w_buf, u_buf = _alloc_gdp_workspaces(
         dev,
@@ -935,13 +943,8 @@ def gdp_prefill(
         IS_VARLEN=is_varlen, num_warps=4, num_stages=2,
     )
 
-    h_chunks_buf = (
-        torch.empty((nt, hv, v_dim, k_dim), dtype=torch.float32, device=dev)
-        if return_chunk_states
-        else dummy_hc.view(torch.float32)
-    )
     _gdp_fwd_ho_hilo_kernel[(triton.cdiv(v_dim, bv), n_seqs * hv)](
-        q_norm_buf, k_norm_buf, g_cum_buf, w_buf, u_buf, h_chunks_buf, out,
+        q_norm_buf, k_norm_buf, g_cum_buf, w_buf, u_buf, *ckpt, out,
         initial_state, initial_state_indices,
         has_initial_state if has_initial_state is not None else initial_state_indices,
         initial_state.stride(0),
@@ -952,8 +955,8 @@ def gdp_prefill(
         USE_INITIAL_STATE=use_init,
         HAS_INIT_FLAGS=has_initial_state is not None,
         INPLACE_UPDATE=inplace_state,
-        SAVE_H_CHUNKS=return_chunk_states,
+        SAVE_CKPT=save_ckpt,
         IS_VARLEN=is_varlen,
         num_warps=4, num_stages=2,
     )
-    return (out, h_chunks_buf) if return_chunk_states else out
+    return (out, snapshots) if save_ckpt else out

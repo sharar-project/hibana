@@ -220,7 +220,9 @@ def test_k2_conv1d_rowmajor_edges_and_16k():
 
 @pytest.mark.parametrize("seq_lens", [[15, 16, 17], [17, 64, 95, 130], [2456]])
 def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
+    from hibana.engine.context import ForwardContext
     from hibana.kernels.gdp_prefill import BT as GDP_BT, gdp_prefill
+    from hibana.model.gdn_plan import prepare_gdn_prefill
 
     torch.manual_seed(501 + sum(seq_lens))
     dev, H, HV, K, V, U = "cuda", 8, 24, 128, 64, 3
@@ -239,12 +241,18 @@ def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
     hi = torch.ones(len(seq_lens), device=dev, dtype=torch.bool)
     hi[0] = False
     pool_ho = pool_init.clone()
+    ck = {}
+    if chunked:  # states after 64 tokens of sequences 2 and 3 and after 128 of sequence 3
+        plan = prepare_gdn_prefill(ForwardContext(mode="prefill", kv_pool=None, state_pool=None, positions=cu, cu_seqlens=cu, seq_slots=slots, seq_lens=seq_lens,
+                                                  seq_prefix_lens=[0, 64, 64, 64], checkpoint_positions=[128, 128, 192], checkpoint_slots=[0, 0, 0],
+                                                  checkpoint_seqs=[2, 3, 3]), T, dev)
+        ck = dict(checkpoint_cu_starts=plan.checkpoint_cu_starts, checkpoint_every_n_tokens=plan.checkpoint_interval, checkpoint_count=plan.checkpoint_count)
 
     torch.cuda.set_sync_debug_mode("error")  # the chunk plan comes from the CPU lengths: nothing is read back
     try:
         res = gdp_prefill(q, k, v, g, beta, initial_state=pool_ho, initial_state_indices=slots,
                           has_initial_state=hi if len(seq_lens) > 1 else None, cu_seqlens=cu if len(seq_lens) > 1 else None,
-                          seq_lens_cpu=tuple(seq_lens), return_chunk_states=chunked, stable_numerics=(T >= 2000))
+                          seq_lens_cpu=tuple(seq_lens), stable_numerics=(T >= 2000), **ck)
     finally:
         torch.cuda.set_sync_debug_mode(0)
     out, hc = res if chunked else (res, None)
@@ -260,7 +268,9 @@ def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
             ref_out.append(ro)
         assert _cos(out[s0:s1], torch.cat(ref_out)) > 0.9995 and (not live or _cos(pool_ho[slots[b]], rs) > 0.9995)
     if chunked:
-        assert hc.shape[0] == len(ref_hc) and _cos(hc, torch.stack(ref_hc)) > 0.9999
+        chunk0 = [sum((n + bt - 1) // bt for n in seq_lens[:i]) for i in range(len(seq_lens))]
+        want = torch.stack([ref_hc[chunk0[i] + local // bt] for i, local in ((2, 64), (3, 64), (3, 128))])
+        assert hc.shape[0] == 3 and hc.dtype == torch.float32 and _cos(hc, want) > 0.9999
         torch.testing.assert_close(pool_ho[-2:], pool_init[-2:])
 
 

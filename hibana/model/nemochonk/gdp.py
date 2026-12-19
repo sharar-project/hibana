@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from itertools import accumulate
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,7 +10,7 @@ from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import nf12, w3
 from hibana.kernels.gdp import causal_conv1d_rowmajor_split, gdp_decode, gdp_decode_prep, gdp_verify, rms_norm_gated
-from hibana.kernels.gdp_prefill import BT as GDP_BT, gdp_g_beta_fused, gdp_prefill
+from hibana.kernels.gdp_prefill import gdp_g_beta_fused, gdp_prefill
 from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
 from hibana.model.nemochonk.config import exact_arithmetic
@@ -230,21 +228,16 @@ class NemoChonkGdp(nn.Module):
             g = -torch.exp(self.A_log.float()) * F.softplus(decay.float() + self.dt_bias.float())
             beta = torch.sigmoid(beta_logits.float())
 
-        has_ckpts = bool(plan.checkpoints)
         res = gdp_prefill(
             q, k, v, g, beta, initial_state=ssm_states, initial_state_indices=plan.cache_indices,
             has_initial_state=plan.has_initial_state, cu_seqlens=plan.query_start_loc, seq_lens_cpu=plan.seq_lens,
-            inplace_state=True, return_chunk_states=has_ckpts,
+            inplace_state=True, checkpoint_cu_starts=plan.checkpoint_cu_starts,
+            checkpoint_every_n_tokens=plan.checkpoint_interval, checkpoint_count=plan.checkpoint_count,
             stable_numerics=self.exact,
         )
-        if has_ckpts:
-            core, h_chunks = res
-            bt = int(GDP_BT)
-            offsets_16 = (0, *accumulate((n + bt - 1) // bt for n in plan.seq_lens))
-            prefixes = tuple(ctx.seq_prefix_lens) if ctx.batched else (ctx.prefix_len,)
-            seq_ids = ctx.checkpoint_seqs if ctx.batched else [0] * len(ctx.checkpoint_positions)
-            for pos, slot, seq_i in zip(ctx.checkpoint_positions, ctx.checkpoint_slots, seq_ids):
-                ssm_states[slot] = h_chunks[offsets_16[seq_i] + (pos - prefixes[seq_i]) // bt].to(ssm_states.dtype)
+        if plan.checkpoint_count:
+            core, snapshots = res
+            ssm_states.index_copy_(0, plan.checkpoint_destinations, snapshots.index_select(0, plan.checkpoint_indices))
         else:
             core = res
         return self._finish(core, z, t)
