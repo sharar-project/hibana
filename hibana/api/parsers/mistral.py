@@ -48,8 +48,8 @@ class MistralParser:
         self._state = "reasoning" if in_reasoning else "content"
         self._pending = ""
         self._tool_name = ""
-        self._tool_args = ""
-        self._tool_raw = ""
+        self._tool_args: list[str] = []  # pieces, joined when the call ends: `+=` on an attribute copies the string
+        self._tool_raw: list[str] = []
         self._json_started = False
         self._json_depth = 0
         self._json_in_str = False
@@ -58,8 +58,8 @@ class MistralParser:
 
     def _reset_tool(self) -> None:
         self._tool_name = ""
-        self._tool_args = ""
-        self._tool_raw = ""
+        self._tool_args = []
+        self._tool_raw = []
         self._json_started = False
         self._json_depth = 0
         self._json_in_str = False
@@ -67,8 +67,8 @@ class MistralParser:
         self._array_depth = 0
 
     def _flush_tool(self) -> str:
+        raw, text = "".join(self._tool_raw), "".join(self._tool_args).strip()
         if self._state == "tool_array":
-            text = self._tool_args.strip()
             blocks: list[str] = []
             try:
                 parsed = json.loads(text)
@@ -85,14 +85,14 @@ class MistralParser:
                                 blocks.append(b)
             except (ValueError, TypeError):
                 pass
-            out = "".join(blocks) if blocks else self._tool_raw
+            out = "".join(blocks) if blocks else raw
             self._reset_tool()
             self._state = "content"
             return out
 
         if self._state in ("tool_name", "tool_call_id", "tool_args"):
-            block = _tool_block(self._tool_name, self._tool_args.strip()) if self._tool_args.strip() else None
-            out = block if block is not None else self._tool_raw
+            block = _tool_block(self._tool_name, text) if text else None
+            out = block if block is not None else raw
             self._reset_tool()
             self._state = "content"
             return out
@@ -128,17 +128,17 @@ class MistralParser:
         while idx < len(chunk):
             if self._state == "tool_name":
                 ch = chunk[idx]
-                self._tool_raw += ch
+                self._tool_raw.append(ch)
                 if ch == "{" and self._tool_name.strip():
                     self._state = "tool_args"
-                    self._tool_args = "{"
+                    self._tool_args = ["{"]
                     self._json_started = True
                     self._json_depth = 1
                     idx += 1
                     continue
                 if ch == "[" and not self._tool_name.strip():
                     self._state = "tool_array"
-                    self._tool_args = "["
+                    self._tool_args = ["["]
                     self._array_depth = 1
                     idx += 1
                     continue
@@ -146,17 +146,17 @@ class MistralParser:
                 idx += 1
             elif self._state == "tool_call_id":
                 ch = chunk[idx]
-                self._tool_raw += ch
+                self._tool_raw.append(ch)
                 if ch == "{":
                     self._state = "tool_args"
-                    self._tool_args = "{"
+                    self._tool_args = ["{"]
                     self._json_started = True
                     self._json_depth = 1
                 idx += 1
             elif self._state == "tool_args":
                 ch = chunk[idx]
-                self._tool_raw += ch
-                self._tool_args += ch
+                self._tool_raw.append(ch)
+                self._tool_args.append(ch)
                 idx += 1
                 if not self._json_started:
                     if ch in " \t\r\n":
@@ -180,8 +180,8 @@ class MistralParser:
                     break
             elif self._state == "tool_array":
                 ch = chunk[idx]
-                self._tool_raw += ch
-                self._tool_args += ch
+                self._tool_raw.append(ch)
+                self._tool_args.append(ch)
                 idx += 1
                 self._array_depth = self._advance_json(ch, "[", "]", self._array_depth)
                 if self._array_depth == 0:
@@ -211,20 +211,20 @@ class MistralParser:
                 return "", TOOL_CALLS
             c = self._flush_tool()
             self._state = "tool_name"
-            self._tool_raw = TOOL_CALLS
+            self._tool_raw = [TOOL_CALLS]
             return "", c
         if token == CALL_ID:
             if self._state == "tool_name":
-                self._tool_raw += CALL_ID
+                self._tool_raw.append(CALL_ID)
                 self._state = "tool_call_id"
                 return "", ""
             if self._state in ("tool_call_id", "tool_args", "tool_array"):
-                self._tool_raw += CALL_ID
+                self._tool_raw.append(CALL_ID)
                 return "", ""
             return self._emit_plain(CALL_ID) if self._state in ("reasoning", "content") else ("", "")
         if token == ARGS:
             if self._state in ("tool_name", "tool_call_id"):
-                self._tool_raw += ARGS
+                self._tool_raw.append(ARGS)
                 self._state = "tool_args"
                 return "", ""
             return self._emit_plain(ARGS)
@@ -235,44 +235,34 @@ class MistralParser:
         text = self._pending + delta
         self._pending = ""
         r_out, c_out = "", ""
-        while text:
+        i, n = 0, len(text)  # walked by index: re-slicing the rest per piece is quadratic in a large tool argument
+        while i < n:
             if self._state in ("tool_args", "tool_array") and self._json_in_str:
-                pos_q = text.find('"')
-                if pos_q < 0:
-                    r, c = self._emit_plain(text)
-                    r_out, c_out = r_out + r, c_out + c
-                    break
-                r, c = self._emit_plain(text[: pos_q + 1])
+                at = text.find('"', i) + 1 or n
+            else:
+                at = text.find("[", i)
+                at = n if at < 0 else at
+            if at > i:
+                r, c = self._emit_plain(text[i:at])
                 r_out, c_out = r_out + r, c_out + c
-                text = text[pos_q + 1 :]
+                i = at
                 continue
 
-            at = text.find("[")
-
-            if at < 0:
-                r, c = self._emit_plain(text)
-                r_out, c_out = r_out + r, c_out + c
-                break
-            if at > 0:
-                r, c = self._emit_plain(text[:at])
-                r_out, c_out = r_out + r, c_out + c
-                text = text[at:]
-                continue
-
-            token = next((t for t in TOKENS if text.startswith(t)), None)
+            token = next((t for t in TOKENS if text.startswith(t, i)), None)
             if token is not None:
                 r, c = self._on_token(token)
                 r_out, c_out = r_out + r, c_out + c
-                text = text[len(token):]
+                i += len(token)
                 continue
 
-            if any(t.startswith(text) for t in TOKENS):
-                self._pending = text
+            rest = text[i : i + len(TOOL_CALLS)]  # the longest token: a longer rest is no token's prefix
+            if len(rest) == n - i and any(t.startswith(rest) for t in TOKENS):
+                self._pending = rest
                 break
 
-            r, c = self._emit_plain(text[:1])
+            r, c = self._emit_plain(text[i])
             r_out, c_out = r_out + r, c_out + c
-            text = text[1:]
+            i += 1
 
         self.reasoning += r_out
         self.content += c_out
