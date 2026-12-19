@@ -72,30 +72,21 @@ unified memory.
   skips `None` target `v` pools, so cached prefixes past `2,048` tokens restore both target and MTP indexer state from
   SSD bit-for-bit.
 
-## Native GB10 kernels and rooflines
+## Native GB10 kernels
 
-All twelve NemoChonk kernel families (K1-K12) are implemented natively in `hibana/kernels/` and `hibana/kernels/csrc/`
-(`wide_residual.cu`, `gdp.cu`, `dsa_indexer.cu`, `sparse_mqa.cu`, `mxfp4_moe.cu`, `mxfp8.py`, `gdp_prefill.py`).
-Measured on NVIDIA GB10 (empirical ceilings: `231.07 GB/s` DRAM, `93.17` BF16 /
-`196.50` FP8 / `183.42` MXFP8 / `297.56` MXFP4 TFLOPS):
+NemoChonk's native SM 12.1 kernels live in `hibana/kernels/` and `hibana/kernels/csrc/`:
 
-| Kernel | Case | Latency (us) | Achieved | Roofline % |
-|---|---|---:|---:|---:|
-| K1 Wide residual fused | `T=16` / `T=2048` | `2.27` / `487.92` | `346.60` / `206.31 GB/s` | `150.0%` / `89.3%` |
-| K2 GDP prep / prefill conv1d | `M=1` / `T=2048` | `3.73` / `691.14` | `284.73` / `200.46 GB/s` | `123.2%` / `86.8%` |
-| K3 GDP decode / verify | `M=1` / `M=4` | `7.46` / `8.11` | `215.93` / `212.18 GB/s` | `93.5%` / `91.8%` |
-| K7 Sparse MQA FP8 / BF16 | `M=1, K=2048` / `T=2048` prefill | `14.36` / `18.55` / `811.31` | `76.5` / `113.9 GB/s` / `42.35 TF` | `33.1%` / `49.3%` / `45.5%` |
-| K8 MXFP8 linear | `attn_wo` `M=1` / `M=2048` | `59.75` / `445.52` | `217.37 GB/s` / `115.68 TF` | `94.1%` / `63.1%` |
-| K9 MXFP4 MoE (`E=512, topk=10`) | `M=1` / `M=4` / `M=2048` | `141.42` / `561.85` / `12040.54` | `236.37` / `232.02` / `142.65 GB/s` | `102.3%` / `100.4%` / `61.7%` |
-| K11 `lm_head` BF16 / MXFP8 / `w2` | `M=1` | `9547.49` / `4181.21` / `978.61` | `168.81` / `192.73` / `233.06 GB/s` | `73.1%` / `83.4%` / `100.9%` |
-| K12 Dense ReLU² FFN | `M=1` / `M=2048` | `336.39` / `2351.09` | `231.51 GB/s` / `131.59 TF` | `100.2%` / `71.7%` |
+- **Wide residuals (`wide_residual.cu`)**: fused write + dual read + RMSNorm + MXFP8 quantization.
+- **GDP (`gdp.cu`, `gdp_prefill.py`)**: row-major fused causal `conv1d + SiLU + split`, decode/verify/commit recurrence (`num_householder = 3`), and chunked prefill with FP32 interior checkpoints.
+- **Sparse MQA & DSA indexer (`dsa_indexer.cu`, `sparse_mqa.cu`)**: UE8M0 FP8 top-2048 indexer and direct-FP8 Sparse MQA decode/prefill.
+- **MXFP8 / NF12 / W3 linear & MoE (`mxfp8.py`, `nf12.py`, `mxfp4_moe.cu`, `mxfp4_moe.py`, `w3_moe.py`, `w3_gemm.cu`)**: lossless 12-bit NF12 decode in `exact`, calibrated 3-bit (`W3-GPTQ`) decode/verify mixers, LM head, and per-expert routed MoE copies in `fast` and `throughput`, and MXFP8/MXFP4 prefill.
 
 ## Serving profiles and MTP
 
 NemoChonk enables speculative decoding by default with its in-checkpoint MTP head (`HIBANA_PROPOSER=mtp`, `HIBANA_SPEC=6`
-in `fast` and `throughput`, `HIBANA_SPEC=3` in `exact`) and a 2-bit shortlist draft head (`HIBANA_DRAFT_HEAD=w2`,
-`HIBANA_DRAFT_HEAD_RESCORE=16`: rescoring the top 16 candidates against the target's MXFP8 `output` rows in FP32;
-`HIBANA_DRAFT_HEAD=w3` with top-8 rescore is used in `exact` and supported in all profiles). In `exact`, GDP decode and
+in `fast` and `throughput`, `HIBANA_SPEC=3` in `exact`) and, in every profile, a 2-bit shortlist draft head
+(`HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`: rescoring the top 16 candidates against the target's `output`
+rows in FP32; `HIBANA_DRAFT_HEAD=w3` with top-8 rescore is supported in all profiles). In `exact`, GDP decode and
 verification use lossless 12-bit weight copies (`HIBANA_NEMOCHONK_TRUNK=nf12`, covering up to `nf12.MAX_ROWS=48` rows
 via `kernels/nf12.py` while keeping BF16 copies for prefill and larger batches; `HIBANA_NEMOCHONK_TRUNK=bf16` is also supported).
 In `fast` and `throughput`, `HIBANA_NEMOCHONK_TRUNK=fp8` runs MXFP8 prefill while `HIBANA_W3_DECODE=1` serves
@@ -111,20 +102,9 @@ The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/laun
 
 | Profile | Settings |
 |---|---|
-| `exact` | `HIBANA_SPEC=3`, `HIBANA_DRAFT_HEAD=w3`, `HIBANA_NEMOCHONK_TRUNK=nf12`, `HIBANA_MAX_BATCH=4`, `HIBANA_NEMOCHONK_LM_HEAD=bf16`, `HIBANA_ACCEPT_DEFAULT=off`, `HIBANA_ACCEPT_SOFT=0`, `HIBANA_DEVICE_ACCEPT=0`, `HIBANA_MOE_KEEP=0`, `HIBANA_MOE_BUDGET=0`, `HIBANA_SSM_STATE=fp32`, `HIBANA_KV_FORMAT=fp8`, `HIBANA_SSD=1` |
+| `exact` | `HIBANA_SPEC=3`, `HIBANA_DRAFT_HEAD=w2`, `HIBANA_NEMOCHONK_TRUNK=nf12`, `HIBANA_MAX_BATCH=4`, `HIBANA_NEMOCHONK_LM_HEAD=bf16`, `HIBANA_ACCEPT_DEFAULT=off`, `HIBANA_ACCEPT_SOFT=0`, `HIBANA_DEVICE_ACCEPT=0`, `HIBANA_MOE_KEEP=0`, `HIBANA_MOE_BUDGET=0`, `HIBANA_SSM_STATE=fp32`, `HIBANA_KV_FORMAT=fp8`, `HIBANA_SSD=1` |
 | `fast` | `HIBANA_SPEC=6`, `HIBANA_SPEC_DEPTHS=2:5,4:4`, `HIBANA_SPEC_STEP_COST=0.10`, `HIBANA_SPEC_ADAPTIVE_BATCH=8` (adaptive drafting up to 6 at batch 1, capped at 5 for batch 2 and 4 for batch 3-8), `HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`, `HIBANA_NEMOCHONK_LM_HEAD=w3`, `HIBANA_NEMOCHONK_TRUNK=fp8`, `HIBANA_W3_DECODE=1`, `HIBANA_DEVICE_ACCEPT=1`, `HIBANA_MTP_SAMPLE=1`, `HIBANA_ACCEPT_DEFAULT=2:0.5`, `HIBANA_ACCEPT_SOFT=0.25`, `HIBANA_ACCEPT_SOFT_GATE=3:2.0`, `HIBANA_MOE_KEEP=6`, `HIBANA_MOE_BUDGET=24:128`, `HIBANA_MAX_BATCH=4` |
 | `throughput` | `fast` with `HIBANA_MAX_BATCH=16` and `HIBANA_SPEC_DEPTHS=2:5,4:4,8:4,16:3` (adaptive through batch 8, fixed depth 3 at batch 9-16) |
-
-### Verified quality and speed (`W3-GPTQ`, `6 / 24:128`, `3:2:0.25`)
-
-Measured on NVIDIA GB10 (`W3-GPTQ` calibrated checkpoint, `min_p=0.005`, `T=1.0, top_p=1.0`, `reasoning_effort=high`, `64K` cap for LiveCodeBench v6; `speedbench-v1`, `effort=low` for throughput):
-
-- **GPQA Diamond (198 problems, `high`, `64K`, C=8)**: `exact` **`88.9%` (`176/198`)** vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`, `3:2:0.25`) **`89.4%` (`177/198`)** (`+0.5 pp`, `p = 1.000`).
-- **LiveCodeBench v6 (175 problems, `high`, `64K`, C=8)**: `exact` (`bf16`) **`86.9%` (`152/175`)** vs `W3-GPTQ + 3:2:0.25 + 6/24:128` **`84.6%` (`148/175`)** (`-2.3 pp`, `p = 0.344`, `0` compile errors). Tighter caps (`6 / 24:96` and `4 / 16:48`) both dropped to `80.6%` (`p <= 0.013`).
-- **ToolEval (69 scenarios, `high`, greedy, C=8)**: `exact` (`nf12`) **`95/100`** (`131/138` pts) vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`) **`93/100`** (`129/138` pts, both ★★★★★ Excellent).
-- **IFBench (300 prompts, `high`, `64K`, C=8)**: `exact` (`nf12`) **`83.3%` (`250/300`)** vs `throughput` (`W3-GPTQ`) **`80.7%` (`242/300`)** (`-2.7 pp`, `p = 0.302`).
-- **MMLU-Pro (1,400 items, `effort=low`, `16K`, C=8)**: `exact` (`nf12`) **`83.0%` (`1,162/1,400`)** vs `throughput` (`W3-GPTQ`) **`81.6%` (`1,143/1,400`)** (`-1.4 pp`, `p = 0.076`, `5` vs `6` capped).
-- **SPEED-Bench (`fast` / `throughput`: `W3-GPTQ`, `6 / 24:128`, `3:2:0.25`)**: `C=1` **`89.4`** per-stream (`85.9` block), `C=2` **`117.7`**, `C=4` **`156.1`**, `C=8` **`220.3`**, `C=16` **`369.9 tok/s`** (`27.1 tok/s` per-stream, TTFT `275 ms`).
 
 ## Tokenizer, chat format, and vision
 
