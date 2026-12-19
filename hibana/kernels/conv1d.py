@@ -4,6 +4,8 @@
 # Adapted from https://github.com/Dao-AILab/causal-conv1d/blob/main/causal_conv1d/causal_conv1d_interface.py
 # and https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/mamba/ops/causal_conv1d.py
 
+import functools
+from pathlib import Path
 from typing import List, Optional
 
 import torch
@@ -11,8 +13,15 @@ import triton
 import triton.language as tl
 
 from hibana.kernels._compat import is_arch_support_pdl
+from hibana.kernels.builds import load_cuda_extension
 
 PAD_SLOT_ID = -1
+_ROWMAJOR_SRC = Path(__file__).resolve().parent / "csrc" / "gdp_conv1d.cu"
+
+
+@functools.cache
+def _rowmajor_module():
+    return load_cuda_extension("hibana_gdp_conv1d", _ROWMAJOR_SRC)
 
 
 @triton.jit()
@@ -50,7 +59,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     NP2_STATELEN: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    KEY_DIM: tl.constexpr = 0,  # hibana: > 0 writes the [q | k | v] features as three contiguous [seqlen, width] blocks
+    KEY_DIM: tl.constexpr = 0,  # hibana: > 0 writes [q | k | v] as three contiguous [seqlen, width] blocks
+    Q_DIM: tl.constexpr = 0,    # hibana: generalized split when Q_DIM != K_DIM (e.g. U=3 GDP)
+    K_DIM: tl.constexpr = 0,
 ):
     total_tokens = seqlen  # hibana: `seqlen` becomes this sequence's length below; the packed blocks span the batch
     conv_states_ptr = initial_states_ptr
@@ -268,6 +279,15 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
     w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
     mask_x_1d = idx_feats < dim
+    if Q_DIM > 0 or KEY_DIM > 0:
+        # hibana: q (features [0, Q)), k ([Q, Q + K)) and v ([Q + K, dim)) each in its own row-major block
+        qd: tl.constexpr = Q_DIM if Q_DIM > 0 else KEY_DIM
+        kd: tl.constexpr = K_DIM if K_DIM > 0 else KEY_DIM
+        section = tl.where(idx_feats < qd, 0, tl.where(idx_feats < qd + kd, qd, qd + kd))
+        width = tl.where(idx_feats < qd, qd, tl.where(idx_feats < qd + kd, kd, dim - qd - kd))
+        o_col_off = idx_feats - section
+        o_sec_base = o_ptr + section.to(tl.int64) * total_tokens + o_col_off
+
     for idx_token in range(segment_len):
         acc = acc_preload
 
@@ -296,13 +316,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         mask_1d = (idx_token < segment_len) & (
             idx_feats < dim
         )  # token-index  # feature-index
-        if KEY_DIM > 0:
-            # hibana: q (features [0, K)), k ([K, 2K)) and v ([2K, dim)) each in its own row-major block, so the
-            # delta rule reads them without copies; the values are the same.
-            section = tl.where(idx_feats < KEY_DIM, 0, tl.where(idx_feats < 2 * KEY_DIM, KEY_DIM, 2 * KEY_DIM))
-            width = tl.where(idx_feats < 2 * KEY_DIM, KEY_DIM, dim - 2 * KEY_DIM)
+        if Q_DIM > 0 or KEY_DIM > 0:
             token = (sequence_start_index + token_offset + idx_token).to(tl.int64)
-            o_ptrs = o_ptr + section.to(tl.int64) * total_tokens + token * width + (idx_feats - section)
+            o_ptrs = o_sec_base + token * width
         else:
             o_ptrs = (
                 o_ptr
@@ -325,6 +341,8 @@ def causal_conv1d_fn(
     activation: Optional[str] = "silu",
     pad_slot_id: int = PAD_SLOT_ID,
     key_dim: int = 0,
+    q_dim: int = 0,
+    k_dim: int = 0,
 ):
     """Varlen causal convolution of packed sequences, with conv-state write-back.
 
@@ -367,8 +385,9 @@ def causal_conv1d_fn(
     stride_o_dim = out.stride(0)
     stride_o_token = out.stride(1)
 
+    max_seq_len = max(seq_lens_cpu) if seq_lens_cpu else 0
+
     def grid(META):
-        max_seq_len = max(seq_lens_cpu)
         return (
             len(seq_lens_cpu),  # batch_size
             (max_seq_len + META["BLOCK_M"] - 1) // META["BLOCK_M"],
@@ -407,10 +426,13 @@ def causal_conv1d_fn(
         IS_CONTINUOUS_BATCHING=cache_indices is not None,
         USE_PAD_SLOT=pad_slot_id is not None,
         NP2_STATELEN=np2_statelen,
-        BLOCK_M=8,
-        BLOCK_N=256,
+        BLOCK_M=64,
+        BLOCK_N=128,
         num_stages=2,
+        num_warps=4,
         KEY_DIM=key_dim,
+        Q_DIM=q_dim if q_dim > 0 else key_dim,
+        K_DIM=k_dim if k_dim > 0 else key_dim,
     )
     return out
 
@@ -742,3 +764,104 @@ def causal_conv1d_update(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
+
+
+def causal_conv1d_rowmajor_split(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    seq_lens_cpu: Optional[List[int]] = None,
+    conv_state_indices: Optional[torch.Tensor] = None,
+    cache_indices: Optional[torch.Tensor] = None,
+    has_initial_state: Optional[torch.Tensor] = None,
+    activation: Optional[str] = "silu",
+    pad_slot_id: Optional[int] = PAD_SLOT_ID,
+    q_dim: int = 0,
+    k_dim: int = 0,
+    v_dim: int = 0,
+    q_out: Optional[torch.Tensor] = None,
+    k_out: Optional[torch.Tensor] = None,
+    v_out: Optional[torch.Tensor] = None,
+    conv_out: Optional[torch.Tensor] = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Row-major fused width-4 causal conv1d + optional SiLU + optional Q/K/V split.
+
+    Operates directly on row-major BF16 ``x [T, D]`` (``stride(-1) == 1``, arbitrary
+    ``stride(0)``) without transposing, reading/updating ``conv_states [slots, D, >=3]``
+    in place, and writing directly into contiguous ``(q_out, k_out, v_out)`` or
+    ``conv_out [T, D]``.
+    """
+    if activation not in (None, "silu", "swish"):
+        raise ValueError(f"unsupported activation {activation!r}")
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.stride(-1) != 1:
+        raise ValueError(f"x must be [T, D] BF16 with stride(-1)==1, got {x.shape}, {x.dtype}, {x.stride()}")
+    t_total, dim = x.shape
+    if weight.shape != (dim, 4):
+        raise ValueError(f"weight must have shape ({dim}, 4), got {tuple(weight.shape)}")
+
+    slot_indices = conv_state_indices if conv_state_indices is not None else cache_indices
+    if slot_indices is not None and (slot_indices.dtype != torch.int32 or not slot_indices.is_contiguous()):
+        slot_indices = slot_indices.to(torch.int32).contiguous()
+    cu = cu_seqlens if (cu_seqlens.dtype == torch.int32 and cu_seqlens.is_contiguous()) else cu_seqlens.to(torch.int32).contiguous()
+    init = (
+        has_initial_state.contiguous()
+        if (has_initial_state is not None and not has_initial_state.is_contiguous())
+        else has_initial_state
+    )
+
+    has_split_tensors = (q_out is not None) or (k_out is not None) or (v_out is not None)
+    split_mode = has_split_tensors or (q_dim > 0) or (k_dim > 0)
+    if split_mode:
+        if has_split_tensors:
+            if q_out is None or k_out is None or v_out is None:
+                raise ValueError("q_out, k_out, and v_out must all be provided together")
+            q_d = q_dim if q_dim > 0 else q_out.shape[1]
+            k_d = k_dim if k_dim > 0 else k_out.shape[1]
+            v_d = v_dim if v_dim > 0 else v_out.shape[1]
+        else:
+            q_d = q_dim
+            k_d = k_dim
+            v_d = v_dim if v_dim > 0 else (dim - q_d - k_d)
+            q_out = torch.empty((t_total, q_d), dtype=x.dtype, device=x.device)
+            k_out = torch.empty((t_total, k_d), dtype=x.dtype, device=x.device)
+            v_out = torch.empty((t_total, v_d), dtype=x.dtype, device=x.device)
+        if q_d <= 0 or k_d <= 0 or v_d <= 0 or (q_d + k_d + v_d != dim):
+            raise ValueError(f"invalid split dims ({q_d}, {k_d}, {v_d}) for D={dim}")
+        if t_total == 0:
+            return q_out, k_out, v_out
+    else:
+        q_d = k_d = v_d = 0
+        if conv_out is None:
+            conv_out = torch.empty((t_total, dim), dtype=x.dtype, device=x.device)
+        if t_total == 0:
+            return conv_out
+
+    if seq_lens_cpu:
+        max_seqlen_hint = max(seq_lens_cpu)
+        total_chunks_hint = sum((s + 127) // 128 for s in seq_lens_cpu if s > 0)
+    else:
+        max_seqlen_hint = t_total
+        total_chunks_hint = 0
+
+    _rowmajor_module().causal_conv1d_rowmajor_split(
+        x,
+        weight,
+        conv_states,
+        cu,
+        slot_indices,
+        init,
+        q_out,
+        k_out,
+        v_out,
+        conv_out,
+        q_d,
+        k_d,
+        v_d,
+        activation in ("silu", "swish"),
+        -1 if pad_slot_id is None else int(pad_slot_id),
+        pad_slot_id is not None,
+        int(max_seqlen_hint),
+        int(total_chunks_hint),
+    )
+    return (q_out, k_out, v_out) if split_mode else conv_out

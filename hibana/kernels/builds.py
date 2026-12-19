@@ -13,13 +13,31 @@ is given whatever its environment says (the build directory is keyed by the sour
 """
 from __future__ import annotations
 
+import hashlib
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
 import time
 
 _builds: list[threading.Thread] = []
+
+
+def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] | None = None):
+    """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src` and `current().cuda_arch`."""
+    from torch.utils.cpp_extension import load
+
+    from hibana.engine.config import current
+
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    revision = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    return load(
+        name=f"{prefix}_{revision}",
+        sources=[str(src)],
+        extra_cuda_cflags=extra_cuda_cflags if extra_cuda_cflags is not None else ["-O3", "--use_fast_math"],
+        verbose=False,
+    )
 
 
 def needed(target, cfg, tp_size: int = 1) -> list:
@@ -32,6 +50,12 @@ def needed(target, cfg, tp_size: int = 1) -> list:
     if target.family == "inkling":
         loaders.append(inkling._module)
         if cfg.inkling_trunk == "nf12":
+            loaders.append(nf12._module)
+    if target.family == "nemochonk":
+        from hibana.kernels import conv1d, dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa, wide_residual
+        loaders += [gdp._module, conv1d._rowmajor_module, mxfp4_moe._module, mxfp8._small_module,
+                    sparse_mqa._module, dsa_indexer._module, wide_residual._module]
+        if cfg.nemochonk_trunk == "nf12":
             loaders.append(nf12._module)
     if target.name == "nemotron":
         loaders.append(nemotron_moe._module)
