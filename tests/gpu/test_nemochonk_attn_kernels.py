@@ -128,7 +128,7 @@ def test_k6_fused_k_norm_scatter(page_size):
 
 @pytest.mark.parametrize("seq_lens,q_lens,page_size,topk", [
     ([128, 3000], [1, 1], 1, INDEX_TOPK), ([2048, 2049, 2500], [1, 1, 1], 64, INDEX_TOPK), ([1500, 2600], [32, 48], 64, INDEX_TOPK),
-    ([1500, 2600], [32, 48], 64, 64),
+    ([1500, 2600], [32, 48], 64, 64), ([9000], [1], 1, INDEX_TOPK), ([2500, 9000], [2, 2], 1, INDEX_TOPK),
 ])
 def test_k6_score_and_select_topk(seq_lens, q_lens, page_size, topk):
     page_aux, kv_indices, kv_indptr, row_seq, positions, q_fp8, w_sc = _setup_k6(seq_lens, q_lens, page_size, 200)
