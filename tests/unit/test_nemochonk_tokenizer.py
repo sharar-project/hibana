@@ -130,6 +130,9 @@ def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
         ids, off = tok.encode_with_offsets(text)
         assert ids == tok.encode(text) and tok.decode(ids, skip_special_tokens=False) == text and len(ids) == len(off)
         assert off[0][0] == 0 and off[-1][1] == len(text) and all(0 <= a <= b <= len(text) for a, b in off)
+    # chunks past the 128-byte merge cache: the lowest rank merges first, the leftmost pair on ties
+    rank = {raw: tok.num_special_tokens + r for raw, r in tok._ranks.items()}
+    assert tok.encode("l" * 301) == [rank[b"ll"]] * 150 + [rank[b"l"]] and tok.encode("worl" * 80) == [rank[b"worl"]] * 80
     prompt = "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hello world![IMG][/INST]"
     ids, _ = tok.encode_with_offsets(prompt)
     assert (ids[0], ids[1], ids[-1]) == (1, 17, 4) and 18 in ids and 3 in ids and 10 in ids

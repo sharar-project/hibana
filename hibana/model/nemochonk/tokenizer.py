@@ -4,35 +4,41 @@
 from __future__ import annotations
 
 import base64
+import heapq
 import json
 from functools import lru_cache
 from pathlib import Path
 
 import regex
 
-_INF = 1 << 60
-
-
 def _byte_pair_merge(piece: bytes, ranks: dict[bytes, int]) -> tuple[bytes, ...]:
-    """Tiktoken-equivalent byte-pair merge over `piece` using `ranks`."""
+    """Tiktoken-equivalent byte-pair merge over `piece` using `ranks`: the lowest-ranked pair first, the leftmost on
+    ties. A heap of (rank, start) keeps a long chunk at O(n log n) where rescanning the pairs per merge is O(n^2)."""
     if piece in ranks or len(piece) <= 1:
         return (piece,) if piece else ()
-    if len(piece) == 2:
-        return (piece[:1], piece[1:])
-    parts = list(range(len(piece) + 1))
-    pair_ranks = [ranks.get(piece[i : i + 2], _INF) for i in range(len(piece) - 1)]
-    while pair_ranks:
-        min_rank = min(pair_ranks)
-        if min_rank == _INF:
-            break
-        i = pair_ranks.index(min_rank)
-        parts.pop(i + 1)
-        pair_ranks.pop(i)
-        if i > 0:
-            pair_ranks[i - 1] = ranks.get(piece[parts[i - 1] : parts[i + 1]], _INF)
-        if i < len(pair_ranks):
-            pair_ranks[i] = ranks.get(piece[parts[i] : parts[i + 2]], _INF)
-    return tuple(piece[parts[j] : parts[j + 1]] for j in range(len(parts) - 1))
+    n, get = len(piece), ranks.get
+    nxt, prv = list(range(1, n + 1)), list(range(-1, n - 1))  # the parts as a linked list of their start offsets
+    heap = [(rank, i) for i in range(n - 1) if (rank := get(piece[i : i + 2])) is not None]
+    heapq.heapify(heap)
+    while heap:
+        rank, i = heapq.heappop(heap)
+        j = nxt[i]  # n once part i was merged into the part before it
+        # A rank names one byte string, so the entry is stale unless the pair starting at i still has its rank.
+        if j == n or get(piece[i : nxt[j]]) != rank:
+            continue
+        k = nxt[i] = nxt[j]
+        nxt[j] = n
+        if k < n:
+            prv[k] = i
+            if (rank := get(piece[i : nxt[k]])) is not None:
+                heapq.heappush(heap, (rank, i))
+        if (p := prv[i]) >= 0 and (rank := get(piece[p:k])) is not None:
+            heapq.heappush(heap, (rank, p))
+    parts, i = [], 0
+    while i < n:
+        parts.append(piece[i : nxt[i]])
+        i = nxt[i]
+    return tuple(parts)
 
 
 def _byte_to_char_spans(chunk: str, chunk_bytes: bytes) -> tuple[list[int], list[int]]:
