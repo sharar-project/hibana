@@ -139,10 +139,8 @@ class SpecDecoder:
                 self.replay = AcceptedState(executor.state_pool, n, self.steps, executor.target.linear_num_key_heads)
             elif executor.target.recurrence == "gdp":
                 from hibana.kernels.gdp import AcceptedState
-                self.replay = AcceptedState(
-                    executor.state_pool, n, self.steps, executor.target.linear_num_key_heads,
-                    getattr(executor.target, "linear_num_householder", 3),
-                )
+                self.replay = AcceptedState(executor.state_pool, n, self.steps, executor.target.linear_num_key_heads,
+                                            executor.target.linear_num_householder)
             else:  # the commit replays with the arithmetic the model's verify uses
                 from hibana.kernels.fla.accepted_state import AcceptedState
                 cuda = any(getattr(layer.mixer, "cuda_verify", False) for layer in getattr(executor.model, "layers", ()))
