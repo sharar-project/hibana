@@ -50,7 +50,8 @@ W3_SOURCES = tuple(Path(kernels.__file__).parent / name for name in ("csrc/w3_ge
 def arithmetic_identity(cfg, experts_per_token: int = EXPERTS_PER_TOKEN) -> dict:
     """What the SSD store keys a NemoChonk server's stored prefixes by beyond the checkpoint: the trunk's format, the
     exact arithmetic, expert sharing and the kernels' sources, so a server never restores another's."""
-    identity = {"trunk": "bf16" if cfg.nemochonk_trunk == "nf12" else cfg.nemochonk_trunk,  # nf12 computes what bf16 does
+    # the trunk load_nemochonk packs: nf12's kernels round differently from the bf16 trunk's GEMMs, so they do not share
+    identity = {"trunk": "bf16" if (cfg.w3_decode and cfg.w3_checkpoint and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk,
                 "exact": exact_arithmetic(cfg),
                 "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
     if cfg.w3_decode:  # the 3-bit kernels (the checkpoint itself is `w3_identity`)

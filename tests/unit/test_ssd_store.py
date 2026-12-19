@@ -389,12 +389,12 @@ def test_inkling_store_identity_keeps_trunks_sharing_and_kernels_apart(monkeypat
 
 def test_nemochonk_store_identity_keeps_exact_and_fast_apart(tmp_path):
     """Without the 3-bit checkpoint `fast` and `exact` NemoChonk servers share every other identity field, so the trunk,
-    the exact arithmetic and expert sharing key the store; the lossless nf12 copy shares bf16's."""
+    the exact arithmetic and expert sharing key the store; nf12 and bf16 trunks round differently, so they do not share."""
     from hibana.engine.config import EngineConfig
     from hibana.launch import settings
     from hibana.model.nemochonk import model
     env = {"HOME": str(tmp_path), "HIBANA_CONFIG_FILE": str(tmp_path / "none.env")}
     exact, fast = (EngineConfig.from_env(settings.resolve("nemochonk", p, env=env).engine_env(None)) for p in ("exact", "fast"))
     key = lambda cfg: json.dumps(model.arithmetic_identity(cfg), sort_keys=True)
-    assert key(exact) != key(fast) and key(exact) == key(exact.replace(nemochonk_trunk="bf16"))
+    assert key(exact) != key(fast) and key(exact) != key(exact.replace(nemochonk_trunk="bf16"))
     assert key(exact) != key(exact.replace(nemochonk_trunk="fp8")) and key(fast) != key(fast.replace(moe_keep=0))
