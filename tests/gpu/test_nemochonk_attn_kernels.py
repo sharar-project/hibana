@@ -126,27 +126,30 @@ def test_k6_fused_k_norm_scatter(page_size):
     assert all(torch.all(flat[u] == 0xA5) for u in untouched)
 
 
-@pytest.mark.parametrize("seq_lens,q_lens,page_size", [([128, 3000], [1, 1], 1), ([2048, 2049, 2500], [1, 1, 1], 64), ([1500, 2600], [32, 48], 64)])
-def test_k6_score_and_select_topk(seq_lens, q_lens, page_size):
+@pytest.mark.parametrize("seq_lens,q_lens,page_size,topk", [
+    ([128, 3000], [1, 1], 1, INDEX_TOPK), ([2048, 2049, 2500], [1, 1, 1], 64, INDEX_TOPK), ([1500, 2600], [32, 48], 64, INDEX_TOPK),
+    ([1500, 2600], [32, 48], 64, 64),
+])
+def test_k6_score_and_select_topk(seq_lens, q_lens, page_size, topk):
     page_aux, kv_indices, kv_indptr, row_seq, positions, q_fp8, w_sc = _setup_k6(seq_lens, q_lens, page_size, 200)
     max_len = max(seq_lens)
     scores = score_mqa(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len)
     ref = _ref_dsa_score_mqa(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len)
     valid = ref > float("-inf")
     assert torch.all(torch.isinf(scores[~valid]) & (scores[~valid] < 0)) and (scores[valid] - ref[valid]).abs().max().item() <= 1e-4
-    pages_out = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, topk=INDEX_TOPK, max_len=max_len, output="pages")
-    local_out = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, topk=INDEX_TOPK, max_len=max_len, output="local")
+    pages_out = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, topk=topk, max_len=max_len, output="pages")
+    local_out = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, topk=topk, max_len=max_len, output="local")
     for r in range(sum(q_lens)):
         s, pos = int(row_seq[r]), int(positions[r])
         ks, ke = int(kv_indptr[s]), int(kv_indptr[s + 1])
         nv = min(ke - ks, pos + 1)
-        if nv <= INDEX_TOPK:
+        if nv <= topk:
             assert torch.equal(local_out[r, :nv], torch.arange(nv, dtype=torch.int32, device="cuda")) and torch.all(local_out[r, nv:] == -1)
         else:
-            ref_vals = torch.topk(ref[r, :nv], INDEX_TOPK, largest=True, sorted=True).values
+            ref_vals = torch.topk(ref[r, :nv], topk, largest=True, sorted=True).values
             got_vals = ref[r, local_out[r].long()].sort(descending=True).values
             torch.testing.assert_close(got_vals, ref_vals, rtol=1e-4, atol=1e-3)
-            assert local_out[r].unique().numel() == INDEX_TOPK and torch.equal(pages_out[r], kv_indices[ks + local_out[r].long()])
+            assert local_out[r].unique().numel() == topk and torch.equal(pages_out[r], kv_indices[ks + local_out[r].long()])
 
 
 @pytest.mark.parametrize("L", [1, 2047, 2048, 2049])
