@@ -89,7 +89,7 @@ class NemoChonkMtpHead(nn.Module):
 
         bf16_kv_target = dataclasses.replace(t, kv_row_bytes=0, separate_v=True, index_row_bytes=PAGE_AUX_BYTES)
         self.kv = KvPool(num_pages, self.device, layer_ids=[0], dtype=torch.bfloat16, target=bf16_kv_target, padding_rows=padding_rows)
-        self._attn, self._graph_side = None, None
+        self._graph_side = None
         if w is not None:
             self._load_weights(w, prefix=getattr(t, "mtp_prefix", PREFIX_MTP))
         self.eval()
@@ -122,7 +122,9 @@ class NemoChonkMtpHead(nn.Module):
         self.pack_fused_projections()
         self.moe.swizzle_scales_inplace()
         cfg = current()
-        moe_trunk = "bf16" if (cfg.nemochonk_trunk == "nf12" and cfg.accept_default == "off" and not cfg.accept_soft) else cfg.nemochonk_trunk
+        use_w3 = bool(cfg.w3_decode and cfg.w3_checkpoint)
+        trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
+        moe_trunk = "bf16" if (trunk == "nf12" and cfg.accept_default == "off" and not cfg.accept_soft) else trunk
         self.moe.pack_fused_projections(trunk=moe_trunk)
 
     def pack_fused_projections(self) -> Mxfp8Linear | None:
@@ -170,6 +172,8 @@ class NemoChonkMtpHead(nn.Module):
             m.bytes for m in (
                 self.mtp_linear, self.wq, self.wk, self.wv, self.wo,
                 self.indexer.wq_b, self.moe.shared_experts.w1, self.moe.shared_experts.w2,
+                self.moe.routed_down_fp8, self.moe.routed_up_fp8,
+                self.moe.routed_down_nf12, self.moe.routed_up_nf12,
             ) if m is not None
         )
         param_bytes = sum(
@@ -191,7 +195,10 @@ class NemoChonkMtpHead(nn.Module):
         dev = self.device
         kv_lens = [int(p.shape[0]) for p in kv_pages]
         max_len, max_q_len = max(kv_lens, default=0), max(qo_lens, default=0)
-        kv_indices = (kv_pages[0] if len(kv_pages) == 1 else torch.cat(kv_pages)).to(device=dev, dtype=torch.int32).contiguous()
+        kv_indices = (
+            torch.empty(0, dtype=torch.int32, device=dev) if not kv_pages
+            else (kv_pages[0] if len(kv_pages) == 1 else torch.cat(kv_pages)).to(device=dev, dtype=torch.int32).contiguous()
+        )
         row_seq_vals = [i for i, q in enumerate(qo_lens) for _ in range(q)]
         pos_vals = [p for q_l, kv_l in zip(qo_lens, kv_lens) for p in range(kv_l - q_l, kv_l)]
         return _SparseSide(

@@ -1263,12 +1263,14 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   TORCH_CHECK(row13.numel() == E * kN1 && row2.numel() == E * kH, "row scales");
   const bool has_fc1_luts = fc1_luts.numel() > 0, has_fc2_luts = fc2_luts.numel() > 0;
   if (has_fc1_luts) {
-    TORCH_CHECK(fc1_luts.dtype() == at::kLong && fc1_luts.is_contiguous() && fc1_luts.numel() == E,
-                "fc1_luts must be empty or contiguous int64 [E]");
+    TORCH_CHECK(fc1_luts.is_cuda() && fc1_luts.device() == x.device() && fc1_luts.dtype() == at::kLong &&
+                fc1_luts.is_contiguous() && fc1_luts.numel() == E,
+                "fc1_luts must be empty or contiguous CUDA int64 [E] on x's device");
   }
   if (has_fc2_luts) {
-    TORCH_CHECK(fc2_luts.dtype() == at::kLong && fc2_luts.is_contiguous() && fc2_luts.numel() == E,
-                "fc2_luts must be empty or contiguous int64 [E]");
+    TORCH_CHECK(fc2_luts.is_cuda() && fc2_luts.device() == x.device() && fc2_luts.dtype() == at::kLong &&
+                fc2_luts.is_contiguous() && fc2_luts.numel() == E,
+                "fc2_luts must be empty or contiguous CUDA int64 [E] on x's device");
   }
   // the passes address a staged row as a 32-bit byte offset (rows x H into xq, pairs x I into hq)
   TORCH_CHECK(static_cast<int64_t>(M) * kH < (int64_t{1} << 32) && static_cast<int64_t>(P) * kI < (int64_t{1} << 32),

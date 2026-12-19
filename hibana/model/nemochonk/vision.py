@@ -20,7 +20,8 @@ def _target_size(width: int, height: int, max_image_size: int, patch_size: int, 
     """Return `(h_patches, w_patches)` divisible by `merge_size` within `max_image_size`."""
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid image size {width}x{height}")
-    max_patches, ratio, step = max_image_size // patch_size, max(height / max_image_size, width / max_image_size, 1.0), patch_size * merge_size
+    max_patches = (max_image_size // (patch_size * merge_size)) * merge_size
+    ratio, step = max(height / max_image_size, width / max_image_size, 1.0), patch_size * merge_size
     return tuple(min(max_patches, max(merge_size, int(math.ceil(max(step, int(math.floor(dim / ratio))) / step)) * merge_size)) for dim in (height, width))
 
 
@@ -102,6 +103,7 @@ class PixtralVision(nn.Module):
         std = torch.tensor(NORM_STD, dtype=torch.float32).view(1, 3, 1, 1)
         return ((t / 255.0 - mean) / std)[0].to(torch.bfloat16)
 
+    @torch.inference_mode()
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
         dev = self.patch_conv.device
         patches = F.conv2d(pixels.unsqueeze(0).to(device=dev, dtype=torch.bfloat16), self.patch_conv, stride=self.patch_size)

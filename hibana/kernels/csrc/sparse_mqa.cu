@@ -14,6 +14,7 @@
 #include <math_constants.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
 
@@ -644,7 +645,7 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
                                                        has0 ? acc[nt][1] * inv0 : 0.0f);
         *reinterpret_cast<__nv_bfloat162*>(direct_out + cur_q * do_s0 + group_id * do_s1 + col) = out_bf;
       }
-      if (tid_in_grp == 0 && direct_lse != nullptr) {
+      if (warp == 0 && tid_in_grp == 0 && direct_lse != nullptr) {
         direct_lse[cur_q * dl_s0 + group_id] = has0 ? (max0 + log2f(sum0)) * LOGE2 : CUDART_INF_F;
       }
     }
@@ -656,7 +657,7 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
                                                        has1 ? acc[nt][3] * inv1 : 0.0f);
         *reinterpret_cast<__nv_bfloat162*>(direct_out + cur_q * do_s0 + (group_id + 8) * do_s1 + col) = out_bf;
       }
-      if (tid_in_grp == 0 && direct_lse != nullptr) {
+      if (warp == 0 && tid_in_grp == 0 && direct_lse != nullptr) {
         direct_lse[cur_q * dl_s0 + group_id + 8] = has1 ? (max1 + log2f(sum1)) * LOGE2 : CUDART_INF_F;
       }
     }
@@ -775,6 +776,7 @@ inline void dispatch_slot_t(const torch::Tensor& slots, FN&& fn) {
 
 void write_fp8_kv_528(
     torch::Tensor key, torch::Tensor value, torch::Tensor kv_cache, torch::Tensor slots, double scale_floor) {
+  const c10::cuda::CUDAGuard guard(key.device());
   TORCH_CHECK(key.is_cuda() && value.is_cuda() && kv_cache.is_cuda() && slots.is_cuda());
   TORCH_CHECK(key.dtype() == torch::kBFloat16 && value.dtype() == torch::kBFloat16);
   TORCH_CHECK(kv_cache.dtype() == torch::kUInt8 && kv_cache.size(-1) == FP8_ROW_BYTES);
@@ -798,6 +800,7 @@ void write_fp8_kv_528(
 
 void write_bf16_kv(
     torch::Tensor key, torch::Tensor value, torch::Tensor k_pool, torch::Tensor v_pool, torch::Tensor slots) {
+  const c10::cuda::CUDAGuard guard(key.device());
   TORCH_CHECK(key.is_cuda() && value.is_cuda() && k_pool.is_cuda() && v_pool.is_cuda() && slots.is_cuda());
   auto k2 = as_2d_kv(key), v2 = as_2d_kv(value);
   const int64_t T = slots.size(0);
@@ -819,6 +822,8 @@ void write_bf16_kv(
 }
 
 void dequant_fp8_kv_528(torch::Tensor kv_cache, torch::Tensor slots, torch::Tensor ws_kv) {
+  const c10::cuda::CUDAGuard guard(kv_cache.device());
+  TORCH_CHECK(kv_cache.is_cuda() && slots.is_cuda() && ws_kv.is_cuda());
   const int64_t M = slots.size(0);
   if (M == 0) return;
   int64_t page_size, c_s0, c_s1;
@@ -892,6 +897,9 @@ void sparse_mqa_fwd(
   float* lse_ptr = lse_opt.has_value() ? lse_opt->data_ptr<float>() : nullptr;
   int64_t dl_s0 = lse_opt.has_value() ? lse_opt->stride(0) : 0;
 
+  const c10::cuda::CUDAGuard guard(q.device());
+  const int dev_idx = q.device().index();
+  TORCH_CHECK(splits >= 1, "splits must be >= 1");
   const size_t smem = splitk_smem_bytes(is_fp8);
   dim3 grid(static_cast<unsigned int>(T), static_cast<unsigned int>(splits));
 
@@ -902,10 +910,11 @@ void sparse_mqa_fwd(
     using ROW_T = decltype(row_dummy);
     using POS_T = decltype(pos_dummy);
     auto kernel = sparse_mqa_splitk_kernel<F, D, K, ROW_T, POS_T>;
-    static bool configured = false;
-    if (!configured) {
+    static uint64_t configured_mask = 0;
+    const uint64_t dev_bit = (dev_idx >= 0 && dev_idx < 64) ? (1ull << dev_idx) : 0ull;
+    if (!dev_bit || (configured_mask & dev_bit) == 0) {
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
-      configured = true;
+      configured_mask |= dev_bit;
     }
     const ROW_T* r_ptr = (D || K == 1) ? row_seq_opt->data_ptr<ROW_T>() : nullptr;
     const POS_T* p_ptr = D ? positions_opt->data_ptr<POS_T>() : nullptr;
@@ -947,7 +956,9 @@ void sparse_mqa_fwd(
     else dispatch_dt(std::true_type{}, std::false_type{}, std::integral_constant<int, 2>{});
   } else {
     if (is_dense) dispatch_dt(std::false_type{}, std::true_type{}, std::integral_constant<int, 0>{});
-    else dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+    else if (topk_kind == 0) dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+    else if (topk_kind == 1) dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 1>{});
+    else dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{});
   }
 
   if (splits > 1) {

@@ -942,10 +942,12 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
                                            "accept_soft_gate": None if accept_soft_gate == (1, 0.0) else
                                            {"accept_top_k": accept_soft_gate[0], "accept_margin": accept_soft_gate[1]}}}
         if spec else None,
-        "attention_backend": "flashinfer",
+        "attention_backend": "flashinfer" if served.use_flashinfer else "sparse_mqa",
         # the chunked GDN prefill (kernels/gdn_prefill.backend): CuTe on SM12x for the FP32 state, else Triton
-        "gdn_backend": current().gdn_prefill if current().gdn_prefill != "auto" else
-                       "triton" if ex.ssm_format.quantized or current().stable_numerics else "cute",
+        "gdn_backend": "gdp" if served.recurrence == "gdp" else (
+            current().gdn_prefill if current().gdn_prefill != "auto" else
+            "triton" if ex.ssm_format.quantized or current().stable_numerics else "cute"
+        ),
         "kv_cache_dtype": "float8_e4m3fn",
         "mamba_ssm_dtype": "float32" if ex.ssm_format.kind == "fp32" else ex.ssm_format.describe(),
         "traces": {"dir": str(sink.directory), "max_mib": traces_max_mib} if sink is not None else None,

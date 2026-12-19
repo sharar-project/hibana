@@ -288,7 +288,7 @@ def test_k8_k12_r3_r4_mxfp8_router_rmsnorm_and_95b_dims(monkeypatch):
     torch.manual_seed(2026)
     dev, D, I = "cuda", 3072, 12288
     w1, w2 = Mxfp8Linear.from_bf16(torch.randn((I, D), dtype=torch.bfloat16, device=dev) * 0.25), Mxfp8Linear.from_bf16(torch.randn((D, I), dtype=torch.bfloat16, device=dev) * 0.25)
-    head, router = Mxfp8Linear.from_bf16(torch.randn((512, D), dtype=torch.bfloat16, device=dev) * 0.25), Mxfp8Linear.from_bf16(torch.randn((512, D), dtype=torch.bfloat16, device=dev) * 0.25)
+    head = Mxfp8Linear.from_bf16(torch.randn((512, D), dtype=torch.bfloat16, device=dev) * 0.25)
     with engine_config.using(engine_config.current().replace(moe_keep=0, moe_budget=0)):
         moe = NemoChonkShortcutMoe(D, 512, 10, 4096, 768, enable_budget=False).to(dev)
     moe.gate_weight.data.normal_(0, 0.02)

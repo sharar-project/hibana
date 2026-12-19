@@ -22,6 +22,7 @@ from safetensors.torch import load_file
 
 from hibana.kernels import w3
 from hibana.model.nemochonk.config import SUBLAYER_BLOCKS
+from hibana.weights.mistral import drop_page_cache
 from hibana.weights.w3_checkpoint import FORMAT_VERSION, save_weight
 
 _BLOCK_RE = re.compile(r"^w3-b(\d+)\.safetensors$")
@@ -266,6 +267,7 @@ def import_container(
             moe_note = f" [w1={d1}, w2={d2}]"
 
         del sd
+        drop_page_cache(path)
         if log:
             kind = ("GDP" if is_gdp else "Attn") + ("+MoE" if has_moe else "")
             log(f"  [b{blk_idx:02d}/{len(block_files) - 1:02d}] layers.{sub_idx:2d} -> block {blk_idx:2d} ({kind:8s}) "
@@ -277,6 +279,7 @@ def import_container(
         sd = load_file(str(head_path))
         _emit("output", sd["output.w3_codes"], sd["output.w3_scale"], sd["output.w3_row_scale"], cb_lm, check=True)
         del sd
+        drop_page_cache(head_path)
         if log:
             log(f"  [head] output ({cb_lm}) {time.perf_counter() - th:.1f}s")
 

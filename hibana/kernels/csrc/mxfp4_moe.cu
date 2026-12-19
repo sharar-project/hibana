@@ -938,11 +938,12 @@ __device__ __forceinline__ void quant_group_body(
     }
   }
 
+  const uint32_t quad_mask = 0xfu << ((threadIdx.x & 31) & ~3);
   float mx = 0.0f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) mx = fmaxf(mx, fabsf(vals[i]));
-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+  mx = fmaxf(mx, __shfl_xor_sync(quad_mask, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(quad_mask, mx, 2));
 
   float inv;
   const int e8m0 = tc_e8m0_from_amax(mx, inv);
@@ -961,10 +962,11 @@ __device__ __forceinline__ void quant_group_body(
   *reinterpret_cast<uint2*>(q_out + static_cast<int64_t>(r) * K + col) = st;
 
   // Coalesce 4 consecutive scale bytes (g & 3 == 0..3) into one uint32_t write inside the warp!
+  const uint32_t half_mask = 0xffffu << ((threadIdx.x & 31) & 16);
   const uint32_t s0 = static_cast<uint32_t>(e8m0) & 0xFFu;
-  const uint32_t s1 = __shfl_xor_sync(0xffffffffu, s0, 4);
-  const uint32_t s2 = __shfl_xor_sync(0xffffffffu, s0, 8);
-  const uint32_t s3 = __shfl_xor_sync(0xffffffffu, s1, 8);
+  const uint32_t s1 = __shfl_xor_sync(half_mask, s0, 4);
+  const uint32_t s2 = __shfl_xor_sync(half_mask, s0, 8);
+  const uint32_t s3 = __shfl_xor_sync(half_mask, s1, 8);
   if (sub == 0 && (g & 3) == 0) {
     const int e = __ldg(row_exp + r);
     const int rl = __ldg(row_loc + r);
@@ -1659,7 +1661,7 @@ void sigmoid_score_route_budget_cuda(
   const int stride_l = static_cast<int>(logits.stride(0));
   if (R == 0) return;
 
-  TORCH_CHECK(R <= kBudgetMaxR && E <= kBudgetMaxE && K <= kBudgetCand);
+  TORCH_CHECK(R <= kBudgetMaxR && E <= kBudgetMaxE && K <= kBudgetCand && steps > 0);
 
   const bool has_bias = bias_opt.has_value() && bias_opt.value().defined();
   const bool has_slots = slots_opt.has_value() && slots_opt.value().defined();
@@ -1828,7 +1830,8 @@ std::tuple<torch::Tensor, torch::Tensor> grouped_quant_mxfp8_cuda(
   TORCH_CHECK(K % 32 == 0 && (K >> 5) % 4 == 0, "K must be multiple of 128");
   const int n_groups = K >> 5;
   auto q = torch::empty({P_max, K}, src.options().dtype(torch::kFloat8_e4m3fn));
-  auto sfa = torch::empty({sf_rows, n_groups}, src.options().dtype(torch::kUInt8));
+  // Zero-initialize so expert SF padding rows [len_e, ceil(len_e/128)*128) never hold 0xFF (NaN in e8m0fnu).
+  auto sfa = torch::zeros({sf_rows, n_groups}, src.options().dtype(torch::kUInt8));
   if (P_max == 0) return {q, sfa};
 
   const int32_t* p_pad_ptr = nullptr;

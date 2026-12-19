@@ -326,7 +326,12 @@ class Mxfp8Linear:
 
     @property
     def bytes(self) -> int:
-        return self.w3.bytes if self.w3 is not None else self.weight.numel() + self.weight_scale.numel()
+        base = (
+            self.weight.numel()
+            + self.weight_scale.numel()
+            + (self.weight_scale_swizzled.numel() if self.weight_scale_swizzled is not None else 0)
+        )
+        return base + (self.w3.bytes if self.w3 is not None else 0)
 
     def dequantize(self) -> torch.Tensor:
         """Dequantize `[N, K]` weights to FP32."""
@@ -399,13 +404,16 @@ class Mxfp8Linear:
         """Run prefill `torch._scaled_mm` on pre-quantized MXFP8 activations `(x_q, x_s_swizzled)`."""
         if out_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError(f"unsupported out_dtype {out_dtype!r}; expected bfloat16 or float32")
-        if self.weight_scale_swizzled is None:
-            self.weight_scale_swizzled = swizzle_e8m0_128x4(self.weight_scale)
+        scale_b = self.weight_scale_swizzled
+        if scale_b is None:
+            scale_b = swizzle_e8m0_128x4(self.weight_scale)
+            if not (x_q.is_cuda and torch.cuda.is_current_stream_capturing()):
+                self.weight_scale_swizzled = scale_b
         return torch._scaled_mm(
             x_q,
             self.weight.T,
             scale_a=x_s_swizzled.view(torch.float8_e8m0fnu),
-            scale_b=self.weight_scale_swizzled,
+            scale_b=scale_b,
             out_dtype=out_dtype,
         )
 

@@ -687,7 +687,7 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
     int64_t steps, bool inplace_conv, c10::optional<torch::Tensor> db_in) {
   const c10::cuda::CUDAGuard guard(x.device());
   const int T = static_cast<int>(x.size(0)), D = static_cast<int>(x.size(1)), B = static_cast<int>(slots.size(0));
-  TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.stride(1) == 1);
+  TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.stride(1) == 1 && D % 4 == 0, "gdp_decode_prep requires BF16 contiguous last dim with D % 4 == 0");
   TORCH_CHECK(conv_state.dtype() == torch::kBFloat16 && conv_state.size(1) == D && conv_state.size(2) >= 3);
   TORCH_CHECK(conv_w.dtype() == torch::kBFloat16 && conv_w.is_contiguous() && conv_w.size(0) == D && conv_w.size(1) == 4);
 
@@ -775,6 +775,8 @@ torch::Tensor gdp_recurrence(
 
   auto o = torch::empty({tokens, HV, kV}, q.options());
   if (tokens == 0) return o;
+  TORCH_CHECK(n_seqs > 0, "n_seqs must be positive when tokens > 0");
+  TORCH_CHECK(cu_seqlens || tokens % n_seqs == 0, "tokens must be divisible by n_seqs without cu_seqlens");
 
   GdpParams p{};
   p.q = bf16_ptr(q); p.k = bf16_ptr(k); p.v = bf16_ptr(v);

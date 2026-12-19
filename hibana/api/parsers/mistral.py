@@ -218,7 +218,7 @@ class MistralParser:
                 self._tool_raw += CALL_ID
                 self._state = "tool_call_id"
                 return "", ""
-            if self._state in ("tool_args", "tool_array"):
+            if self._state in ("tool_call_id", "tool_args", "tool_array"):
                 self._tool_raw += CALL_ID
                 return "", ""
             return self._emit_plain(CALL_ID) if self._state in ("reasoning", "content") else ("", "")

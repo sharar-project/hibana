@@ -25,8 +25,9 @@ __device__ __forceinline__ float warp_sum(float val) {
 }
 
 __device__ __forceinline__ float quad_max(float val) {
-  val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, 1));
-  val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, 2));
+  const uint32_t mask = 0xfu << ((threadIdx.x & 31) & ~3);
+  val = fmaxf(val, __shfl_xor_sync(mask, val, 1));
+  val = fmaxf(val, __shfl_xor_sync(mask, val, 2));
   return val;
 }
 
@@ -180,6 +181,7 @@ __global__ void __launch_bounds__(kFastThreads) wide_residual_fast_3072_kernel(c
   if (row >= p.T) {
     zero_pad_read_scales(p.r1, row, col, D);
     if constexpr (kRead2) zero_pad_read_scales(p.r2, row, col, D);
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
     return;
   }
 
@@ -223,6 +225,7 @@ __global__ void __launch_bounds__(kFastThreads) wide_residual_general_kernel(con
       zero_pad_read_scales(p.r1, row, col, D);
       if (p.has_read2) zero_pad_read_scales(p.r2, row, col, D);
     }
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
     return;
   }
 

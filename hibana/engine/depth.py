@@ -126,15 +126,18 @@ class AcceptanceDepth:
         request.spec_rate = ((1 - self.alpha) * a + self.alpha * accepted, (1 - self.alpha) * t + self.alpha * tested)
 
     def sizes_for(self, depth: int, sizes: tuple[int, ...]) -> tuple[int, ...]:
-        """The batch buckets verifying at `depth`: up to adaptive_batch those whose cap reaches it, above it those whose
-        cap is it."""
+        """The batch buckets verifying at `depth`: up to the bucket serving `adaptive_batch` those whose cap reaches it,
+        above it those whose cap is it."""
         cap = (lambda b: self.base.depth) if self.base.depths is None else (lambda b: self.base.depths.get(b, 0))
-        return tuple(b for b in sizes if (cap(b) >= depth if b <= self.adaptive_batch else cap(b) == depth))
+        limit = next((b for b in sizes if b >= self.adaptive_batch), sizes[-1]) if sizes else self.adaptive_batch
+        return tuple(b for b in sizes if (cap(b) >= depth if b <= limit else cap(b) == depth))
 
     @property
     def verify_depths(self) -> tuple[int, ...]:
         caps = self.base.depths or {1: self.base.depth}
-        small = max((d for b, d in caps.items() if b <= self.adaptive_batch), default=0)
+        buckets = sorted(caps)
+        limit = next((b for b in buckets if b >= self.adaptive_batch), buckets[-1])
+        small = max((d for b, d in caps.items() if b <= limit), default=0)
         return tuple(sorted(set(range(1, small + 1)) | {d for d in caps.values() if d}))
 
 

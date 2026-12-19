@@ -8,6 +8,7 @@
 #include <math_constants.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cstdint>
 
@@ -20,12 +21,13 @@ constexpr int MAX_TOPK = 2048;
 constexpr float FP8_E4M3_MAX = 448.0f;
 constexpr float FP8_E4M3_MIN = -448.0f;
 
-// Upward power-of-two UE8M0 scale: ((amax/448).bits + 0x7FFFFF) & 0x7F800000.
+// Upward power-of-two UE8M0 scale: ((amax/448).bits + 0x7FFFFF) & 0x7F800000, clamped to exp <= 254.
 __device__ __forceinline__ float ue8m0_pow2_scale(float amax, float amax_floor) {
   amax = fmaxf(amax, amax_floor);
-  float scale = amax / FP8_E4M3_MAX;
+  float scale = __fdiv_rn(amax, FP8_E4M3_MAX);
   uint32_t bits = __float_as_uint(scale);
   bits = (bits + 0x007FFFFFu) & 0x7F800000u;
+  if (bits > 0x7F000000u) bits = 0x7F000000u;  // max finite E8M0 exponent 254 (avoid +Inf)
   return __uint_as_float(bits);
 }
 
@@ -81,7 +83,9 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem, int warp
     if (lane == 0) smem[0] = s;
   }
   __syncthreads();
-  return smem[0];
+  const float total = smem[0];
+  __syncthreads();  // prevent WAR on smem[0] across back-to-back reductions (e.g. mean -> var)
+  return total;
 }
 
 template <typename WB_T>
@@ -340,6 +344,7 @@ __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
     float2 kf[8];
     fp8x16_to_f2(kv, kf);
 
+    const uint32_t sub_mask = 0xffu << (sub_id * 8);
     float total = 0.0f;
 #pragma unroll
     for (int h = 0; h < IDX_HEADS; ++h) {
@@ -350,9 +355,9 @@ __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
         d = fmaf(qf2.x, kf[i].x, d);
         d = fmaf(qf2.y, kf[i].y, d);
       }
-      d += __shfl_xor_sync(0xffffffffu, d, 4);
-      d += __shfl_xor_sync(0xffffffffu, d, 2);
-      d += __shfl_xor_sync(0xffffffffu, d, 1);
+      d += __shfl_xor_sync(sub_mask, d, 4);
+      d += __shfl_xor_sync(sub_mask, d, 2);
+      d += __shfl_xor_sync(sub_mask, d, 1);
       if (sub_lane == 0) {
         total = fmaf(wv[h], fmaxf(d, 0.0f), total);
       }
@@ -774,8 +779,7 @@ __device__ __forceinline__ void topk_bitonic_sort_and_store(
             if (((i & size) == 0) ? (a < b) : (a > b)) { winners[i] = b; winners[j] = a; }
           }
         }
-        if (distance <= 16) __syncwarp();
-        else __syncthreads();
+        __syncthreads();
       }
     }
     for (int i = t; i < topk; i += TOPK_THREADS) {
@@ -1145,6 +1149,7 @@ inline void dispatch_row_pos(const torch::Tensor& row_seq, const torch::Tensor& 
 }
 
 torch::Tensor layernorm_bf16(torch::Tensor x, torch::Tensor weight, torch::Tensor bias, double eps) {
+  const c10::cuda::CUDAGuard guard(x.device());
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(-1) == 1);
   TORCH_CHECK(weight.is_cuda() && bias.is_cuda() && weight.is_contiguous() && bias.is_contiguous());
   TORCH_CHECK(weight.dtype() == bias.dtype(), "weight and bias dtypes must match");
@@ -1174,6 +1179,7 @@ torch::Tensor layernorm_bf16(torch::Tensor x, torch::Tensor weight, torch::Tenso
 
 std::tuple<torch::Tensor, torch::Tensor> fused_q_quant_scale(
     torch::Tensor q, torch::Tensor weights, double weights_scale, double amax_floor) {
+  const c10::cuda::CUDAGuard guard(q.device());
   TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kBFloat16 && q.dim() == 3 && q.stride(-1) == 1 && q.size(2) == IDX_DIM);
   const int64_t T = q.size(0);
   const int H = static_cast<int>(q.size(1));
@@ -1200,6 +1206,7 @@ std::tuple<torch::Tensor, torch::Tensor> fused_q_quant_scale(
 void fused_k_norm_scatter(
     torch::Tensor k_raw, torch::Tensor weight, torch::Tensor bias,
     torch::Tensor page_aux, torch::Tensor slots, double eps, double amax_floor) {
+  const c10::cuda::CUDAGuard guard(k_raw.device());
   TORCH_CHECK(k_raw.is_cuda() && k_raw.dtype() == torch::kBFloat16 && k_raw.dim() == 2 && k_raw.stride(-1) == 1 && k_raw.size(1) == IDX_DIM);
   TORCH_CHECK(page_aux.is_cuda() && page_aux.dtype() == torch::kUInt8 && page_aux.stride(-1) == 1 && page_aux.size(-1) == AUX_ROW_BYTES && (page_aux.dim() == 2 || page_aux.dim() == 3));
   const int64_t T = k_raw.size(0);
@@ -1231,6 +1238,7 @@ void score_mqa_warp(
     torch::Tensor row_seq, torch::Tensor positions,
     torch::Tensor scores, int64_t row_offset, int64_t chunk_rows, int64_t max_len) {
   if (chunk_rows == 0 || max_len == 0) return;
+  const c10::cuda::CUDAGuard guard(q_fp8.device());
   int64_t page_size, aux_s0, aux_s1;
   unpack_page_aux(page_aux, page_size, aux_s0, aux_s1);
   auto stream = c10::cuda::getCurrentCUDAStream(q_fp8.device().index());
@@ -1257,11 +1265,13 @@ void score_mqa_mma(
     torch::Tensor scores, torch::Tensor tiles, torch::Tensor num_tiles_buf,
     int64_t row_offset, int64_t chunk_rows, int64_t max_len, bool write_masked_inf) {
   if (chunk_rows == 0 || max_len == 0) return;
+  const c10::cuda::CUDAGuard guard(q_fp8.device());
+  const int dev_idx = q_fp8.device().index();
   int64_t page_size, aux_s0, aux_s1;
   unpack_page_aux(page_aux, page_size, aux_s0, aux_s1);
-  auto stream = c10::cuda::getCurrentCUDAStream(q_fp8.device().index());
-  const int64_t max_tiles = std::min<int64_t>(chunk_rows, (chunk_rows + MMA_BM - 1) / MMA_BM + kv_indptr.size(0) - 1);
-  dim3 grid(static_cast<unsigned int>(max_tiles), static_cast<unsigned int>((max_len + MMA_K_GROUP - 1) / MMA_K_GROUP));
+  auto stream = c10::cuda::getCurrentCUDAStream(dev_idx);
+  // Up to chunk_rows tiles if row_seq is non-contiguous across sequences; excess CTAs exit immediately.
+  dim3 grid(static_cast<unsigned int>(chunk_rows), static_cast<unsigned int>((max_len + MMA_K_GROUP - 1) / MMA_K_GROUP));
   const size_t smem_bytes =
       IDX_HEADS * MMA_BM * MMA_PITCH + 2 * MMA_BN * MMA_PITCH +
       2 * MMA_BN * sizeof(float) + MMA_BM * IDX_HEADS * sizeof(float) +
@@ -1275,10 +1285,11 @@ void score_mqa_mma(
         tiles.data_ptr<int32_t>(), num_tiles_buf.data_ptr<int32_t>());
     auto launch = [&](auto page_tag, auto wi_tag) {
       auto kernel = dsa_score_mma_kernel<decltype(page_tag)::value, decltype(wi_tag)::value, POS_T>;
-      static bool configured = false;
-      if (!configured) {
+      static uint64_t configured_mask = 0;
+      const uint64_t dev_bit = (dev_idx >= 0 && dev_idx < 64) ? (1ull << dev_idx) : 0ull;
+      if (!dev_bit || (configured_mask & dev_bit) == 0) {
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
-        configured = true;
+        configured_mask |= dev_bit;
       }
       kernel<<<grid, 256, smem_bytes, stream>>>(
           reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
@@ -1302,6 +1313,7 @@ void topk_2048(
     torch::Tensor row_seq, torch::Tensor positions, torch::Tensor out,
     int64_t row_offset, int64_t chunk_rows, int64_t topk, int64_t output_kind) {
   if (chunk_rows == 0) return;
+  const c10::cuda::CUDAGuard guard(scores.device());
   TORCH_CHECK(topk > 0 && topk <= MAX_TOPK);
   auto stream = c10::cuda::getCurrentCUDAStream(scores.device().index());
   const int cols = static_cast<int>(scores.size(1));
@@ -1324,6 +1336,7 @@ void emit_causal(
     int64_t topk, int64_t output_kind) {
   const int64_t T = row_seq.size(0);
   if (T == 0) return;
+  const c10::cuda::CUDAGuard guard(out.device());
   auto stream = c10::cuda::getCurrentCUDAStream(out.device().index());
   dispatch_row_pos(row_seq, positions, [&](auto row_dummy, auto pos_dummy) {
     using ROW_T = decltype(row_dummy);
@@ -1439,10 +1452,10 @@ __global__ void __launch_bounds__(256) split_topk_gather_kernel(
     const float* __restrict__ scores, int64_t sc_s0, int cols,
     const int32_t* __restrict__ kv_indptr,
     const ROW_T* __restrict__ row_seq, const POS_T* __restrict__ positions,
-    const int32_t* __restrict__ ws_meta, int64_t* __restrict__ ws_win, int64_t* __restrict__ ws_cand,
+    int32_t* __restrict__ ws_meta, int64_t* __restrict__ ws_win, int64_t* __restrict__ ws_cand,
     int splits, int64_t row_offset, int topk) {
   const int s = blockIdx.x, r = blockIdx.y, t = threadIdx.x, lane = t & 31;
-  const int32_t* meta = ws_meta + r * 8;
+  int32_t* meta = ws_meta + r * 8;
   const int valid = meta[0];
   if (valid <= 0) return;
 
@@ -1455,8 +1468,8 @@ __global__ void __launch_bounds__(256) split_topk_gather_kernel(
   const float* srow = scores + static_cast<int64_t>(r) * sc_s0;
   uint64_t* win_out = reinterpret_cast<uint64_t*>(ws_win + static_cast<int64_t>(r) * MAX_TOPK);
   uint64_t* cand_out = reinterpret_cast<uint64_t*>(ws_cand + static_cast<int64_t>(r) * SPLIT_TOPK_MAX_CAND);
-  int32_t* win_cnt_ptr = const_cast<int32_t*>(meta + 4);
-  int32_t* cand_cnt_ptr = const_cast<int32_t*>(meta + 5);
+  int32_t* win_cnt_ptr = meta + 4;
+  int32_t* cand_cnt_ptr = meta + 5;
   const uint32_t bin = static_cast<uint32_t>(meta[1]);
   const bool staged = (valid > topk) && (meta[7] != 0), take_all = (valid <= topk);
 
@@ -1557,6 +1570,7 @@ void topk_2048_split(
     torch::Tensor ws_hist, torch::Tensor ws_win, torch::Tensor ws_cand, torch::Tensor ws_meta,
     int64_t row_offset, int64_t chunk_rows, int64_t topk, int64_t output_kind) {
   if (chunk_rows == 0) return;
+  const c10::cuda::CUDAGuard guard(scores.device());
   TORCH_CHECK(chunk_rows <= 8 && topk > 0 && topk <= MAX_TOPK);
   auto stream = c10::cuda::getCurrentCUDAStream(scores.device().index());
   const int cols = static_cast<int>(scores.size(1));

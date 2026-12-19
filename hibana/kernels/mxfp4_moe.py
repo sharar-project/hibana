@@ -14,7 +14,6 @@ Routing (K10):
 from __future__ import annotations
 
 import functools
-import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -355,6 +354,7 @@ def _route_score_pick_kernel(
 
 
 _BUDGET_WS_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_BUDGET_WS_RETIRED: list[tuple[torch.Tensor, torch.Tensor]] = []
 
 
 def _budget_scratch(dev: torch.device, r: int, cp: int, nw: int, block: int):
@@ -368,6 +368,8 @@ def _budget_scratch(dev: torch.device, r: int, cp: int, nw: int, block: int):
         i32_buf = torch.empty((i32_need,), dtype=torch.int32, device=dev)
         f32_buf = torch.empty((f32_need,), dtype=torch.float32, device=dev)
     else:
+        if cached is not None:
+            _BUDGET_WS_RETIRED.append(cached)  # a captured graph may still reference the old scratch
         i32_cap = max(i32_need, 128 * (cp + 2 * 32) + 32)
         f32_cap = max(f32_need, 128 * (cp + 1024) + 1024)
         i32_buf = torch.empty((i32_cap,), dtype=torch.int32, device=dev)

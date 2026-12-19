@@ -211,9 +211,11 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
                 source_repo=target.w3_repo, source_revision=target.w3_revision, log=log,
             )
         calibrated = CalibratedWeights(staged, revision=target.model_revision)
-        for name, entry in calibrated.weights.items():
-            if sha256(staged / entry["file"]) != entry["sha256"]:
-                raise ValueError(f"fetched W3 checksum mismatch for {name}")
+        # Freshly imported containers were just written and hashed by save_weight(); skip re-reading ~36 GiB.
+        if staged == partial:
+            for name, entry in calibrated.weights.items():
+                if sha256(staged / entry["file"]) != entry["sha256"]:
+                    raise ValueError(f"fetched W3 checksum mismatch for {name}")
         staged.rename(dest)
         if staged != partial:
             shutil.rmtree(partial, ignore_errors=True)

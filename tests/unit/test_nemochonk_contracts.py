@@ -281,3 +281,37 @@ def test_public_kernel_wrapper_signatures_and_suites_present():
         p = REPO_ROOT / rel
         assert p.is_file()
         ast.parse(p.read_text(), filename=str(p))
+
+
+def test_p0_regression_guards_adaptive_batch_grammar_and_workspaces():
+    from hibana.cache.ledger import after_plan_bytes, workspace_bytes
+    from hibana.engine.depth import AcceptanceDepth, BatchDepth
+    from hibana.engine.grammar import Grammars
+    from hibana.model.nemochonk import config as nc_cfg
+
+    # 1. AcceptanceDepth with non-bucket adaptive_batch (e.g. 5 on (1,2,4,8)) captures bucket 8 for every adaptive depth.
+    sizes = (1, 2, 4, 8)
+    pol = AcceptanceDepth(BatchDepth({1: 6, 2: 5, 4: 4, 8: 4}, 6), step_cost=0.10, adaptive_batch=5)
+    assert pol.verify_depths == (1, 2, 3, 4, 5, 6)
+    for d in (1, 2, 3, 4):
+        assert 8 in pol.sizes_for(d, sizes)
+    pol3 = AcceptanceDepth(BatchDepth({1: 6, 2: 5, 4: 4}, 6), step_cost=0.10, adaptive_batch=3)
+    for d in (1, 2, 3, 4):
+        assert 4 in pol3.sizes_for(d, (1, 2, 4))
+
+    # 2. Native-attention target (use_flashinfer=False) reserves 0 FlashInfer workspace bytes.
+    assert workspace_bytes(16, NEMOCHONK) == 0
+    assert after_plan_bytes(16, NEMOCHONK)["workspaces"] == 0
+    assert workspace_bytes(16) > 0
+
+    # 3. blocks_of_sublayers rejects consecutive FFNs consistently with parse_hybrid_layer_pattern.
+    with pytest.raises(ValueError):
+        nc_cfg.blocks_of_sublayers("M--")
+
+    # 4. Tekken Grammars.tool_call turns missing tool name / bad schema into ValueError (HTTP 400, not 500).
+    g = Grammars(vocab=["a", "[TOOL_CALLS]", "[ARGS]"], vocab_size=3, stop_ids=[0], think_end=None,
+                 byte_level=False, tool_vocab=["a", "[TOOL_CALLS]", "[ARGS]"])
+    with pytest.raises(ValueError, match="function name"):
+        g.tool_call([{"type": "function", "function": {"parameters": {"type": "object"}}}], None, True)
+    with pytest.raises(ValueError, match="unsupported tool schema"):
+        g.tool_call([{"type": "function", "function": {"name": "bad", "parameters": {"type": "bogus_type"}}}], None, True)

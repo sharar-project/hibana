@@ -25,17 +25,20 @@ _builds: list[threading.Thread] = []
 
 
 def load_cuda_extension(prefix: str, src: Path, *, extra_cuda_cflags: list[str] | None = None):
-    """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src` and `current().cuda_arch`."""
+    """Build (or load cached) JIT CUDA extension keyed by SHA-256 of `src`, arch, and `extra_cuda_cflags`."""
     from torch.utils.cpp_extension import load
 
     from hibana.engine.config import current
 
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
-    revision = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    arch = os.environ.setdefault("TORCH_CUDA_ARCH_LIST", current().cuda_arch)
+    cflags = extra_cuda_cflags if extra_cuda_cflags is not None else ["-O3", "--use_fast_math"]
+    h = hashlib.sha256(src.read_bytes())
+    h.update(f"\0{arch}\0{' '.join(cflags)}".encode())
+    revision = h.hexdigest()[:16]
     return load(
         name=f"{prefix}_{revision}",
         sources=[str(src)],
-        extra_cuda_cflags=extra_cuda_cflags if extra_cuda_cflags is not None else ["-O3", "--use_fast_math"],
+        extra_cuda_cflags=cflags,
         verbose=False,
     )
 

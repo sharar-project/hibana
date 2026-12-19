@@ -374,14 +374,16 @@ class NemoChonk(nn.Module):
         if include_lm_head and (w := _take("output", self.vocab_size, self.hidden_size)) is not None:
             self.lm_head_w3 = w
 
-        torch.cuda.synchronize()
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
         self.w3_identity = calibrated.identity
         w3._module()
         if log:
             exp_note = f", {expert_layers} MoE layers ({expert_bytes / 2**30:.2f} GiB)" if expert_layers else ""
+            lm_eff = "w3" if self.lm_head_w3 is not None else ("fp8" if self.lm_head is not None else "bf16")
             log(
                 f"  w3: attached {attached} calibrated matrices ({total_bytes / 2**30:.2f} GiB){exp_note} from {calibrated.directory}"
-                f" (lm_head={'w3' if self.lm_head_w3 is not None else self.lm_head_format}, routed_proj={'w3' if include_routed_proj else 'trunk'})"
+                f" (lm_head={lm_eff}, routed_proj={'w3' if include_routed_proj else 'trunk'})"
             )
         return calibrated.identity
 
@@ -397,7 +399,7 @@ def _quantize_output_mxfp8(weight: torch.Tensor, device: torch.device) -> Mxfp8L
     if k % 32 != 0:
         raise ValueError(f"output.weight in_features={k} must be divisible by 32 for MXFP8")
     if device.type != "cuda":
-        raise ValueError("nemochonk_lm_head='fp8' requires a CUDA device")
+        raise ValueError("quantized nemochonk_lm_head ('fp8'/'w3') requires a CUDA device")
     qweight = torch.empty((n, k), dtype=torch.float8_e4m3fn, device=device)
     e8m0 = torch.empty((n, k // 32), dtype=torch.uint8, device=device)
     for start in range(0, n, 16384):
@@ -547,16 +549,18 @@ def _load_block_tensor(block: NemoChonkDecoderBlock, sub_idx: int, rest: str, te
 
 
 def _load_vision_tensor(vision: PixtralVision, name: str, tensor: torch.Tensor, dev: torch.device) -> None:
-    t = tensor.to(device=dev, dtype=torch.bfloat16)
     if name in _VISION_MAP:
-        getattr(vision, _VISION_MAP[name]).data.copy_(t)
+        _copy_p(getattr(vision, _VISION_MAP[name]), tensor, dev)
     elif name.startswith("vision_encoder.transformer.layers."):
         parts = name.split(".")
         blk, sub = vision.layers[int(parts[3])], ".".join(parts[4:])
         if sub in ("attention_norm.weight", "ffn_norm.weight"):
-            getattr(blk, sub.split(".")[0]).data.copy_(t)
-        elif sub.startswith(("attention.", "feed_forward.")):
-            setattr(blk, sub.split(".")[1], nn.Parameter(t, requires_grad=False))
+            _copy_p(getattr(blk, sub.split(".")[0]), tensor, dev)
+        elif sub in (
+            "attention.wq.weight", "attention.wk.weight", "attention.wv.weight", "attention.wo.weight",
+            "feed_forward.w1.weight", "feed_forward.w2.weight", "feed_forward.w3.weight",
+        ):
+            _copy_p(getattr(blk, sub.split(".")[1]), tensor, dev)
         else:
             raise KeyError(f"unexpected vision layer tensor {name!r}")
     else:
@@ -566,14 +570,14 @@ def _load_vision_tensor(vision: PixtralVision, name: str, tensor: torch.Tensor, 
 def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.device | str = "cuda", **kwargs) -> NemoChonk:
     """Load NemoChonk from a Mistral consolidated checkpoint directory, streaming one shard at a time."""
     snap, dev = Path(snap), torch.device(device)
-    cfg = check_config(target, snap)
+    params = check_config(target, snap)
     model = NemoChonk(target=target, device=dev).to(dev)
     weights = MistralWeights(snap)
     all_names = weights.names()
     has_vision = bool(current().vision) and any(n.startswith("vision_encoder.") for n in all_names)
 
     if has_vision:
-        vc = cfg.get("vision_encoder") or {}
+        vc = params.get("vision_encoder") or {}
         model.vision = PixtralVision(
             lm_hidden_size=target.hidden_size, hidden_size=vc.get("hidden_size", 2048),
             num_layers=vc.get("num_hidden_layers", 30), num_heads=vc.get("num_attention_heads", 16),
@@ -634,8 +638,6 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
     if pending:
         raise ValueError(f"unpaired quantized weights in {snap}: {sorted(pending)[:8]}")
 
-    cfg = current()
-    use_w3 = bool(cfg.w3_decode and cfg.w3_checkpoint)
     trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
     moe_trunk = "bf16" if (trunk == "nf12" and cfg.accept_default == "off" and not cfg.accept_soft) else trunk
     for block in model.layers:

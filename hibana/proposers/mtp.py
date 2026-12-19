@@ -100,14 +100,18 @@ class MtpProposer:
         self.sample_width = CANDIDATES
         self._rows = None  # a sampled round's `draft_rows`
         self._fb = None  # device acceptance buffers (`_feedback_buffers`)
-        self._host_tokens = torch.empty(context.max_batch * (k + 1), dtype=torch.int64,
-                                        pin_memory=context.device.type == "cuda")
-        self._host_positions = torch.empty(context.max_batch * (k + 1), dtype=torch.int64,
-                                           pin_memory=context.device.type == "cuda")
-        self._upload_done = torch.cuda.Event() if context.device.type == "cuda" else None
-        self._upload_pending = False
         target = getattr(head, 'target', DEFAULT_TARGET)
         self.target = target
+        self._batch_write_positions = bool(getattr(head, "BATCH_WRITE_KV", False)) and target.rope_theta != 0.0
+        self._host_tokens = torch.empty(context.max_batch * (k + 1), dtype=torch.int64,
+                                        pin_memory=context.device.type == "cuda")
+        self._host_positions = (
+            torch.empty(context.max_batch * (k + 1), dtype=torch.int64, pin_memory=context.device.type == "cuda")
+            if self._batch_write_positions
+            else None
+        )
+        self._upload_done = torch.cuda.Event() if context.device.type == "cuda" else None
+        self._upload_pending = False
         self._need_columns = target.family == "flashnext"
         self._steps_col = torch.arange(k, dtype=torch.int64, device=context.device).unsqueeze(1)
         # Each drafted column's host copy, behind its step (DraftColumns): Flash-Next reads a draft
@@ -299,18 +303,18 @@ class MtpProposer:
             self._host_tokens[offset] = state.pending_token
             for j, token in enumerate(tokens[:-1], 1):
                 self._host_tokens[offset + j] = token
-            if batch_write:
+            if host_pos is not None:
                 start = req.committed_len - count
                 for j in range(count):
                     host_pos[offset + j] = start + j
             offset += count
         device_tokens = self._host_tokens[:offset].to(self.context.device, non_blocking=True)
-        device_positions = host_pos[:offset].to(self.context.device, non_blocking=True) if batch_write else None
+        device_positions = host_pos[:offset].to(self.context.device, non_blocking=True) if host_pos is not None else None
         if self._upload_done is not None:
             self._upload_done.record()
             self._upload_pending = True
         if batch_write:
-            hids, page_slices = [], []
+            hids, page_slices, updates = [], [], []
             for row, (req, tokens) in enumerate(zip(requests, emitted)):
                 state = self._state(req)
                 count = len(tokens)
@@ -318,13 +322,15 @@ class MtpProposer:
                 norm = features.norm[row, :count]
                 hids.append(state.pending_hidden if count == 1 else torch.cat([state.pending_hidden, norm[:count - 1]]))
                 page_slices.append(req.pages[start:end])
+                updates.append((state, req, tokens, norm, count, row))
+            all_hidden = hids[0] if len(hids) == 1 else torch.cat(hids, dim=0)
+            all_pages = page_slices[0] if len(page_slices) == 1 else torch.cat(page_slices, dim=0)
+            self.head.write_kv(device_tokens, all_hidden, device_positions, all_pages)
+            for state, req, tokens, norm, count, row in updates:
                 state.last_hidden = norm[-1].clone()
                 state.pending_token = None if req.finished else int(tokens[-1])
                 state.pending_hidden = None if req.finished else features.norm[row, count - 1:count]
                 state.draft_pos = req.committed_len
-            all_hidden = hids[0] if len(hids) == 1 else torch.cat(hids, dim=0)
-            all_pages = page_slices[0] if len(page_slices) == 1 else torch.cat(page_slices, dim=0)
-            self.head.write_kv(device_tokens, all_hidden, device_positions, all_pages)
             return
         offset = 0
         for row, (req, tokens) in enumerate(zip(requests, emitted)):

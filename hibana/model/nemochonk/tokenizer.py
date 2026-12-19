@@ -201,7 +201,7 @@ class TekkenTokenizer:
         out, buf, n_spec, id_to_bytes, special_map = [], bytearray(), self.num_special_tokens, self._id_to_bytes, self._special_id_to_str
         text_ids = self._text_token_ids
         for tid in ids:
-            if tid < n_spec:
+            if 0 <= tid < n_spec:
                 if not skip_special_tokens or tid in text_ids:
                     if buf:
                         out.append(bytes(buf).decode("utf-8", errors="replace"))

@@ -64,18 +64,25 @@ def alloc_splitk_workspace(
 
 
 def _splitk_workspace(device: torch.device, rows: int, splits: int, heads: int) -> tuple[torch.Tensor, torch.Tensor]:
+    capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
     if splits <= 1:
         # Dummy 1-element tensors when splits == 1 (never written).
         mo, ml = _SPLITK_WORKSPACE.get(device, (None, None))
         if mo is None:
             mo = torch.empty((1, 1, 1, 1), dtype=torch.float32, device=device)
             ml = torch.empty((1, 1, 1), dtype=torch.float32, device=device)
-            _SPLITK_WORKSPACE[device] = (mo, ml)
+            if not capturing:
+                _SPLITK_WORKSPACE[device] = (mo, ml)
         return mo, ml
     mo, ml = _SPLITK_WORKSPACE.get(device, (None, None))
     need_o = rows * splits * heads * HEAD_DIM
     need_l = rows * splits * heads
     if mo is None or mo.numel() < need_o or ml.numel() < need_l:
+        if capturing:
+            return (
+                torch.empty((rows, splits, heads, HEAD_DIM), dtype=torch.float32, device=device),
+                torch.empty((rows, splits, heads), dtype=torch.float32, device=device),
+            )
         if mo is not None:
             _SPLITK_RETIRED.append((mo, ml))  # a captured graph may still hold its address
         mo = torch.empty((max(rows, 16), max(splits, 16), heads, HEAD_DIM), dtype=torch.float32, device=device)
@@ -560,7 +567,9 @@ def _dense_mqa_prefill_fp8_kernel(
 
 def _qo_indptr_from_row_seq(row_seq: torch.Tensor, num_seqs: int, total_rows: int) -> tuple[torch.Tensor, int]:
     """Compute [B+1] qo_indptr and safe host upper bound max_q_len without CPU sync."""
-    counts = torch.bincount(row_seq.to(torch.int64), minlength=num_seqs)
+    counts = torch.zeros(num_seqs, dtype=torch.int32, device=row_seq.device)
+    if row_seq.numel() > 0:
+        counts.scatter_add_(0, row_seq.to(torch.int64), torch.ones_like(row_seq, dtype=torch.int32))
     qo = torch.nn.functional.pad(counts.cumsum(0, dtype=torch.int32), (1, 0))
     return qo, total_rows
 

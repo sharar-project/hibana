@@ -16,6 +16,7 @@ Outputs a standard Hibana W3 checkpoint directory (`manifest.json` + `<name>.saf
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import re
 import time
@@ -65,12 +66,12 @@ def _rel_errors_w3(weight: torch.Tensor, w3w, h: torch.Tensor, probe_t: torch.Te
     return out
 
 
-def _collect_targets(model) -> list[tuple[str, callable]]:
+def _collect_targets(model) -> list[tuple[str, Callable[[], torch.Tensor]]]:
     """Return `(name, get_weight_fn)` for all 201 aligned decode-hot NemoChonk trunk + LM matrices."""
     from hibana.model.nemochonk.attention import NemoChonkAttention
     from hibana.model.nemochonk.gdp import NemoChonkGdp
 
-    items: list[tuple[str, callable]] = []
+    items: list[tuple[str, Callable[[], torch.Tensor]]] = []
     for i, blk in enumerate(model.layers):
         if isinstance(blk.mixer, NemoChonkGdp):
             m = blk.mixer
@@ -114,6 +115,7 @@ def main() -> None:
     from hibana.engine.executor import Executor
     from hibana.engine.sampler import SamplingParams
     from hibana.kernels import w3
+    from hibana.kernels.gdp import rms_norm_gated
     from hibana.kernels.mxfp8 import Mxfp8Linear, clamped_relu2
     from hibana.model.nemochonk.attention import NemoChonkAttention
     from hibana.model.nemochonk.gdp import NemoChonkGdp
@@ -191,7 +193,6 @@ def main() -> None:
         return orig_gdp_prefill(self_g, x, ctx, prequantized=prequantized)
 
     def hooked_gdp_finish(self_g, core, z, t_len):
-        from hibana.kernels.gdp import rms_norm_gated
         li = gdp_map.get(id(self_g))
         if li is not None:
             nm = f"layers.{li}.mixer.out"
@@ -278,7 +279,7 @@ def main() -> None:
     print(f"Capture done in {cap_secs:.1f}s ({len(matrices)} covariances). Starting GPTQ fit...", flush=True)
 
     # Free KV/state pools before GPTQ fit to maximize GPU memory headroom
-    del ex
+    ex = None
     torch.cuda.empty_cache()
 
     manifest = {

@@ -211,7 +211,6 @@ def _gdp_intra_kernel(
         seq_len = eos - bos
         hv = i_nh % HV
     else:
-        n_chunks = tl.cdiv(T, BT)
         i_n = i_nh // HV
         hv = i_nh % HV
         i_t = i_c
@@ -229,13 +228,13 @@ def _gdp_intra_kernel(
     g_tok = tl.load(g_ptr + (tok_start + t_idx).to(tl.int64) * stride_gt + hv * stride_gh, mask=t_valid, other=0.0).to(tl.float32)
     G_tok = tl.cumsum(g_tok, 0)
     G_tok = tl.where(t_valid, G_tok, 0.0)
-    tl.store(g_cum_buf + (i_c * HV + hv) * 16 + t_idx, G_tok)
+    tl.store(g_cum_buf + (i_c * HV + hv).to(tl.int64) * 16 + t_idx, G_tok)
 
     cols_k = tl.arange(0, K)
     qf = tl.load(q_ptr + (tok_start + t_idx[:, None]).to(tl.int64) * stride_qt + head * stride_qh + cols_k[None, :], mask=t_valid[:, None], other=0.0).to(tl.float32)
     q_inv = tl.rsqrt(tl.sum(qf * qf, 1) + 1e-6) * SCALE
     qn = tl.where(t_valid[:, None], qf * q_inv[:, None], 0.0).to(tl.bfloat16)
-    tl.store(q_norm_buf + (i_c * HV + hv) * (16 * K) + t_idx[:, None] * K + cols_k[None, :], qn)
+    tl.store(q_norm_buf + (i_c * HV + hv).to(tl.int64) * (16 * K) + t_idx[:, None] * K + cols_k[None, :], qn)
 
     # 2. Load and normalize the 3 x 16 = 48 Householder keys & values
     k0 = _load_k_block(k_ptr, tok_start, head, L, stride_kt, stride_kh, stride_ku, 0, K)
@@ -372,13 +371,13 @@ def _gdp_intra_hilo_kernel(
     t_valid = t_idx < L
     g_tok = tl.load(g_ptr + (tok_start + t_idx).to(tl.int64) * stride_gt + hv * stride_gh, mask=t_valid, other=0.0).to(tl.float32)
     G_tok = tl.where(t_valid, tl.cumsum(g_tok, 0), 0.0)
-    tl.store(g_cum_buf + (i_c * HV + hv) * 16 + t_idx, G_tok)
+    tl.store(g_cum_buf + (i_c * HV + hv).to(tl.int64) * 16 + t_idx, G_tok)
 
     cols_k = tl.arange(0, K)
     qf = tl.load(q_ptr + (tok_start + t_idx[:, None]).to(tl.int64) * stride_qt + head * stride_qh + cols_k[None, :], mask=t_valid[:, None], other=0.0).to(tl.float32)
     q_inv = tl.rsqrt(tl.sum(qf * qf, 1) + 1e-6) * SCALE
     qn = tl.where(t_valid[:, None], qf * q_inv[:, None], 0.0)
-    tl.store(q_norm_buf + (i_c * HV + hv) * (16 * K) + t_idx[:, None] * K + cols_k[None, :], qn)
+    tl.store(q_norm_buf + (i_c * HV + hv).to(tl.int64) * (16 * K) + t_idx[:, None] * K + cols_k[None, :], qn)
 
     k0 = _load_k_block(k_ptr, tok_start, head, L, stride_kt, stride_kh, stride_ku, 0, K)
     k1 = _load_k_block(k_ptr, tok_start, head, L, stride_kt, stride_kh, stride_ku, 16, K)

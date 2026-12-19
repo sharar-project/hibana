@@ -516,6 +516,9 @@ class Sm121GroupedMxfp4UpFusedQuantKernel:
         )
         tile_offsets = storage.tile_offsets.get_tensor(cute.make_layout((self.num_experts + 1,)))
 
+        # Wait for producer (mxfp4_plan_padded4) before warp 0 reads m_indptr under PDL overlap.
+        griddepcontrol_wait()
+
         # Build cumulative M-tile offsets across all E experts using warp 0.
         if warp_idx == 0:
             lane = tidx & 31
@@ -541,7 +544,6 @@ class Sm121GroupedMxfp4UpFusedQuantKernel:
                 running = running + last_val
 
         cute.arch.sync_threads()
-        griddepcontrol_wait()
 
         total_m_tiles = tile_offsets[self.num_experts]
         total_tiles = total_m_tiles * Int32(self.num_n_tiles)
@@ -717,7 +719,7 @@ class Sm121GroupedMxfp4UpFusedQuantKernel:
                 row_base = m_indptr[e]
                 row_end = m_indptr[e + 1]
                 len_e = row_end - row_base
-                sf_base = sf_offsets[e] * Int32(n_groups_out)
+                sf_base = Int64(sf_offsets[e]) * Int64(n_groups_out)
                 gt = n_tile * Int32(4)  # 4 scale groups per 128-col tile, aligned to 4!
                 col_base = n_tile * Int32(self.tile_n) + col_in_tile
 

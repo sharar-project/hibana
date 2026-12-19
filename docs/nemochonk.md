@@ -32,8 +32,8 @@ hibana chat nemochonk
     post-mixer residual, and both sum into the FFN wide-residual write.
   - **8 mixer-only blocks (`none`, blocks 2, 6, 11, 16, 21, 26, 31, 35)**: mixer followed directly by another mixer.
 - **Embeddings and output head**: untied `tok_embeddings.weight` (`BF16`) and `output.weight` (`[262144, 3072]`, FP32
-  logits). `exact` keeps `output.weight` in BF16 (`1.61 GB`); `fast` and `throughput` quantize it to block-32 MXFP8
-  (`Mxfp8Linear`, `0.83 GB`) on load via `HIBANA_NEMOCHONK_LM_HEAD=fp8`.
+  logits). `exact` keeps `output.weight` in BF16 (`1.61 GB`); `fast` and `throughput` serve calibrated 3-bit decode
+  copies with MXFP8 prefill via `HIBANA_NEMOCHONK_LM_HEAD=w3` (`HIBANA_NEMOCHONK_LM_HEAD=fp8` selects MXFP8 only, `0.83 GB`).
 - **In-checkpoint MTP head (`mtp_`)**: `mtp_linear` (`6144 -> 3072`, MXFP8) over normalized token embedding and target
   hidden state, followed by one single-stream decoder layer (`mtp_layers.0`: BF16 Sparse MQA + 132 B/tok FP8 indexer +
   Shortcut Latent MXFP4 MoE) sharing the target vocabulary head.
@@ -119,9 +119,10 @@ The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/laun
 
 Measured on NVIDIA GB10 (`W3-GPTQ` calibrated checkpoint, `min_p=0.005`, `T=1.0, top_p=1.0`, `reasoning_effort=high`, `64K` cap for LiveCodeBench v6; `speedbench-v1`, `effort=low` for throughput):
 
-- **LiveCodeBench v6 (175 problems, C=8)**: `exact` (`bf16`) **`86.9%` (`152/175`)** vs `W3-GPTQ + 3:2:0.25 + cap=128` **`85.7%` (`150/175`)** (`-1.1 pp [-4.3, +2.0]`, `p = 0.727`, `0` compile errors). Tighter caps (`6 / 24:96` and `4 / 16:48`) both dropped to `80.6%` (`p <= 0.013`).
+- **GPQA Diamond (198 problems, C=8)**: `exact` **`88.9%` (`176/198`)** vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`, `3:2:0.25`) **`89.4%` (`177/198`)** (`+0.5 pp [-3.3, +4.3]`, `p = 1.000`).
+- **LiveCodeBench v6 (175 problems, C=8)**: `exact` (`bf16`) **`86.9%` (`152/175`)** vs `W3-GPTQ + 3:2:0.25 + 6/24:128` **`84.6%` (`148/175`)** (`-2.3 pp [-5.8, +1.2]`, `p = 0.344`, `0` compile errors). Tighter caps (`6 / 24:96` and `4 / 16:48`) both dropped to `80.6%` (`p <= 0.013`).
 - **ToolEval (69 scenarios, greedy, C=8)**: `exact` (`nf12`) **`95/100`** (`131/138` pts) vs `throughput` (`W3-GPTQ`, `6/24:128`, `lm_head=w3`) **`93/100`** (`129/138` pts, both ★★★★★ Excellent).
-- **SPEED-Bench (`W3-GPTQ`, `6 / 24:128` vs `MOE=0`)**: `C=1` **`89.4`** per-stream (`85.9` block) vs `81.8` (`79.1` block, `+8.6%`–`+9.3%`), `C=2` **`117.7`** vs `108.1` (`+8.9%`), `C=4` **`156.1`** vs `149.1` (`+4.7%`), `C=8` **`220.3`** vs `197.7` (`+11.5%`), `C=16` **`369.9 tok/s`** (`27.1 tok/s` per-stream, TTFT `275 ms`).
+- **SPEED-Bench (`fast` / `throughput`: `W3-GPTQ`, `6 / 24:128`, `3:2:0.25`)**: `C=1` **`89.4`** per-stream (`85.9` block), `C=2` **`117.7`**, `C=4` **`156.1`**, `C=8` **`220.3`**, `C=16` **`369.9 tok/s`** (`27.1 tok/s` per-stream, TTFT `275 ms`).
 
 ## Tokenizer, chat format, and vision
 

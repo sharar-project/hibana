@@ -62,7 +62,9 @@ class W3Experts:
 
     @property
     def bytes(self) -> int:
-        return sum(t.numel() * t.element_size() for t in (self.planes13, self.scales13, self.row13, self.planes2, self.scales2, self.row2))
+        tensors = (self.planes13, self.scales13, self.row13, self.planes2, self.scales2, self.row2,
+                   self.fc1_luts, self.fc2_luts)
+        return sum(t.numel() * t.element_size() for t in tensors if t is not None)
 
     @property
     def experts(self) -> int:

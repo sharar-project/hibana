@@ -586,7 +586,9 @@ def e2e_results(tmp_path_factory) -> dict:
 @pytest.mark.parametrize("prompt_key", ["code", "math", "reasoning", "multilingual", "long_context"])
 def test_e2e_logit_parity_against_reference(e2e_results, profile: str, prompt_key: str):
     row = e2e_results[profile]["parity"][prompt_key]
-    assert row["dtype"] == "torch.float32" and row["finite"] is True and row["cos_sim"] >= (0.97 if profile == "exact" else 0.93) and row["top5_overlap"] >= 4
+    # exact: BF16/NF12 trunk + MXFP4 experts + BF16 LM head (>= 0.97 + exact top-1);
+    # fast: calibrated 3-bit W3-GPTQ mixers/experts/LM head + 6/24:128 expert sharing (>= 0.88 + top-5 overlap >= 4).
+    assert row["dtype"] == "torch.float32" and row["finite"] is True and row["cos_sim"] >= (0.97 if profile == "exact" else 0.88) and row["top5_overlap"] >= 4
     if profile == "exact":
         assert row["hib_top1"] == row["ref_top1"]
 

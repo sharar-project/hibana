@@ -234,7 +234,7 @@ def test_fp32_relaxed_rank_accept_soft_and_mtp_sample():
     with config.using(config.current().replace(mtp_sample=True)):
         proposer = MtpProposer(head, SimpleNamespace(device=torch.device("cuda"), max_batch=2, max_context=64, kv_pool=SimpleNamespace(free_count=64)), k=3)
     req = SimpleNamespace(proposer_state=None, context_len=6, pages=torch.arange(0, 10, dtype=torch.int32, device="cuda"), output_ids=[1, 2, 3, 4, 5],
-                          params=SimpleNamespace(greedy=False, temperature=1.0, top_k=16, top_p=0.95), rng_seed=99, sample_step=0, spec_rounds=0, private={})
+                          params=SimpleNamespace(greedy=False, temperature=1.0, top_k=16, top_p=0.95, min_p=0.0), rng_seed=99, sample_step=0, spec_rounds=0, private={})
     proposer.ingest_prefill(req, [1, 2, 3, 4, 5], 0, {"norm": torch.randn((5, target.hidden_size), device="cuda", dtype=torch.bfloat16)})
     proposer.start(req, 5)
     prop = proposer.propose([req], torch.tensor([[10, 11, 12]], dtype=torch.int32, device="cuda"),

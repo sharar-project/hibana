@@ -340,7 +340,7 @@ def test_synthetic_two_shard_mistral_loader_and_real_95b(tmp_path, monkeypatch):
     save_file(shard1, str(tmp_path / "consolidated-00001-of-00002.safetensors"))
     save_file(shard2, str(tmp_path / "consolidated-00002-of-00002.safetensors"))
     (tmp_path / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": {k: "consolidated-00001-of-00002.safetensors" for k in shard1} | {k: "consolidated-00002-of-00002.safetensors" for k in shard2}}))
-    with engine_config.using(replace(engine_config.current(), vision=True)):
+    with engine_config.using(replace(engine_config.current(), vision=True, w3_decode=False, w3_checkpoint=None)):
         loaded = load_nemochonk(tmp_path, target=target, device="cuda")
     assert loaded.vision is not None and len(dict(loaded.linears())) == 9
     kv_pool, state_pool = make_pools(loaded, num_pages=64, num_slots=2)
@@ -351,7 +351,8 @@ def test_synthetic_two_shard_mistral_loader_and_real_95b(tmp_path, monkeypatch):
 
 def test_real_95b_checkpoint_load_and_forward():
     _, snap = nemochonk_snapshot_or_skip()
-    model = load_nemochonk(snap, target=NEMOCHONK, device="cuda")
+    with engine_config.using(replace(engine_config.current(), w3_decode=False, w3_checkpoint=None)):
+        model = load_nemochonk(snap, target=NEMOCHONK, device="cuda")
     kv_pool, state_pool = make_pools(model, num_pages=64, num_slots=2)
     pages = kv_pool.alloc(4)
     logits = model.logits(model.forward(torch.tensor([1, 1024, 2048, 4096], device="cuda"), ForwardContext(mode="prefill", kv_pool=kv_pool, state_pool=state_pool, positions=torch.arange(4, device="cuda"), pages=pages, slot=state_pool.alloc(), prefix_len=0, seq_len=4, extras=model.forward_extras().for_prefill([(None, 0, 4, pages)])))["norm"])

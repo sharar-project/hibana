@@ -45,11 +45,14 @@ def parse_hybrid_layer_pattern(pattern: str) -> tuple[tuple[str, ...], tuple[str
 
 def blocks_of_sublayers(pattern: str) -> tuple[int, ...]:
     """Map each sublayer index in `pattern` (`0 .. len(pattern) - 1`) to its decoder block index."""
-    blocks, block = [], -1
+    blocks, block, has_ffn = [], -1, False
     for ch in pattern:
         if ch in _MIXER_SYMBOLS:
             block += 1
-        elif ch not in _FFN_SYMBOLS or block < 0:
+            has_ffn = False
+        elif ch in _FFN_SYMBOLS and block >= 0 and not has_ffn:
+            has_ffn = True
+        else:
             raise ValueError(f"unexpected {ch!r} in hybrid_layer_pattern {pattern!r}")
         blocks.append(block)
     return tuple(blocks)
@@ -69,7 +72,7 @@ NUM_RESIDUAL_STREAMS, WIDE_RESIDUAL_MAX_FORGET = 3, 0.1
 NUM_EXPERTS, EXPERTS_PER_TOKEN, MOE_INTERMEDIATE_SIZE, MOE_LATENT_SIZE = 512, 10, 4096, 768
 SHARED_EXPERT_INTERMEDIATE_SIZE, ROUTED_SCALING_FACTOR = 4096, 3.16
 ACTIVATION_TANH_CLAMP_SCALE, NVFP4_GROUP_SIZE = 16.0, 32
-MTP_LAYERS, MTP_DEPTH, MTP_PREFIX = 1, 3, "mtp_"
+MTP_LAYERS, MTP_PREFIX = 1, "mtp_"
 WEIGHT_LOAD_PEAK_BYTES, PREFILL_CHUNK, SOLO_PREFILL_CHUNK = 74 * 2**30, 2048, 4096
 
 

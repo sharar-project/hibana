@@ -240,22 +240,31 @@ class Grammars:
             specs = []
             for tool in tools:
                 fn = tool.get("function", tool)
-                if name is not None and fn.get("name") != name:
+                fn_name = fn.get("name") if isinstance(fn, dict) else None
+                if not isinstance(fn_name, str) or not fn_name:
+                    raise ValueError("each tool definition must include a non-empty function name")
+                if name is not None and fn_name != name:
                     continue
                 schema = fn.get("parameters") or {"type": "object"}
-                specs.append(xgr.structural_tag.SequenceFormat(elements=[
-                    xgr.structural_tag.TokenFormat(token="[TOOL_CALLS]"),
-                    xgr.structural_tag.ConstStringFormat(value=fn["name"]),
-                    xgr.structural_tag.TokenFormat(token="[ARGS]"),
-                    xgr.structural_tag.JSONSchemaFormat(json_schema=schema),
-                ]))
+                try:
+                    specs.append(xgr.structural_tag.SequenceFormat(elements=[
+                        xgr.structural_tag.TokenFormat(token="[TOOL_CALLS]"),
+                        xgr.structural_tag.ConstStringFormat(value=fn_name),
+                        xgr.structural_tag.TokenFormat(token="[ARGS]"),
+                        xgr.structural_tag.JSONSchemaFormat(json_schema=schema),
+                    ]))
+                except Exception as exc:  # noqa: BLE001 - xgrammar raises RuntimeError/ValidationError on bad schemas
+                    raise ValueError(f"unsupported tool schema for {fn_name!r}: {exc}") from exc
             if not specs:
                 raise ValueError(f"tool_choice names {name!r}, which is not among the tools")
             one = specs[0] if len(specs) == 1 else xgr.structural_tag.OrFormat(elements=specs)
             fmt = one if name is not None else xgr.structural_tag.PlusFormat(content=one)
-            st = xgr.StructuralTag(format=fmt)
-            return Constraint(self.tool_compiler.compile_structural_tag(st), "tool_call", armed, self.think_end,
-                              _STRUCTURAL_PREFIX + st.model_dump_json())
+            try:
+                st = xgr.StructuralTag(format=fmt)
+                compiled = self.tool_compiler.compile_structural_tag(st)
+            except Exception as exc:  # noqa: BLE001 - xgrammar raises RuntimeError for unsupported tool schemas
+                raise ValueError(f"unsupported tool schema: {exc}") from exc
+            return Constraint(compiled, "tool_call", armed, self.think_end, _STRUCTURAL_PREFIX + st.model_dump_json())
         calls = []
         for tool in tools:
             fn = tool.get("function", tool)

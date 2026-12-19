@@ -37,6 +37,7 @@ class NemoChonkExtras:
         self.model, self.device = model, model.device
         self.topk = int(getattr(t, "indexer_budget", 0) or INDEX_TOPK)
         self.num_q_heads = int(getattr(t, "num_attention_heads", NUM_Q_HEADS))
+        self._scores_scratch: torch.Tensor | None = None
 
     def variant(self, seqs) -> str:
         """Use 'dense' while every sequence's KV length fits within index_topk, else 'selecting'."""
@@ -84,7 +85,11 @@ class NemoChonkExtras:
 
     def selecting(self, side: NemoChonkSideInputs, kv_indices: torch.Tensor, kv_indptr: torch.Tensor, row_seq: torch.Tensor, capacity: int) -> NemoChonkSideInputs:
         scratch = side.scores_scratch
-        if capacity > self.topk and (scratch is None or scratch.shape[1] < capacity):
-            chunk_rows = max(1, min(row_seq.shape[0], (16 << 20) // (4 * max(1, capacity))))
-            scratch = side.scores_scratch = torch.empty((chunk_rows, capacity), dtype=torch.float32, device=self.device)
+        if capacity > self.topk:
+            shared = self._scores_scratch
+            if shared is None or shared.shape[1] < capacity:
+                # Share one <=16 MiB scratch across all decode/verify graph buckets (replays never overlap).
+                cap_rows = max(1, (16 << 20) // (4 * max(1, capacity)))
+                shared = self._scores_scratch = torch.empty((cap_rows, capacity), dtype=torch.float32, device=self.device)
+            scratch = side.scores_scratch = shared
         return dataclasses.replace(side, kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, max_len=capacity, selecting=True, scores_scratch=scratch)
