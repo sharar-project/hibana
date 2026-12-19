@@ -633,7 +633,7 @@ def _gdp_fwd_ho_gqa_kernel(
 
         if SAVE_H_CHUNKS:
             hc_ptr = h_chunks_buf + (i_c * HV + hv).to(tl.int64) * (V * K) + v_rows[:, None] * K + k_cols[None, :]
-            tl.store(hc_ptr, b_h.to(tl.bfloat16), mask=v_mask[:, None])
+            tl.store(hc_ptr, b_h, mask=v_mask[:, None])
 
         G_tok = tl.load(g_cum_buf + (i_c * HV + hv).to(tl.int64) * 16 + t_idx)
         G_end = tl.sum(tl.where(t_idx == (L - 1), G_tok, 0.0), 0)
@@ -885,10 +885,11 @@ def gdp_prefill(
             IS_VARLEN=is_varlen, num_warps=4, num_stages=2,
         )
 
+        # FP32 like the live state, so a prefix restored from a checkpoint continues bit for bit.
         h_chunks_buf = (
-            torch.empty((nt, hv, v_dim, k_dim), dtype=torch.bfloat16, device=dev)
+            torch.empty((nt, hv, v_dim, k_dim), dtype=torch.float32, device=dev)
             if return_chunk_states
-            else dummy_hc
+            else dummy_hc.view(torch.float32)
         )
         _gdp_fwd_ho_gqa_kernel[(triton.cdiv(v_dim, bv), n_seqs * hv)](
             q_norm_buf, k_norm_buf, g_cum_buf, w_buf, u_buf, h_chunks_buf, out,

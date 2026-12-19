@@ -264,6 +264,33 @@ def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
         torch.testing.assert_close(pool_ho[-2:], pool_init[-2:])
 
 
+@pytest.mark.parametrize("fast", [False, True])
+def test_k4_gdp_prefill_checkpoint_restore_is_bitwise(fast):
+    from types import SimpleNamespace
+
+    from hibana.engine.context import ForwardContext
+    from hibana.model.nemochonk.gdp import NemoChonkGdp
+
+    torch.manual_seed(7)
+    dev, T, C = "cuda", 200, 128
+    layer = NemoChonkGdp(0, 256, 8, 24, 128, 64).to(dev)
+    for p in layer.parameters():
+        if p.dtype == torch.bfloat16:
+            p.data.normal_(0, 0.05)
+    layer.A_log.data.uniform_(-2, 0)
+    layer.o_norm_weight.data.fill_(1.0)
+    x = torch.randn(T, 256, device=dev, dtype=torch.bfloat16)
+    pool = SimpleNamespace(conv={0: torch.zeros(3, layer.conv_dim, 3, device=dev, dtype=torch.bfloat16)}, ssm={0: torch.zeros(3, 24, 64, 128, device=dev)})
+    profile = dict(accept_default="4:0.5", accept_soft=0.5) if fast else dict(accept_default="off", accept_soft=0.0)
+    with engine_config.using(engine_config.current().replace(stable_numerics=False, **profile)):
+        out = layer.prefill(x, ForwardContext(mode="prefill", kv_pool=None, state_pool=pool, positions=torch.arange(T, device=dev), slot=0, seq_len=T,
+                                              checkpoint_positions=[C], checkpoint_slots=[1]))
+        pool.conv[0][2], pool.ssm[0][2] = pool.conv[0][1], pool.ssm[0][1]
+        tail = layer.prefill(x[C:], ForwardContext(mode="prefill", kv_pool=None, state_pool=pool, positions=torch.arange(C, T, device=dev), slot=2,
+                                                   seq_len=T - C, prefix_len=C))
+    assert torch.equal(pool.ssm[0][2], pool.ssm[0][0]) and torch.equal(pool.conv[0][2], pool.conv[0][0]) and torch.equal(tail, out[C:])
+
+
 @pytest.mark.parametrize("T", [1, 34, 2048, 16384])
 @pytest.mark.parametrize("HV", [24, 32])
 def test_k4_gdp_g_beta_fused_parity_and_cuda_graph(T: int, HV: int):
