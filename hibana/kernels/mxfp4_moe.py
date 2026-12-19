@@ -211,6 +211,7 @@ def mxfp4_moe(
     max_experts: int | None = None,
     scales_swizzled: bool = False,
     allow_sm121: bool = True,
+    allow_w4a8: bool = True,
 ) -> torch.Tensor:
     """Non-gated MXFP4 routed experts (`w1 -> clamped_relu2(16.0) -> w2`) with deterministic weighted combine.
 
@@ -219,6 +220,8 @@ def mxfp4_moe(
     - `weights`: `[M, topk]` FP32
     - `w1`: `[E, I, K // 2]` uint8, `s1`: `[E, I, K // 32]` uint8 E8M0
     - `w2`: `[E, K, I // 2]` uint8, `s2`: `[E, K, I // 32]` uint8 E8M0
+    - `allow_w4a8`: False keeps BF16 activations for every call of at most 64 rows (E4M3 activations above 8 rows
+      otherwise), so a row's result does not depend on how many rows share the call
     Returns `[M, K]` BF16.
     """
     m, k = x.shape
@@ -234,7 +237,7 @@ def mxfp4_moe(
     if m <= 64 and m * topk <= 1024 and e <= 1024:
         mx = max_experts if max_experts is not None else min(e, m * topk)
         return _module().mxfp4_moe_small(
-            x.contiguous(), ids_i32, wts_f32, w1, s1, w2, s2, float(clamp_scale), mx, scales_swizzled
+            x.contiguous(), ids_i32, wts_f32, w1, s1, w2, s2, float(clamp_scale), mx, scales_swizzled, allow_w4a8
         )
 
     # Large-M prefill via FlashInfer's SM120/SM121 grouped MXFP8xMXFP4 Tensor Core GEMM

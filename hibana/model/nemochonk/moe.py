@@ -19,6 +19,7 @@ from hibana.model.nemochonk.config import (
     MOE_LATENT_SIZE,
     NUM_EXPERTS,
     ROUTED_SCALING_FACTOR,
+    exact_arithmetic,
 )
 from hibana.model.nemochonk.wide_residual import WideResidualReadout, rms_norm
 
@@ -95,6 +96,7 @@ class NemoChonkShortcutMoe(nn.Module):
         self.keep = cfg.moe_keep if (cfg is not None and 0 < cfg.moe_keep < self.topk) else 0
         self.budget = cfg.moe_budget if self.keep else 0
         self.per_request = cfg.moe_budget_per_request if cfg is not None else 0
+        self.exact = exact_arithmetic(current())
 
         self.shortcut_moe_reader = WideResidualReadout()
         self.shortcut_moe_pre_norm = nn.Parameter(torch.ones((hidden_size,), dtype=torch.bfloat16), requires_grad=False)
@@ -203,6 +205,7 @@ class NemoChonkShortcutMoe(nn.Module):
             moe_out = mxfp4_moe(
                 latent, ids, weights, self.w1, self.s1, self.w2, self.s2,
                 clamp_scale=self.clamp_scale, max_experts=max_experts, scales_swizzled=self.scales_swizzled,
+                allow_w4a8=not self.exact,
             )
         moe_normed = rms_norm(moe_out, self.routed_expert_norm, eps=self.eps)
         return self._linear_proj(moe_normed, self.routed_up_fp8, self.routed_expert_up_proj, self.routed_up_w3)

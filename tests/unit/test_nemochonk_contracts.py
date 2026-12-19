@@ -142,7 +142,7 @@ def test_moe_budget_guarantee_router_guard_and_cpu_fallbacks(monkeypatch):
     assert (_mk(4, 48, 0).guarantee(6, 6), _mk(4, 48, 0).guarantee(48, 6), _mk(1, 48, 16).guarantee(48, 6), _mk(0, 48, 16).guarantee(24, 6)) == (4, 2, 1, 0)
     for accept, soft, stable in (("off", 0.0, False), ("2:0.5", 0.25, True)):  # kernels follow the numerics setting, not acceptance
         with engine_config.using(engine_config.current().replace(accept_default=accept, accept_soft=soft, stable_numerics=stable)):
-            assert NemoChonkGdp(0, 32, 1, 1, 128, 64).exact is stable
+            assert NemoChonkShortcutMoe(32, 64, 10, 64, 32).exact is stable and NemoChonkGdp(0, 32, 1, 1, 128, 64).exact is stable
 
     torch.manual_seed(0)
     for p in (m.gate_weight, m.routed_expert_down_proj, m.routed_expert_up_proj):

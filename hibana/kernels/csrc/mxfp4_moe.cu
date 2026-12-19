@@ -1476,7 +1476,8 @@ torch::Tensor mxfp4_moe_small(
     torch::Tensor s2,
     double clamp_scale,
     int64_t max_experts,
-    bool scales_swizzled) {
+    bool scales_swizzled,
+    bool allow_w4a8) {
   const c10::cuda::CUDAGuard guard(x.device());
   const int M = static_cast<int>(x.size(0));
   const int K = static_cast<int>(x.size(1));
@@ -1507,8 +1508,9 @@ torch::Tensor mxfp4_moe_small(
 
   const bool is_sm12x = is_sm12x_device(x.device().index());
   // M <= 8 (including spec=0 M=1, exact spec=3 M=4, and B=1 spec=5 M=6): BF16-act kernel is both faster
-  // and avoids E4M3 activation quantization sensitivity; M > 8 uses SM121 W4A8 Tensor Core MMA.
-  const bool use_tc = is_sm12x && (M > 8) && (K % 128 == 0) && (I % 128 == 0);
+  // and avoids E4M3 activation quantization sensitivity; M > 8 uses SM121 W4A8 Tensor Core MMA unless the
+  // caller keeps BF16 activations (!allow_w4a8), so a row's result does not depend on the call's row count.
+  const bool use_tc = allow_w4a8 && is_sm12x && (M > 8) && (K % 128 == 0) && (I % 128 == 0);
 
   auto out = torch::empty({M, K}, x.options());
   const int k8 = K >> 3;
@@ -1856,7 +1858,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("x"), py::arg("ids"), py::arg("weights"),
         py::arg("w1"), py::arg("s1"), py::arg("w2"), py::arg("s2"),
         py::arg("clamp_scale"), py::arg("max_experts"),
-        py::arg("scales_swizzled") = false);
+        py::arg("scales_swizzled") = false, py::arg("allow_w4a8") = true);
   m.def("sigmoid_score_route_budget_cuda", &sigmoid_score_route_budget_cuda,
         "2-kernel bitonic budgeted sigmoid routing");
   m.def("mxfp4_plan_padded4", &mxfp4_plan_padded4, "Build 4-padded MoE routing plan on GPU without CPU sync");

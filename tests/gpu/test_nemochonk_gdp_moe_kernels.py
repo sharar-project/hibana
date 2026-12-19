@@ -423,6 +423,10 @@ def test_k9_mxfp4_moe_preswizzle_sm121_row0_and_zero_sync_graphs(M, monkeypatch)
         y1 = mxfp4_moe(x[:1], ids[:1], wts[:1], w1, s1_swz, w2, s2_swz, clamp_scale=16.0, scales_swizzled=True)
         y4 = mxfp4_moe(x[:4], ids[:4], wts[:4], w1, s1_swz, w2, s2_swz, clamp_scale=16.0, scales_swizzled=True)
         assert _cos(out_swz[live], out_lin[live]) >= 0.996 and torch.equal(y1[0], y4[0])
+    if M == 24:  # exact keeps BF16 activations at every row count, so a row's result does not depend on the call's rows
+        y8, y12 = (mxfp4_moe(x[:n], ids[:n], wts[:n], w1, s1_swz, w2, s2_swz, scales_swizzled=True, allow_w4a8=n > 8) for n in (8, 12))
+        assert torch.equal(_cg(lambda: mxfp4_moe(x[:12], ids[:12], wts[:12], w1, s1_swz, w2, s2_swz, scales_swizzled=True, allow_w4a8=False))[:8], y8)
+        assert not torch.equal(y12[:8], y8)  # E4M3 activations above 8 rows (fast, throughput)
 
     out_g = _cg(lambda: mxfp4_moe(x, ids, wts, w1, s1_swz, w2, s2_swz, clamp_scale=16.0, scales_swizzled=True))
     assert torch.equal(out_g, out_swz)
