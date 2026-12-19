@@ -373,7 +373,8 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
         "HIBANA_MOE_BUDGET": "0",
         "HIBANA_NEMOCHONK_LM_HEAD": "bf16",
         "HIBANA_NEMOCHONK_TRUNK": "nf12",
-        "HIBANA_DRAFT_HEAD": "w3",
+        # drafts only: every drafted token is still verified by the target, so the 2-bit head leaves the output as it was
+        "HIBANA_DRAFT_HEAD": "w2",
         "HIBANA_MAX_BATCH": "4",
         "HIBANA_SPEC": "3",
         "HIBANA_SSD": "1",

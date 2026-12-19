@@ -512,7 +512,7 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     assert ex.get("HIBANA_NEMOCHONK_TRUNK") == "nf12"
     assert ex.get("HIBANA_ACCEPT_DEFAULT") == "off" and ex.get("HIBANA_ACCEPT_SOFT") == "0"
     assert (ex.get("HIBANA_DEVICE_ACCEPT"), ex.get("HIBANA_MOE_KEEP"), ex.get("HIBANA_MOE_BUDGET")) == ("0", "0", "0")
-    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD")) == ("3", "4", "w3")
+    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD")) == ("3", "4", "w2")
     assert ex.spec == 3
 
     fast = resolve(env, "nemochonk")
