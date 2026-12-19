@@ -1386,12 +1386,14 @@ void score_mqa_verify(
   if (chunk_rows == 0 || max_len == 0) return;
   TORCH_CHECK(verify_steps >= 2 && verify_steps <= 8 && (chunk_rows % verify_steps == 0),
               "score_mqa_verify: verify_steps must be in [2, 8] and divide chunk_rows");
+  TORCH_CHECK(row_offset % verify_steps == 0,
+              "score_mqa_verify: row_offset must be a multiple of verify_steps");
   const auto dev = q_fp8.device();
   TORCH_CHECK(q_fp8.is_cuda() && q_fp8.dim() == 3 && q_fp8.size(1) == IDX_HEADS && q_fp8.size(2) == IDX_DIM &&
                   q_fp8.stride(2) == 1 && (q_fp8.stride(0) % 16 == 0) && (q_fp8.stride(1) % 16 == 0) &&
                   (reinterpret_cast<uintptr_t>(q_fp8.data_ptr()) % 16 == 0),
               "score_mqa_verify: q_fp8 must be a 16B-aligned [T, 4, 128] CUDA tensor");
-  TORCH_CHECK(row_offset >= 0 && row_offset + chunk_rows <= q_fp8.size(0),
+  TORCH_CHECK(row_offset >= 0 && chunk_rows > 0 && row_offset <= q_fp8.size(0) - chunk_rows,
               "score_mqa_verify: row range out of bounds");
   TORCH_CHECK(w_scaled.is_cuda() && w_scaled.device() == dev && w_scaled.dtype() == torch::kFloat32 &&
                   w_scaled.dim() == 2 && w_scaled.size(0) >= row_offset + chunk_rows && w_scaled.size(1) == IDX_HEADS &&

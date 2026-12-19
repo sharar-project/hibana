@@ -1366,6 +1366,8 @@ torch::Tensor w3_gemm(torch::Tensor x, torch::Tensor x_scale, torch::Tensor plan
     y = *out;
     TORCH_CHECK(y.is_cuda() && y.device() == x.device() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
                 "w3_gemm: out must be a contiguous [M, N] bf16 CUDA matrix on x's device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(y.data_ptr()) % alignof(__nv_bfloat162) == 0,
+                "w3_gemm: out must be 4-byte aligned");
   } else {
     y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
   }
@@ -1463,6 +1465,8 @@ torch::Tensor w3_gemm_wide(torch::Tensor x, torch::Tensor x_scale, torch::Tensor
     y = *out;
     TORCH_CHECK(y.is_cuda() && y.device() == x.device() && y.dtype() == at::kBFloat16 && y.is_contiguous() && y.dim() == 2 && y.size(0) == M && y.size(1) == N,
                 "w3_gemm_wide: out must be a contiguous [M, N] bf16 CUDA matrix on x's device");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(y.data_ptr()) % alignof(__nv_bfloat162) == 0,
+                "w3_gemm_wide: out must be 4-byte aligned");
   } else {
     y = torch::empty({M, N}, x.options().dtype(at::kBFloat16));
   }

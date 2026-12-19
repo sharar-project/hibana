@@ -147,10 +147,14 @@ def score_mqa(
         score(t, j) = k_scale[j] * sum_h w_scaled[t, h] * relu(q_fp8[t, h] . k_fp8[j])
     for 0 <= j <= min(positions[t], seq_len(row_seq[t]) - 1), and -inf otherwise
     (upper-triangle -inf writes may be skipped internally when `write_masked_inf=False`).
-    When `verify_steps in 2..8` divides `rows`, streams each sequence's `page_aux` once
-    across all `verify_steps` rows of that sequence (CUDA-graph safe, bit-identical).
+    If `chunk_rows` is omitted, score all rows from `row_offset` to the end.
+    For `verify_steps` in 2..8, each consecutive group of that many rows starting at
+    row zero must share one `row_seq` value. Only chunks aligned at both ends reuse
+    the group's KV pages. Leave `verify_steps=1` for variable-length groups.
     """
-    rows = q_fp8.shape[0] if chunk_rows is None else chunk_rows
+    rows = q_fp8.shape[0] - row_offset if chunk_rows is None else chunk_rows
+    if row_offset < 0 or rows < 0 or row_offset + rows > q_fp8.shape[0]:
+        raise ValueError("score_mqa: row range out of bounds")
     if out is None:
         out = torch.empty((rows, max_len), dtype=torch.float32, device=q_fp8.device)
     if rows == 0 or max_len == 0:
@@ -161,7 +165,7 @@ def score_mqa(
     row_seq = row_seq.contiguous()
     positions = positions.contiguous()
 
-    if 2 <= verify_steps <= 8 and rows % verify_steps == 0:
+    if 2 <= verify_steps <= 8 and row_offset % verify_steps == 0 and rows % verify_steps == 0:
         mod.score_mqa_verify(
             q_fp8, w_scaled, page_aux, kv_indices, kv_indptr, row_seq, positions,
             out, row_offset, rows, max_len, int(verify_steps), bool(write_masked_inf),
@@ -211,6 +215,7 @@ def select_topk(
     - Variable-length prefill automatically chunks over query rows so scratch
       memory remains bounded regardless of batch/sequence length.
     - A row with `topk` causal keys or fewer gets all of them in order.
+    - `verify_steps` uses the same fixed-size `row_seq` groups as `score_mqa`.
     """
     kind = _output_kind(output)
     rows = q_fp8.shape[0]

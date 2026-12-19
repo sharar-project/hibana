@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from hibana.kernels import dsa_indexer
 from hibana.kernels.dsa_indexer import (
     DEFAULT_AMAX_FLOOR, INDEX_HEAD_DIM, INDEX_HEADS, INDEX_NORM_EPS, INDEX_TOPK,
     PAGE_AUX_BYTES, WEIGHTS_SCALE, fused_k_norm_scatter, fused_q_quant_scale, layernorm, score_mqa, select_topk,
@@ -313,12 +314,20 @@ def test_k6_score_mqa_verify_bitwise_and_graph(page_size, steps):
     q_lens = [steps] * len(seq_lens)
     page_aux, kv_indices, kv_indptr, row_seq, positions, q_fp8, w_sc = _setup_k6(seq_lens, q_lens, page_size, 1700 + steps + page_size)
     cap = 4096
-    ref = score_mqa(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, cap, write_masked_inf=True, verify_steps=1)
-    ver = score_mqa(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, cap, write_masked_inf=True, verify_steps=steps)
+    args = (q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions)
+    ref = score_mqa(*args, cap, verify_steps=1)
+    ver = score_mqa(*args, cap, verify_steps=steps)
     assert torch.equal(ref, ver)
 
-    # Scratch chunk smaller than total rows aligns to whole sequences and matches single-row warp path bit-for-bit.
-    scratch = torch.empty((steps * 2, cap), dtype=torch.float32, device="cuda")
+    # A full group starting one row late spans two different KV tables.
+    shifted = score_mqa(*args, cap, row_offset=1, chunk_rows=steps, verify_steps=steps)
+    assert torch.equal(shifted, ref[1:1 + steps])
+    with pytest.raises(RuntimeError, match="row_offset"):
+        dsa_indexer._module().score_mqa_verify(*args, shifted, 1, steps, cap, steps)
+    assert torch.equal(score_mqa(*args, cap, row_offset=steps, verify_steps=steps), ref[steps:])
+
+    # Scratch has room for two whole sequences and one extra row.
+    scratch = torch.empty((steps * 2 + 1, cap), dtype=torch.float32, device="cuda")
     tk_ref = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, verify_steps=1)
     tk_ver = select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, scores_scratch=scratch, verify_steps=steps)
     assert torch.equal(tk_ref, tk_ver)

@@ -136,6 +136,15 @@ def test_w3_linear_wide_rows_capture():
         w = w3.pack(torch.randn(n, k, device='cuda') * .02)
         xm = torch.randn(m, k, device='cuda', dtype=torch.bfloat16)
         ref = w3.w3_linear(xm, w)
-        dst = torch.empty_like(ref)
+        buf = ref.new_empty((m * n + 2,))
+        dst = buf[2:].view_as(ref)
         ret = w3.w3_linear(xm, w, out=dst)
         assert ret.data_ptr() == dst.data_ptr() and torch.equal(dst, ref)
+
+        # Both slices are contiguous, but only the even offset supports paired BF16 stores.
+        with pytest.raises(RuntimeError, match='out must be 4-byte aligned'):
+            w3.w3_linear(xm, w, out=buf[1:-1].view_as(ref))
+        devices = torch.cuda.device_count()
+        other = f'cuda:{(xm.device.index + 1) % devices}' if devices > 1 else 'cpu'
+        with pytest.raises(RuntimeError, match="on x's device"):
+            w3.w3_linear(xm, w, out=torch.empty_like(ref, device=other))

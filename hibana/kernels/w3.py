@@ -418,7 +418,8 @@ def quant_groups(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def w3_linear(x: torch.Tensor, w3: W3Weight, x_scale: torch.Tensor | None = None, splits: int | None = None,
               out: torch.Tensor | None = None) -> torch.Tensor:
     """y = x @ W^T for x [M, K] in BF16 (quantized per row and 32-group here) or E4M3 with its scale; M <= MAX_ROWS.
-    Returns BF16 [M, N], writing into `out` when provided."""
+    Returns BF16 [M, N]. An optional `out` must be a contiguous BF16 [M, N] tensor on
+    `x.device` with a 4-byte-aligned data pointer."""
     m, k = x.shape
     n = w3.out_features
     if m > MAX_ROWS or k != w3.in_features:
