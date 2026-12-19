@@ -218,13 +218,13 @@ def test_k2_conv1d_rowmajor_edges_and_16k():
     assert _cos(qo16, r16) > 0.9999 and torch.equal(cs_rm[1], x16[-3:].T) and torch.equal(cs_rm[0], cs0[0])
 
 
-@pytest.mark.parametrize("seq_lens,gdn_prefill", [([15, 16, 17], "auto"), ([17, 64, 95, 130], "auto"), ([2456], "auto"), ([2456], "triton")])
-def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens, gdn_prefill):
+@pytest.mark.parametrize("seq_lens", [[15, 16, 17], [17, 64, 95, 130], [2456]])
+def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens):
     from hibana.kernels.gdp_prefill import BT as GDP_BT, gdp_prefill
 
     torch.manual_seed(501 + sum(seq_lens))
     dev, H, HV, K, V, U = "cuda", 8, 24, 128, 64, 3
-    T = sum(seq_lens)
+    T, bt, chunked = sum(seq_lens), int(GDP_BT), len(seq_lens) == 4
     cu = torch.tensor([0] + [sum(seq_lens[: i + 1]) for i in range(len(seq_lens))], device=dev, dtype=torch.int32)
     qkv = torch.randn(T, H * K + H * U * K + HV * U * V + 64, device=dev, dtype=torch.bfloat16) * 0.25
     q, k, v = qkv[:, : H * K].view(T, H, K), qkv[:, H * K : H * K + H * U * K].view(T, H, U, K), qkv[:, H * K + H * U * K : H * K + H * U * K + HV * U * V].view(T, HV, U, V)
@@ -234,30 +234,30 @@ def test_k4_gdp_prefill_bt16_gqa_and_stable_numerics(seq_lens, gdn_prefill):
     beta = torch.sigmoid(torch.randn(T, HV, U, device=dev, dtype=torch.float32)) * 0.3
     pool_init = torch.randn(len(seq_lens) + 1, HV, V, K, device=dev, dtype=torch.float32) * 0.05
     slots = torch.arange(len(seq_lens), device=dev, dtype=torch.int32)
-    if len(seq_lens) == 4:
+    if chunked:
         slots[-1] = -1
     hi = torch.ones(len(seq_lens), device=dev, dtype=torch.bool)
     hi[0] = False
-    pool_ho, pool_ref = pool_init.clone(), pool_init.clone()
+    pool_ho = pool_init.clone()
 
-    with engine_config.using(engine_config.current().replace(gdn_prefill=gdn_prefill, stable_numerics=(T >= 2000))):
-        res_ho = gdp_prefill(q, k, v, g, beta, initial_state=pool_ho, initial_state_indices=slots,
-                             has_initial_state=hi if len(seq_lens) > 1 else None, cu_seqlens=cu if len(seq_lens) > 1 else None,
-                             return_chunk_states=(len(seq_lens) == 4), stable_numerics=(T >= 2000))
-    if len(seq_lens) == 4:
-        out_ho, hc_ho = res_ho
-        assert hc_ho.shape[0] == sum((s + int(GDP_BT) - 1) // int(GDP_BT) for s in seq_lens)
-        with engine_config.using(engine_config.current().replace(gdn_prefill="triton", stable_numerics=True)):
-            out_ref, hc_ref = gdp_prefill(q.contiguous(), k.contiguous(), v.contiguous(), g.contiguous(), beta.contiguous(),
-                                          initial_state=pool_ref, initial_state_indices=slots, has_initial_state=hi, cu_seqlens=cu, return_chunk_states=True)
-        assert _cos(out_ho, out_ref) > 0.9995 and _cos(hc_ho, hc_ref) > 0.9999
+    res = gdp_prefill(q, k, v, g, beta, initial_state=pool_ho, initial_state_indices=slots,
+                      has_initial_state=hi if len(seq_lens) > 1 else None, cu_seqlens=cu if len(seq_lens) > 1 else None,
+                      return_chunk_states=chunked, stable_numerics=(T >= 2000))
+    out, hc = res if chunked else (res, None)
+    ref_hc = []
+    for b in range(len(seq_lens)):
+        s0, s1, live = int(cu[b]), int(cu[b + 1]), int(slots[b]) >= 0
+        rs = pool_init[slots[b]] if live and (len(seq_lens) == 1 or bool(hi[b])) else torch.zeros((HV, V, K), device=dev)
+        ref_out = []
+        for a in range(s0, s1, bt):  # a chunk at a time: the chunk states are the state entering each chunk
+            e = min(a + bt, s1)
+            ref_hc.append(rs)
+            ro, rs = _ref_gdp(q[a:e], k[a:e], v[a:e], g[a:e], beta[a:e], rs)
+            ref_out.append(ro)
+        assert _cos(out[s0:s1], torch.cat(ref_out)) > 0.9995 and (not live or _cos(pool_ho[slots[b]], rs) > 0.9995)
+    if chunked:
+        assert hc.shape[0] == len(ref_hc) and _cos(hc, torch.stack(ref_hc)) > 0.9999
         torch.testing.assert_close(pool_ho[-2:], pool_init[-2:])
-    else:
-        for b in range(len(seq_lens)):
-            s0, s1 = int(cu[b]), int(cu[b + 1])
-            h0 = pool_init[slots[b]] if (len(seq_lens) == 1 or bool(hi[b])) else torch.zeros((HV, V, K), device=dev)
-            ro, rs = _ref_gdp(q[s0:s1], k[s0:s1], v[s0:s1], g[s0:s1], beta[s0:s1], h0)
-            assert _cos(res_ho[s0:s1], ro) > 0.9995 and _cos(pool_ho[slots[b]], rs) > 0.9995
 
 
 @pytest.mark.parametrize("T", [1, 34, 2048, 16384])
