@@ -266,7 +266,8 @@ def test_packing_linears_9_aliasing_zero_uma_and_e2e_parity():
 
 def test_kv_pool_528b_ssd_targets_and_wide_residual_read():
     kv_pool = KvPool(16, torch.device("cuda"), target=NEMOCHONK, padding_rows=4)
-    assert all(kv_pool.k[l].shape == (20, 1, 1, 528) and kv_pool.v[l] is None and kv_pool.page_aux[f"idx.{l}"].shape == (20, 1, 132) for l in kv_pool.layer_ids)
+    NemoChonk.register_pages(SimpleNamespace(target=NEMOCHONK), kv_pool)
+    assert all(kv_pool.k[l].shape == (20, 1, 1, 528) and kv_pool.v[l] is None and kv_pool.page_aux[f"idx.{l}"].shape == (20, 132) for l in kv_pool.layer_ids)
     tier = SsdTier.__new__(SsdTier)
     tier.kv_pool, tier.extra_pages = kv_pool, []
     names = [n for n, _ in tier._kv_targets()]

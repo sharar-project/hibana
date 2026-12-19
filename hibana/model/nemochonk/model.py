@@ -194,8 +194,9 @@ class NemoChonk(nn.Module):
         ])
 
     def register_pages(self, kv_pool) -> None:
-        """Packed FP8 indexer `page_aux` rows are allocated by `KvPool.__init__` via `target.index_row_bytes`."""
-        return None
+        """Per-page rows beyond K/V in the executor's KV pool: each attention layer's packed FP8 index key."""
+        for lid in kv_pool.layer_ids:
+            kv_pool.register_page_aux(f"idx.{lid}", (self.target.index_row_bytes,), torch.uint8)
 
     def register_state(self, state_pool) -> None:
         return None

@@ -73,13 +73,9 @@ class KvPool:
         self.k = {i: torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
         self.v = {i: None if packed else torch.zeros(shape, dtype=dtype, device=device) for i in self.layer_ids}
         # Per-page rows that belong to a token like its K/V and travel with the page
-        # through the prefix cache and the SSD tier (sparse-attention index keys).
+        # through the prefix cache and the SSD tier (Flash-Next's
+        # sparse-attention index keys). Registered by the model before pools are shared.
         self.page_aux: dict[str, torch.Tensor] = {}
-        if self.target.index_row_bytes:
-            for i in self.layer_ids:
-                self.page_aux[f"idx.{i}"] = torch.zeros(
-                    (num_pages + padding_rows, page_size, self.target.index_row_bytes), dtype=torch.uint8, device=device
-                )
         # Simple free list; page 0 is reserved as the dummy page for padded batch rows.
         self._free = list(range(num_pages - 1, 0, -1))
         self._scales = {}

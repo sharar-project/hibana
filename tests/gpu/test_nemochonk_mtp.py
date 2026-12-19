@@ -102,7 +102,7 @@ def test_nemochonk_mtp_head_matches_vllm_reference(prefix_len: int):
     num_pages = prefix_len + 32
     head = NemoChonkMtpHead(w, torch.device("cuda"), model, num_pages=num_pages, padding_rows=4)
     assert head.moe.scales_swizzled is True
-    assert head.kv.k[0].dtype == torch.bfloat16 and head.kv.page_aux["idx.0"].shape == (num_pages + 4, 1, 132)
+    assert head.kv.k[0].dtype == torch.bfloat16 and head.kv.page_aux["idx.0"].shape == (num_pages + 4, 132)
 
     total = prefix_len + 3
     g = torch.Generator(device="cpu").manual_seed(55)
