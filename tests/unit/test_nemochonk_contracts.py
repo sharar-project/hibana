@@ -148,11 +148,11 @@ def test_moe_budget_guarantee_router_guard_and_cpu_fallbacks(monkeypatch):
     seen = []
     monkeypatch.setattr(moe_mod, "mxfp4_moe", lambda lat, *a, **kw: torch.zeros_like(lat))
 
-    def _r_legacy(logits, biases, k, keep, budget, *, routed_scale=3.16, slots=None, steps=1, repeat=False, per_request=0, min_cap=0):
+    def _r_legacy(logits, biases, k, keep, budget, *, routed_scale=3.16, slots=None, steps=1, per_request=0, min_cap=0):
         seen.append((keep, budget, None, logits.dtype))
         return torch.zeros((logits.shape[0], k), dtype=torch.int32), torch.full((logits.shape[0], k), routed_scale / k)
 
-    def _r_strict(logits, biases, k, keep, budget, *, routed_scale=3.16, slots=None, steps=1, repeat=False, per_request=0, min_cap=0, strict=False):
+    def _r_strict(logits, biases, k, keep, budget, *, routed_scale=3.16, slots=None, steps=1, per_request=0, min_cap=0, strict=False):
         seen.append((keep, budget, strict, logits.dtype))
         return torch.zeros((logits.shape[0], k), dtype=torch.int32), torch.full((logits.shape[0], k), routed_scale / k)
 

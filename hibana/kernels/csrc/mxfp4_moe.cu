@@ -1210,7 +1210,7 @@ __global__ void __launch_bounds__(256) budget_route_rank_kernel(
   }
 }
 
-template <typename scalar_t, typename bias_t, int kN, bool kStrict, bool kRepeat>
+template <typename scalar_t, typename bias_t, int kN, bool kStrict>
 __global__ void __launch_bounds__(256) budget_route_select_pick_kernel(
     const scalar_t* __restrict__ logits,
     const bias_t* __restrict__ bias,
@@ -1368,7 +1368,6 @@ __global__ void __launch_bounds__(256) budget_route_select_pick_kernel(
       w_out[r * K + slot] = (total > 0.0f) ? (csc / total * routed_scale) : 0.0f;
     }
 
-    int fb_id = E;
     if constexpr (kStrict) {
       if (real && used == 0) {
         float my_best = -INFINITY;
@@ -1399,50 +1398,14 @@ __global__ void __launch_bounds__(256) budget_route_select_pick_kernel(
             ids_out[r * K] = my_idx;
             w_out[r * K] = routed_scale;
           }
-          fb_id = my_idx;
           used = 1;
         }
       }
     }
 
     if (lane >= used && lane < K) {
-      if constexpr (kRepeat) {
-        const int first_id = real ? d_cand_id[r * kBudgetCand] : d_cand_id[0];
-        const int target_hole = lane - used;
-        int found_spare = 0;
-        int fill_id = first_id;
-        const int nw = (E + 31) >> 5;
-        bool done = false;
-        for (int widx = 0; widx < nw && !done; ++widx) {
-          uint32_t word = s_sel[widx];
-          while (word != 0u) {
-            const int bit = __ffs(static_cast<int>(word)) - 1;
-            word &= (word - 1u);
-            const int mem = widx * 32 + bit;
-            if (mem >= E) break;
-            bool is_dup = (mem == fb_id);
-            for (int c = 0; c < kBudgetCand && !is_dup; ++c) {
-              const bool c_chosen = ((pmask >> c) & 1u) != 0u && (__popc(pmask & ((1u << c) - 1u)) < K);
-              if (c_chosen && d_cand_id[r * kBudgetCand + c] == mem) {
-                is_dup = true;
-              }
-            }
-            if (!is_dup) {
-              if (found_spare == target_hole) {
-                fill_id = mem;
-                done = true;
-                break;
-              }
-              ++found_spare;
-            }
-          }
-        }
-        ids_out[r * K + lane] = fill_id;
-        w_out[r * K + lane] = 0.0f;
-      } else {
-        ids_out[r * K + lane] = E;
-        w_out[r * K + lane] = 0.0f;
-      }
+      ids_out[r * K + lane] = E;
+      w_out[r * K + lane] = 0.0f;
     }
   }
 }
@@ -1651,7 +1614,6 @@ void sigmoid_score_route_budget_cuda(
     int64_t budget,
     double routed_scale,
     int64_t steps,
-    bool repeat,
     int64_t per_request,
     int64_t min_cap,
     bool strict) {
@@ -1676,7 +1638,7 @@ void sigmoid_score_route_budget_cuda(
   uint32_t* d_top1 = reinterpret_cast<uint32_t*>(ws_ptr + 20736);
   uint8_t* d_real = ws_ptr + 20992;
 
-  auto dispatch_cfg = [&](auto l_dummy, auto b_dummy, auto n_c, auto strict_c, auto repeat_c) {
+  auto dispatch_cfg = [&](auto l_dummy, auto b_dummy, auto n_c, auto strict_c) {
     using scalar_t = decltype(l_dummy);
     using bias_t = decltype(b_dummy);
     constexpr int kN = decltype(n_c)::value;
@@ -1685,8 +1647,7 @@ void sigmoid_score_route_budget_cuda(
         reinterpret_cast<const scalar_t*>(logits.data_ptr()),
         bias_ptr, slots_ptr, d_cand_id, d_cand_sc, d_core, d_top1, d_real,
         E, stride_l, static_cast<int>(keep), static_cast<int>(steps), has_bias, has_slots);
-    budget_route_select_pick_kernel<
-        scalar_t, bias_t, kN, decltype(strict_c)::value, decltype(repeat_c)::value>
+    budget_route_select_pick_kernel<scalar_t, bias_t, kN, decltype(strict_c)::value>
         <<<1, 256, 0, stream>>>(
             reinterpret_cast<const scalar_t*>(logits.data_ptr()),
             bias_ptr, slots_ptr, d_cand_id, d_cand_sc, d_core, d_top1, d_real,
@@ -1697,13 +1658,8 @@ void sigmoid_score_route_budget_cuda(
   };
 
   auto dispatch_flags = [&](auto l_dummy, auto b_dummy, auto n_c) {
-    if (strict) {
-      if (repeat) dispatch_cfg(l_dummy, b_dummy, n_c, std::true_type{}, std::true_type{});
-      else dispatch_cfg(l_dummy, b_dummy, n_c, std::true_type{}, std::false_type{});
-    } else {
-      if (repeat) dispatch_cfg(l_dummy, b_dummy, n_c, std::false_type{}, std::true_type{});
-      else dispatch_cfg(l_dummy, b_dummy, n_c, std::false_type{}, std::false_type{});
-    }
+    if (strict) dispatch_cfg(l_dummy, b_dummy, n_c, std::true_type{});
+    else dispatch_cfg(l_dummy, b_dummy, n_c, std::false_type{});
   };
 
   auto dispatch_n = [&](auto l_dummy, auto b_dummy) {

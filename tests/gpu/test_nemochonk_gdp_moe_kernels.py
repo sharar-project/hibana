@@ -334,38 +334,56 @@ def test_k10_route_budget_strict_skew_and_negative_underflow(batch, steps, keep,
     bias, slots = torch.randn((e,), dtype=torch.float32, device=dev) * 0.05, torch.arange(1, batch + 1, dtype=torch.int32, device=dev)
     if batch >= 4:
         slots[-1] = 0
-    ids, wts = sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, repeat=False, per_request=per_req, min_cap=16, strict=True)
+    ids, wts = sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, per_request=per_req, min_cap=16, strict=True)
     live = torch.repeat_interleave(slots != 0, steps)
     assert len(set(ids[live].reshape(-1).tolist()) - {e}) <= budget
     for row in range(r):
         assert (torch.all(ids[row] == e) and torch.all(wts[row] == 0.0)) if not live[row] else (abs(wts[row].sum().item() - 3.16) < 1e-3)
     if batch == 1:
-        ids_n, wts_n = sigmoid_score_route_budget(torch.full((8, e), -50.0, dtype=torch.bfloat16, device=dev), torch.zeros((e,), device=dev), k, 2, 16, routed_scale=3.16, repeat=True, strict=True)
+        ids_n, wts_n = sigmoid_score_route_budget(torch.full((8, e), -50.0, dtype=torch.bfloat16, device=dev), torch.zeros((e,), device=dev), k, 2, 16, routed_scale=3.16, strict=True)
         assert len(set(ids_n.reshape(-1).tolist()) - {e}) <= 16 and torch.isfinite(wts_n).all()
 
 
-@pytest.mark.parametrize("strict", [False, True])
-@pytest.mark.parametrize("repeat", [False, True])
-def test_budget_fused_cuda_vs_triton_parity_and_graph(strict, repeat):
-    from hibana.kernels.mxfp4_moe import _ROUTE_CANDIDATES, _budget_score_sum_kernel, _budget_select_set_kernel, _route_score_pick_kernel, _route_score_rank_kernel
-    import triton
-
+@pytest.mark.parametrize("strict,budget", [(False, 48), (True, 48), (True, 24), (True, 12)])
+def test_budget_route_matches_torch_reference_and_graph(strict, budget):
+    """The budget kernels against the rule in torch. Within the cap the call's set is every real row's top `keep`,
+    filled by summed score; past it, strict keeps every top-1 and fills from the top-`keep` (24), or keeps the
+    top-1s with the largest summed score (12), where a row left without an expert takes its best in the set."""
     dev = torch.device("cuda")
-    torch.manual_seed(1600 + int(strict) * 10 + int(repeat))
-    r, e, k, keep, budget, steps = 24, 512, 10, 2, 48, 6
-    logits, bias, slots = torch.randn((r, e), dtype=torch.bfloat16, device=dev) * 1.5, torch.randn((e,), dtype=torch.float32, device=dev) * 0.25, torch.tensor([1, 1, 1, 0], dtype=torch.int32, device=dev)
-    block, cp = triton.next_power_of_2(e), triton.next_power_of_2(_ROUTE_CANDIDATES)
-    nw, rb = block // 32, min(64, max(16, triton.next_power_of_2(r)))
-    ref_ids, ref_w = torch.empty((r, k), dtype=torch.int32, device=dev), torch.empty((r, k), dtype=torch.float32, device=dev)
-    cand, sc = torch.empty((r, cp), dtype=torch.int32, device=dev), torch.empty((r, cp), dtype=torch.float32, device=dev)
-    bits, top1_bits, dense, score, chosen = torch.empty((r, nw), dtype=torch.int32, device=dev), torch.empty((r, nw), dtype=torch.int32, device=dev), torch.empty((r, block), dtype=torch.float32, device=dev), torch.empty((block,), dtype=torch.float32, device=dev), torch.empty((nw,), dtype=torch.int32, device=dev)
-    common = dict(C=_ROUTE_CANDIDATES, CP=cp, STEPS=steps, HAS_SLOTS=True)
-    _route_score_rank_kernel[(r,)](logits, bias, slots, cand, sc, bits, top1_bits, dense, logits.stride(0), E=e, BLOCK=block, KEEP=keep, HAS_BIAS=True, K=k, num_warps=4, **common)
-    _budget_score_sum_kernel[(block // 32,)](dense, score, r, BLOCK=block, EB=32, RB=16, num_warps=1)
-    _budget_select_set_kernel[(nw,)](score, bits, top1_bits, slots, chosen, r, budget, 16, 16, E=e, BLOCK=block, NW=nw, RB=rb, STEPS=steps, HAS_SLOTS=True, STRICT=strict, num_warps=4)
-    _route_score_pick_kernel[(triton.cdiv(r, rb),)](logits, bias, slots, cand, sc, chosen, ref_ids, ref_w, r, logits.stride(0), SCALE=3.16, E=e, BLOCK=block, K=k, NW=nw, RB=rb, KP=16, NONE=e, HAS_BIAS=True, REPEAT=repeat, STRICT=strict, num_warps=4, **common)
-    ids, w = sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, repeat=repeat, per_request=16, min_cap=16, strict=strict)
-    g_ids, g_w = _cg(lambda: sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, repeat=repeat, per_request=16, min_cap=16, strict=strict))
+    torch.manual_seed(1600 + int(strict) * 10 + budget)
+    r, e, k, keep, steps, cand = 24, 512, 10, 2, 6, 20
+    logits, bias, slots = torch.randn((r, e), dtype=torch.bfloat16, device=dev) * 1.5, torch.randn((e,), dtype=torch.float32, device=dev) * 0.02, torch.tensor([1, 1, 1, 0], dtype=torch.int32, device=dev)
+    real = torch.repeat_interleave(slots != 0, steps)
+    sc = 1.0 / (1.0 + torch.exp(-logits.float()))
+    order = torch.sort(sc + bias, dim=-1, descending=True, stable=True).indices[:, :cand]  # the lower id wins a tie
+    csc = sc.gather(1, order)
+
+    def union(n):
+        return torch.zeros(e, dtype=torch.bool, device=dev).index_fill_(0, order[real, :n].reshape(-1), True)
+
+    core, top1 = union(keep), union(1)
+    score = torch.zeros(e, device=dev).index_add_(0, order[real, :k].reshape(-1), csc[real, :k].reshape(-1))
+    cap = min(budget, max(16, 16 * int((slots != 0).sum())))
+    if not strict or int(core.sum()) <= cap:
+        forced, elig, need = core, ~core & (score > 0), cap - int(core.sum())
+    elif int(top1.sum()) <= cap:
+        forced, elig, need = top1, core & ~top1, cap - int(top1.sum())
+    else:
+        forced, elig, need = torch.zeros_like(core), top1, cap
+    assert (int(core.sum()) > cap, int(top1.sum()) > cap) == (budget < 48, budget < 24)
+    ranked = torch.sort(torch.where(elig, score, -1.0), descending=True, stable=True).indices[: max(need, 0)]
+    chosen = forced.index_fill(0, ranked[elig[ranked]], True)
+    ref_ids, ref_w = torch.full((r, k), e, dtype=torch.int32, device=dev), torch.zeros((r, k), device=dev)
+    for row in torch.nonzero(real).flatten().tolist():
+        pull = chosen[order[row]]
+        n = min(int(pull.sum()), k)
+        ref_ids[row, :n], ref_w[row, :n] = order[row][pull][:k], csc[row][pull][:k] / csc[row][pull][:k].sum() * 3.16
+        if strict and n == 0:
+            ref_ids[row, 0], ref_w[row, 0] = torch.where(chosen, sc[row] + bias, -torch.inf).argmax(), 3.16
+
+    call = lambda: sigmoid_score_route_budget(logits, bias, k, keep, budget, routed_scale=3.16, slots=slots, steps=steps, per_request=16, min_cap=16, strict=strict)
+    ids, w = call()
+    g_ids, g_w = _cg(call)
     assert torch.equal(ids, ref_ids) and torch.allclose(w, ref_w, atol=1e-5, rtol=1e-5) and torch.equal(g_ids, ids) and torch.equal(g_w, w)
 
 

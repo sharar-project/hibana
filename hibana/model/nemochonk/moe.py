@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import nf12, w3, w3_moe
-from hibana.kernels.mxfp4_moe import mxfp4_moe, sigmoid_score_route, sigmoid_score_route_budget
+from hibana.kernels.mxfp4_moe import BUDGET_MAX_ROWS, mxfp4_moe, sigmoid_score_route, sigmoid_score_route_budget
 from hibana.kernels.mxfp4_moe import swizzle_scales_inplace as _swizzle_inplace
 from hibana.kernels.mxfp8 import Mxfp8Linear, clamped_relu2, clamped_relu2_mxfp8, dense_clamped_relu2_ffn, quantize_mxfp8
 from hibana.model.nemochonk.config import (
@@ -207,13 +207,14 @@ class NemoChonkShortcutMoe(nn.Module):
         if ctx is not None and ctx.mode in ("decode", "verify"):
             slots = ctx.slots if ctx.mode == "decode" else ctx.seq_slots
             steps = 1 if ctx.mode == "decode" else ctx.verify_steps
-            if self.keep and self.budget:
+            # the budget kernel takes at most BUDGET_MAX_ROWS rows; a larger call keeps each row's own top `keep`
+            if self.keep and self.budget and router_logits.shape[0] <= BUDGET_MAX_ROWS:
                 max_experts = self._cap(router_logits.shape[0], steps)
                 kw = {"strict": True} if _supports_strict(sigmoid_score_route_budget) else {}
                 ids, weights = sigmoid_score_route_budget(
                     router_logits, self.router_biases, self.topk, self.guarantee(router_logits.shape[0], steps),
                     self.budget, routed_scale=self.routed_scale, slots=slots, steps=steps,
-                    repeat=False, per_request=self.per_request, min_cap=self.MIN_CAP, **kw,
+                    per_request=self.per_request, min_cap=self.MIN_CAP, **kw,
                 )
             else:
                 ids, weights = sigmoid_score_route(
