@@ -126,7 +126,7 @@ def _ref_forward_seq(model: NemoChonk, token_ids: torch.Tensor) -> tuple[torch.T
             for ti in range(t):
                 for ki in range(moe.topk):
                     eid = int(tids[ti, ki].item())
-                    eh = ref_clamped_relu2(F.linear(lat_f[ti:ti+1], w1d[eid]), moe.clamp_scale)
+                    eh = ref_clamped_relu2(F.linear(lat_f[ti:ti+1], w1d[eid]).to(torch.bfloat16), moe.clamp_scale)
                     ehf = dequantize_mxfp8_weight(*quantize_mxfp8(eh.contiguous(), swizzled=False), dtype=torch.float32) if t > 16 else eh.float()
                     mo[ti:ti+1] += tw[ti, ki] * F.linear(ehf, w2d[eid])
             ro = F.linear(ref_rms_norm(mo.to(torch.bfloat16), moe.routed_expert_norm, moe.eps).to(torch.bfloat16), moe.routed_expert_up_proj)

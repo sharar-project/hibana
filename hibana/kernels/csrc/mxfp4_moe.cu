@@ -56,6 +56,7 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
 }
 
 __device__ __forceinline__ float clamped_relu2(float x, float clamp_scale, float inv_clamp_scale) {
+  x = __bfloat162float(__float2bfloat16_rn(x));  // the prefill path activates the BF16 output of w1
   const float c = clamp_scale * tanhf(x * inv_clamp_scale);
   const float cb = __bfloat162float(__float2bfloat16_rn(c));
   const float r = cb > 0.0f ? cb : 0.0f;

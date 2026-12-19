@@ -434,8 +434,16 @@ def test_k9_mxfp4_moe_preswizzle_sm121_row0_and_zero_sync_graphs(M, monkeypatch)
         out_pad = _cg(lambda: mxfp4_moe(x, torch.full((M, topk), e, dtype=torch.int32, device=dev), torch.zeros((M, topk), device=dev), w1, s1_swz, w2, s2_swz, scales_swizzled=True))
         assert torch.all(out_pad == 0)
     if M == 1:
-        ref = sum(float(wts[0, j]) * (ref_clamped_relu2(x.float() @ dequant_mxfp4(w1[int(ids[0, j])], s1_lin[int(ids[0, j])]).float().T, 16.0).float() @ dequant_mxfp4(w2[int(ids[0, j])], s2_lin[int(ids[0, j])]).float().T)[0] for j in range(topk))
+        ref = sum(float(wts[0, j]) * (ref_clamped_relu2((x.float() @ dequant_mxfp4(w1[int(ids[0, j])], s1_lin[int(ids[0, j])]).float().T).to(torch.bfloat16), 16.0).float() @ dequant_mxfp4(w2[int(ids[0, j])], s2_lin[int(ids[0, j])]).float().T)[0] for j in range(topk))
         assert _cos(out_lin[0], ref) >= 0.996
+        # w1's output is rounded to BF16 before the activation, as prefill's BF16 GEMM output is: w1 row 0 = [1.5, 0.5],
+        # w2 row 0 = [1], so the output is the activation of 1.5 * 1.34375 + 0.5 * 0.046875 (4.125 without the round)
+        xa = torch.zeros((1, 128), dtype=torch.bfloat16, device=dev)
+        xa[0, :2] = torch.tensor([1.34375, 0.046875])
+        wa, wb, sa = torch.zeros((2, 128, 64), dtype=torch.uint8, device=dev), torch.zeros((2, 128, 64), dtype=torch.uint8, device=dev), torch.full((2, 128, 4), 127, dtype=torch.uint8, device=dev)
+        wa[0, 0, 0], wb[0, 0, 0] = 0x13, 0x02
+        ya = mxfp4_moe(xa, torch.zeros((1, 1), dtype=torch.int32, device=dev), torch.ones((1, 1), device=dev), wa, sa, wb, sa)
+        assert ya[0, 0].item() == ref_clamped_relu2(torch.tensor([2.0390625]).to(torch.bfloat16), 16.0).item() == 4.0625
 
 
 @pytest.mark.parametrize("M", [512, 2048])
