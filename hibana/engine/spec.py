@@ -89,11 +89,8 @@ class SpecDecoder:
         if current().spec_step_cost and proposer.requirements.capabilities.short_drafts:
             # Adaptive depth per request: the depth above is the cap, and every depth below it verifies.
             from hibana.engine.depth import AcceptanceDepth
-            self.depth_policy = AcceptanceDepth(
-                self.depth_policy,
-                current().spec_step_cost,
-                adaptive_batch=current().spec_adaptive_batch or None,
-            )
+            self.depth_policy = AcceptanceDepth(self.depth_policy, current().spec_step_cost,
+                                                adaptive_batch=current().spec_adaptive_batch or None)
             self.verify_depths = self.depth_policy.verify_depths
         if current().spec_policy not in ("fixed", "budget"):
             raise ValueError("HIBANA_SPEC_POLICY must be fixed or budget")
@@ -170,10 +167,6 @@ class SpecDecoder:
         # Pinned staging for the per-round host -> device upload: rows are
         # pending token, its position, state slot; one non-blocking copy.
         self._host_rows = torch.empty((3, n), dtype=torch.int64, pin_memory=self.device.type == "cuda")
-        # Pinned staging for host-accept D2H packet transfer (y [k] | z [s] | acc | flags [k]).
-        self._host_packet = torch.empty((n, 2 * self.k + self.steps + 2), dtype=torch.int64, pin_memory=self.device.type == "cuda")
-        self._accept_event = torch.cuda.Event() if self.device.type == "cuda" else None
-        self._verify_offsets = torch.arange(self.steps, dtype=torch.int64, device=self.device).unsqueeze(0)
         # Per-row relaxed-acceptance thresholds (top-k, logit margin), uploaded only when a request asks for them.
         self._host_relax = torch.empty((2, n), dtype=torch.float32, pin_memory=self.device.type == "cuda")
         self.relaxed_accepts = 0  # emitted tokens accepted by the relaxed rule (not the argmax)
@@ -410,7 +403,7 @@ class SpecDecoder:
         # The verified block starts with the last emitted token, which is the
         # pending token uploaded above.
         tokens_v = torch.cat([toks_t.unsqueeze(1), y], dim=1).reshape(-1)
-        positions = (poss_t.unsqueeze(1) + self._verify_offsets[:, :s_len]).reshape(-1)
+        positions = torch.cat([torch.arange(r.context_len - 1, r.context_len - 1 + s_len, device=d) for r in reqs])
         kv_indptr = [0]
         kv_all = []
         for i, r in enumerate(reqs):
@@ -547,7 +540,7 @@ class SpecDecoder:
                     return  # else a sampled law wider than its candidates: the host path below
             norm = norm_rows.view(b_sz, s_len, -1).clone() if self.proposer.requirements.features.final_norm else None
             layers = {lid: value.view(b_sz, s_len, -1).clone() for lid, value in layers.items()} if layers else None
-            z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len)
+            z = z_flat.view(b_sz, s_len, -1) if batch.sampled else z_flat.view(b_sz, s_len).clone()
             relaxed = None if batch.sampled else self._relaxed_matches(batch.requests, logits, batch.proposal.tokens,
                                                                         self._cells(b_sz, s_len, k))
             self._accept_batch(batch, z, VerifiedFeatures(norm, layers), relaxed=relaxed, logits=logits)
@@ -665,20 +658,6 @@ class SpecDecoder:
                      proposal=batch.proposal if batch.sampled else None, relaxed=relaxed, confidence=batch.proposal.confidence,
                      logits=logits, width=batch.proposal.tokens.shape[1] + 1)
 
-    def _download_packet(self, dev_packet: torch.Tensor) -> list[list[int]]:
-        """Download a per-round acceptance packet `[B, W]` through pinned host staging with one event sync."""
-        rows, cols = dev_packet.shape
-        if (dev_packet.device.type == "cuda" and self._host_packet.shape[0] >= rows
-                and self._host_packet.shape[1] >= cols):
-            view = self._host_packet[:rows, :cols]
-            view.copy_(dev_packet, non_blocking=True)
-            self._accept_event.record()
-            self.waiting()
-            self._accept_event.synchronize()
-            return view.tolist()
-        self.waiting()
-        return dev_packet.tolist()
-
     def _accept(self, reqs, y, z, features: VerifiedFeatures, t0, t1, *, proposal=None, relaxed=None, confidence=None,
                 limits=None, logits=None, width=None, row_map=None) -> None:
         """`logits` hold the verify rows, request i's row j at i * width + j (through `row_map` when packed): the
@@ -694,28 +673,20 @@ class SpecDecoder:
             exact = (y == z[:, :k])
             match = exact if relaxed is None else (exact | relaxed)
             if limits is not None:  # a request's drafts past its own depth were not verified for it
-                limit_t = upload(limits, torch.int64, y.device)
-                k_arange = self._verify_offsets[0, :k]
-                match = match & (k_arange[None, :] < limit_t[:, None])
+                limit_t = torch.tensor(limits, device=y.device)
+                match = match & (torch.arange(k, device=y.device)[None, :] < limit_t[:, None])
             prefix = torch.cumprod(match.int(), dim=1)
             acc_t = prefix.sum(dim=1)
             # Relaxed accepts inside the accepted prefix: drafted tokens the target
             # did not rank first. Downloaded with everything else, one sync.
-            if relaxed is not None:
-                flags_t = prefix.bool() & ~exact
-                dev_packet = torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1)
-            else:
-                dev_packet = torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype)], dim=1)
-            packed = self._download_packet(dev_packet)
+            flags_t = (prefix.bool() & ~exact) if relaxed is not None else torch.zeros_like(exact)
+            self.waiting()
+            packed = torch.cat([y, z, acc_t.unsqueeze(1).to(y.dtype), flags_t.to(y.dtype)], dim=1).tolist()
             y_l = [row[:k] for row in packed]
             z_l = [row[k:2 * k + 1] for row in packed]
             acc = [row[2 * k + 1] for row in packed]
-            if relaxed is not None:
-                flags = [row[2 * k + 2:] for row in packed]  # block offsets accepted by the relaxed rule
-                used = [sum(f) for f in flags]
-            else:
-                flags = [[] for _ in reqs]
-                used = [0] * len(reqs)
+            flags = [row[2 * k + 2:] for row in packed]  # block offsets accepted by the relaxed rule
+            used = [sum(f) for f in flags]
         else:
             # Sampled batch: acceptance and the correction/bonus token are
             # computed on the device and downloaded once with the drafts. Point-mass
@@ -732,7 +703,7 @@ class SpecDecoder:
                 # sampled rows carry only their correction at index a (-1 elsewhere); greedy rows every argmax, for traces
                 targets = torch.full((len(reqs), s_len), -1, dtype=y.dtype, device=y.device).scatter_(1, acc_b.view(-1, 1), corr_b.view(-1, 1))
                 if argmax_b is not None:
-                    greedy_rows = upload([r.params.greedy for r in reqs], torch.bool, y.device).view(-1, 1)
+                    greedy_rows = torch.tensor([r.params.greedy for r in reqs], device=y.device).view(-1, 1)
                     targets = torch.where(greedy_rows, argmax_b.to(y.dtype), targets)
                 acc_rows, corr_rows, flag_rows, target_rows = list(acc_b), list(corr_b), list(flags_b.to(torch.int64)), list(targets)
             for i, req in enumerate(reqs if batched is None else ()):
@@ -753,9 +724,8 @@ class SpecDecoder:
                     corr_rows.append(c_t)
                     flag_rows.append(rx_t.to(torch.int64))
                     target_rows.append(torch.full((s_len,), -1, dtype=y.dtype, device=y.device).index_put_((a_t.reshape(1),), c_t.reshape(1)))
-            dev_packet = torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
-                                    torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1)
-            packed = self._download_packet(dev_packet)
+            packed = torch.cat([y, torch.stack(acc_rows).unsqueeze(1).to(y.dtype), torch.stack(corr_rows).unsqueeze(1).to(y.dtype),
+                                torch.stack(target_rows).to(y.dtype), torch.stack(flag_rows).to(y.dtype)], dim=1).tolist()
             y_l = [row[:k] for row in packed]
             acc = [row[k] for row in packed]
             # Sampled rows carry only their correction at index a (-1 elsewhere).
