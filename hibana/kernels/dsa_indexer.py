@@ -176,9 +176,7 @@ def _output_kind(output: str) -> int:
         return 0
     if output == "local":
         return 1
-    if output == "flat":
-        return 2
-    raise ValueError(f"Unsupported output kind {output!r}; expected 'pages', 'local', or 'flat'")
+    raise ValueError(f"Unsupported output kind {output!r}; expected 'pages' or 'local'")
 
 
 def select_topk(
@@ -195,7 +193,6 @@ def select_topk(
     output: str = "pages",
     scores_scratch: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
-    chunk_size: int | None = None,
 ) -> torch.Tensor:
     """Score + causal mask + exact Top-K selection (`int32`, `-1` padded).
 
@@ -203,7 +200,7 @@ def select_topk(
       `scores_scratch` / `out`) are provided: zero host synchronizations.
     - Variable-length prefill automatically chunks over query rows so scratch
       memory remains bounded regardless of batch/sequence length.
-    - When `max_len <= topk`, skips scoring and emits all causal indices directly.
+    - A row with `topk` causal keys or fewer gets all of them in order.
     """
     kind = _output_kind(output)
     rows = q_fp8.shape[0]
@@ -218,20 +215,11 @@ def select_topk(
         max_len = int(kv_indices.shape[0])
 
     mod = _module()
-    if max_len <= topk:
-        mod.emit_causal(kv_indices, kv_indptr, row_seq, positions, out, topk, kind)
-        return out
-
     if scores_scratch is not None:
         assert scores_scratch.ndim == 2 and scores_scratch.shape[1] >= max_len
         step = min(rows, scores_scratch.shape[0])
     else:
-        if chunk_size is None:
-            # Cap scratch at 64 MiB (16M float32) so chunk_size=1024 at L=16384 (~68 ms 8L) stays bounded.
-            target_floats = 16 << 20
-            step = max(1, min(rows, target_floats // max(max_len, 1)))
-        else:
-            step = max(1, min(rows, chunk_size))
+        step = max(1, min(rows, (16 << 20) // max(max_len, 1)))  # at most 64 MiB of float32 scores a chunk
         scores_scratch = torch.empty((step, max_len), dtype=torch.float32, device=q_fp8.device)
 
     for r0 in range(0, rows, step):

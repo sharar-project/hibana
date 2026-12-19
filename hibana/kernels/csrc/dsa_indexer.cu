@@ -669,9 +669,7 @@ __device__ __forceinline__ void compute_causal_bounds(
 
 __device__ __forceinline__ int32_t map_topk_val(
     uint32_t idx, const int32_t* __restrict__ kv_indices, int64_t base, int output_kind) {
-  return (output_kind == 0) ? kv_indices[base + idx]
-       : (output_kind == 1) ? static_cast<int32_t>(idx)
-                            : static_cast<int32_t>(base + idx);
+  return (output_kind == 0) ? kv_indices[base + idx] : static_cast<int32_t>(idx);
 }
 
 __device__ __forceinline__ void warp_push_u64(
@@ -854,7 +852,7 @@ __device__ __forceinline__ void topk_bitonic_sort_and_store(
   }
 }
 
-// output_kind: 0=physical pages (kv_indices[base + idx]), 1=local pos (idx), 2=flat (base + idx)
+// output_kind: 0=physical pages (kv_indices[base + idx]), 1=local pos (idx)
 template <typename ROW_T, typename POS_T>
 __global__ __launch_bounds__(TOPK_THREADS) void dsa_topk_2048_kernel(
     const float* __restrict__ scores, int64_t sc_s0, int cols,
@@ -1057,22 +1055,6 @@ __global__ __launch_bounds__(TOPK_THREADS) void dsa_topk_2048_kernel(
   }
   __syncthreads();
   topk_bitonic_sort_and_store(winners, target, topk, kv_indices, base, output_kind, out, out_s0, global_row, t, lane);
-}
-
-// Fast direct causal emission for dense mode (L <= topk) without touching scores.
-template <typename ROW_T, typename POS_T>
-__global__ void dsa_emit_causal_kernel(
-    const int32_t* __restrict__ kv_indices, const int32_t* __restrict__ kv_indptr,
-    const ROW_T* __restrict__ row_seq, const POS_T* __restrict__ positions,
-    int32_t* __restrict__ out, int64_t out_s0, int topk, int output_kind) {
-  const int64_t row = blockIdx.x;
-  int64_t base;
-  int causal_len, unused_rc;
-  compute_causal_bounds(kv_indptr, row_seq, positions, row, topk, base, causal_len, unused_rc);
-  const int target = min(causal_len, topk);
-  for (int i = threadIdx.x; i < topk; i += blockDim.x) {
-    out[row * out_s0 + i] = (i < target) ? map_topk_val(static_cast<uint32_t>(i), kv_indices, base, output_kind) : -1;
-  }
 }
 
 // Build contiguous-sequence tiles of up to MMA_BM=64 rows on GPU (zero host sync).
@@ -1326,25 +1308,6 @@ void topk_2048(
         kv_indices.data_ptr<int32_t>(), kv_indptr.data_ptr<int32_t>(),
         row_seq.data_ptr<ROW_T>(), positions.data_ptr<POS_T>(),
         out.data_ptr<int32_t>(), out.stride(0), row_offset, static_cast<int>(topk), static_cast<int>(output_kind));
-  });
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-void emit_causal(
-    torch::Tensor kv_indices, torch::Tensor kv_indptr,
-    torch::Tensor row_seq, torch::Tensor positions, torch::Tensor out,
-    int64_t topk, int64_t output_kind) {
-  const int64_t T = row_seq.size(0);
-  if (T == 0) return;
-  const c10::cuda::CUDAGuard guard(out.device());
-  auto stream = c10::cuda::getCurrentCUDAStream(out.device().index());
-  dispatch_row_pos(row_seq, positions, [&](auto row_dummy, auto pos_dummy) {
-    using ROW_T = decltype(row_dummy);
-    using POS_T = decltype(pos_dummy);
-    dsa_emit_causal_kernel<ROW_T, POS_T><<<static_cast<unsigned int>(T), 256, 0, stream>>>(
-        kv_indices.data_ptr<int32_t>(), kv_indptr.data_ptr<int32_t>(),
-        row_seq.data_ptr<ROW_T>(), positions.data_ptr<POS_T>(),
-        out.data_ptr<int32_t>(), out.stride(0), static_cast<int>(topk), static_cast<int>(output_kind));
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1610,5 +1573,4 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("score_mqa_mma", &score_mqa_mma);
   m.def("topk_2048", &topk_2048);
   m.def("topk_2048_split", &topk_2048_split);
-  m.def("emit_causal", &emit_causal);
 }
