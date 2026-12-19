@@ -243,7 +243,7 @@ def test_fp32_relaxed_rank_accept_soft_and_mtp_sample():
 
 def test_draft_graphs_dense_selecting_switch_packed_and_feedback_isolation():
     target = make_small_target(max_context=2300)
-    head = NemoChonkMtpHead(make_mtp_weights(target, seed=141), torch.device("cuda"), _make_fake_model(target, seed=142), num_pages=2300, padding_rows=8)
+    head = NemoChonkMtpHead(make_mtp_weights(target, seed=141), torch.device("cuda"), _make_fake_model(target, seed=142), num_pages=2300, padding_rows=32)
     assert head.moe.scales_swizzled is True
     proposer = MtpProposer(head, SimpleNamespace(device=torch.device("cuda"), max_batch=8, max_context=2280, kv_pool=SimpleNamespace(free_count=2300)), k=3)
     graphs = DraftGraphs(proposer)
