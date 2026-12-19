@@ -55,8 +55,8 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         if cfg.inkling_trunk == "nf12":
             loaders.append(nf12._module)
     if target.family == "nemochonk":
-        from hibana.kernels import conv1d, dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa, wide_residual
-        loaders += [gdp._module, conv1d._rowmajor_module, mxfp4_moe._module, mxfp8._small_module,
+        from hibana.kernels import dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa, wide_residual
+        loaders += [gdp._module, gdp._conv_module, mxfp4_moe._module, mxfp8._small_module,
                     sparse_mqa._module, dsa_indexer._module, wide_residual._module]
         if cfg.nemochonk_trunk == "nf12":
             loaders.append(nf12._module)

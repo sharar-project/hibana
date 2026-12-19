@@ -187,7 +187,7 @@ def test_k3_gdp_decode_verify_and_bit_exact_commit(B, steps):
 
 
 def test_k2_conv1d_rowmajor_edges_and_16k():
-    from hibana.kernels.conv1d import causal_conv1d_fn, causal_conv1d_rowmajor_split
+    from hibana.kernels.gdp import causal_conv1d_rowmajor_split
 
     torch.manual_seed(202)
     dev, dim = "cuda", 512
@@ -201,7 +201,7 @@ def test_k2_conv1d_rowmajor_edges_and_16k():
     assert (qo.data_ptr(), ko.data_ptr(), vo.data_ptr()) == (qp.data_ptr(), kp.data_ptr(), vp.data_ptr())
     assert _cos(torch.cat([qo, ko, vo], dim=-1)[:135], ref_o[:135]) > 0.99999 and torch.equal(cs, ref_s)
 
-    # Unaligned scalar fallback (dim=24) + 16K parity vs Triton
+    # Unaligned scalar fallback (dim=24) + 16K tokens at the served width
     x2, w2, cs2 = torch.randn((135, 27), dtype=torch.bfloat16, device=dev)[:, :24], torch.randn((24, 4), dtype=torch.bfloat16, device=dev), torch.randn((2, 24, 3), dtype=torch.bfloat16, device=dev)
     cu2, hi2 = torch.tensor([0, 5, 135], dtype=torch.int32, device=dev), torch.tensor([True, False], dtype=torch.bool, device=dev)
     r2, rs2 = _ref_varlen_conv1d(x2, w2, cs2, cu2, has_init=hi2)
@@ -211,10 +211,11 @@ def test_k2_conv1d_rowmajor_edges_and_16k():
     t_len, qd16, kd16 = 16384, 3072, 9216
     x16 = torch.randn((t_len, 18528), dtype=torch.bfloat16, device=dev)[:, :16896]
     w16, cs_rm = torch.randn((16896, 4), dtype=torch.bfloat16, device=dev), torch.randn((2, 16896, 3), dtype=torch.bfloat16, device=dev)
-    cs_tr, cu16, sl16, hi16 = cs_rm.clone(), torch.tensor([0, t_len], dtype=torch.int32, device=dev), torch.tensor([1], dtype=torch.int32, device=dev), torch.tensor([True], dtype=torch.bool, device=dev)
+    cs0, cu16, sl16, hi16 = cs_rm.clone(), torch.tensor([0, t_len], dtype=torch.int32, device=dev), torch.tensor([1], dtype=torch.int32, device=dev), torch.tensor([True], dtype=torch.bool, device=dev)
     qo16, _, _ = causal_conv1d_rowmajor_split(x16, w16, cs_rm, cu16, seq_lens_cpu=[t_len], conv_state_indices=sl16, has_initial_state=hi16, activation="silu", q_dim=qd16, k_dim=kd16)
-    tr_pk = causal_conv1d_fn(x16.T, w16, cs_tr, cu16, [t_len], cache_indices=sl16, has_initial_state=hi16, activation="silu", q_dim=qd16, k_dim=kd16).T.reshape(-1)
-    assert _cos(qo16, tr_pk[: t_len * qd16].view(t_len, qd16)) > 0.9999 and torch.equal(cs_rm, cs_tr)
+    # the conv is per channel: the q columns bound the reference's memory; the state is the last three inputs
+    r16, _ = _ref_varlen_conv1d(x16[:, :qd16], w16[:qd16], cs0[:, :qd16], cu16, slots=sl16, has_init=hi16)
+    assert _cos(qo16, r16) > 0.9999 and torch.equal(cs_rm[1], x16[-3:].T) and torch.equal(cs_rm[0], cs0[0])
 
 
 @pytest.mark.parametrize("seq_lens,gdn_prefill", [([15, 16, 17], "auto"), ([17, 64, 95, 130], "auto"), ([2456], "auto"), ([2456], "triton")])

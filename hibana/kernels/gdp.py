@@ -1,7 +1,8 @@
 """Native GB10 kernels for NemoChonk Gated Delta Product (GDP, num_householder=3).
 
 Provides:
-- K2: `gdp_decode_prep` — fused causal conv1d (k=4, SiLU) + w_decay_beta GEMV for decode/verify
+- K2: `gdp_decode_prep` — fused causal conv1d (k=4, SiLU) + w_decay_beta GEMV for decode/verify;
+  `causal_conv1d_rowmajor_split` — the prefill conv over row-major rows, split into q | k | v
 - K3: `gdp_decode`, `gdp_verify`, `gdp_commit`, and `AcceptedState` (bit-exact verify->commit replay)
 - K5: `rms_norm_gated` — grouped RMSNormGated (group_size=64, norm_before_gate=False, SiLU)
 """
@@ -15,6 +16,7 @@ import torch
 from hibana.kernels.builds import load_cuda_extension
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "gdp.cu"
+_CONV_SRC = Path(__file__).resolve().parent / "csrc" / "gdp_conv1d.cu"
 
 
 def _as_i32(t: torch.Tensor) -> torch.Tensor:
@@ -24,6 +26,112 @@ def _as_i32(t: torch.Tensor) -> torch.Tensor:
 @functools.cache
 def _module():
     return load_cuda_extension("hibana_gdp", _SRC)
+
+
+@functools.cache
+def _conv_module():
+    return load_cuda_extension("hibana_gdp_conv1d", _CONV_SRC)
+
+
+def causal_conv1d_rowmajor_split(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    conv_states: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    seq_lens_cpu: tuple[int, ...] | list[int] | None = None,
+    conv_state_indices: torch.Tensor | None = None,
+    cache_indices: torch.Tensor | None = None,
+    has_initial_state: torch.Tensor | None = None,
+    activation: str | None = "silu",
+    pad_slot_id: int | None = -1,
+    q_dim: int = 0,
+    k_dim: int = 0,
+    v_dim: int = 0,
+    q_out: torch.Tensor | None = None,
+    k_out: torch.Tensor | None = None,
+    v_out: torch.Tensor | None = None,
+    conv_out: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Row-major fused width-4 causal conv1d + optional SiLU + optional Q/K/V split.
+
+    Operates directly on row-major BF16 ``x [T, D]`` (``stride(-1) == 1``, arbitrary
+    ``stride(0)``) without transposing, reading/updating ``conv_states [slots, D, >=3]``
+    in place, and writing directly into contiguous ``(q_out, k_out, v_out)`` or
+    ``conv_out [T, D]``.
+    """
+    if activation not in (None, "silu", "swish"):
+        raise ValueError(f"unsupported activation {activation!r}")
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.stride(-1) != 1:
+        raise ValueError(f"x must be [T, D] BF16 with stride(-1)==1, got {x.shape}, {x.dtype}, {x.stride()}")
+    t_total, dim = x.shape
+    if weight.shape != (dim, 4):
+        raise ValueError(f"weight must have shape ({dim}, 4), got {tuple(weight.shape)}")
+
+    slot_indices = conv_state_indices if conv_state_indices is not None else cache_indices
+    if slot_indices is not None and (slot_indices.dtype != torch.int32 or not slot_indices.is_contiguous()):
+        slot_indices = slot_indices.to(torch.int32).contiguous()
+    cu = cu_seqlens if (cu_seqlens.dtype == torch.int32 and cu_seqlens.is_contiguous()) else cu_seqlens.to(torch.int32).contiguous()
+    init = (
+        has_initial_state.contiguous()
+        if (has_initial_state is not None and not has_initial_state.is_contiguous())
+        else has_initial_state
+    )
+
+    has_split_tensors = (q_out is not None) or (k_out is not None) or (v_out is not None)
+    split_mode = has_split_tensors or (q_dim > 0) or (k_dim > 0)
+    if split_mode:
+        if has_split_tensors:
+            if q_out is None or k_out is None or v_out is None:
+                raise ValueError("q_out, k_out, and v_out must all be provided together")
+            q_d = q_dim if q_dim > 0 else q_out.shape[1]
+            k_d = k_dim if k_dim > 0 else k_out.shape[1]
+            v_d = v_dim if v_dim > 0 else v_out.shape[1]
+        else:
+            q_d = q_dim
+            k_d = k_dim
+            v_d = v_dim if v_dim > 0 else (dim - q_d - k_d)
+            q_out = torch.empty((t_total, q_d), dtype=x.dtype, device=x.device)
+            k_out = torch.empty((t_total, k_d), dtype=x.dtype, device=x.device)
+            v_out = torch.empty((t_total, v_d), dtype=x.dtype, device=x.device)
+        if q_d <= 0 or k_d <= 0 or v_d <= 0 or (q_d + k_d + v_d != dim):
+            raise ValueError(f"invalid split dims ({q_d}, {k_d}, {v_d}) for D={dim}")
+        if t_total == 0:
+            return q_out, k_out, v_out
+    else:
+        q_d = k_d = v_d = 0
+        if conv_out is None:
+            conv_out = torch.empty((t_total, dim), dtype=x.dtype, device=x.device)
+        if t_total == 0:
+            return conv_out
+
+    if seq_lens_cpu:
+        max_seqlen_hint = max(seq_lens_cpu)
+        total_chunks_hint = sum((s + 127) // 128 for s in seq_lens_cpu if s > 0)
+    else:
+        max_seqlen_hint = t_total
+        total_chunks_hint = 0
+
+    _conv_module().causal_conv1d_rowmajor_split(
+        x,
+        weight,
+        conv_states,
+        cu,
+        slot_indices,
+        init,
+        q_out,
+        k_out,
+        v_out,
+        conv_out,
+        q_d,
+        k_d,
+        v_d,
+        activation in ("silu", "swish"),
+        -1 if pad_slot_id is None else int(pad_slot_id),
+        pad_slot_id is not None,
+        int(max_seqlen_hint),
+        int(total_chunks_hint),
+    )
+    return (q_out, k_out, v_out) if split_mode else conv_out
 
 
 def gdp_decode_prep(

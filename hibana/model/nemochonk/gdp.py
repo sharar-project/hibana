@@ -11,8 +11,7 @@ import torch.nn.functional as F
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import nf12, w3
-from hibana.kernels.conv1d import causal_conv1d_fn, causal_conv1d_rowmajor_split
-from hibana.kernels.gdp import gdp_decode, gdp_decode_prep, gdp_verify, rms_norm_gated
+from hibana.kernels.gdp import causal_conv1d_rowmajor_split, gdp_decode, gdp_decode_prep, gdp_verify, rms_norm_gated
 from hibana.kernels.gdp_prefill import BT as GDP_BT, gdp_g_beta_fused, gdp_prefill
 from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
@@ -213,25 +212,16 @@ class NemoChonkGdp(nn.Module):
         for slot, end, _ in plan.checkpoints:
             conv_states[slot] = mixed_qkv[end - conv_state_len : end].transpose(0, 1)
 
-        if self.conv_kernel_size == 4 and mixed_qkv.is_cuda and mixed_qkv.dtype == torch.bfloat16 and mixed_qkv.stride(-1) == 1:
-            q_flat, k_flat, v_flat = causal_conv1d_rowmajor_split(
-                mixed_qkv, self.conv_weight, conv_states=conv_states, cu_seqlens=plan.query_start_loc,
-                seq_lens_cpu=plan.seq_lens, cache_indices=plan.cache_indices, has_initial_state=plan.has_initial_state,
-                activation="silu", q_dim=self.q_dim, k_dim=self.k_dim, v_dim=self.v_dim,
-            )
-            q = q_flat.view(t, self.num_k_heads, self.head_k_dim)
-            k = k_flat.view(t, self.num_k_heads, self.num_householder, self.head_k_dim)
-            v = v_flat.view(t, self.num_v_heads, self.num_householder, self.head_v_dim)
-        else:
-            packed = causal_conv1d_fn(
-                mixed_qkv.transpose(0, 1), self.conv_weight, conv_states=conv_states,
-                query_start_loc=plan.query_start_loc, seq_lens_cpu=plan.seq_lens, cache_indices=plan.cache_indices,
-                has_initial_state=plan.has_initial_state, activation="silu", key_dim=0, q_dim=self.q_dim, k_dim=self.k_dim,
-            ).transpose(0, 1).reshape(-1)
-            qt, kt = t * self.q_dim, t * self.k_dim
-            q = packed[:qt].view(t, self.num_k_heads, self.head_k_dim)
-            k = packed[qt : qt + kt].view(t, self.num_k_heads, self.num_householder, self.head_k_dim)
-            v = packed[qt + kt :].view(t, self.num_v_heads, self.num_householder, self.head_v_dim)
+        if not (self.conv_kernel_size == 4 and mixed_qkv.is_cuda and mixed_qkv.dtype == torch.bfloat16 and mixed_qkv.stride(-1) == 1):
+            raise ValueError("GDP prefill needs a width-4 conv on CUDA BF16 rows")
+        q_flat, k_flat, v_flat = causal_conv1d_rowmajor_split(
+            mixed_qkv, self.conv_weight, conv_states=conv_states, cu_seqlens=plan.query_start_loc,
+            seq_lens_cpu=plan.seq_lens, cache_indices=plan.cache_indices, has_initial_state=plan.has_initial_state,
+            activation="silu", q_dim=self.q_dim, k_dim=self.k_dim, v_dim=self.v_dim,
+        )
+        q = q_flat.view(t, self.num_k_heads, self.head_k_dim)
+        k = k_flat.view(t, self.num_k_heads, self.num_householder, self.head_k_dim)
+        v = v_flat.view(t, self.num_v_heads, self.num_householder, self.head_v_dim)
 
         cfg = current()
         exact = (cfg.accept_default == "off" and not cfg.accept_soft)
