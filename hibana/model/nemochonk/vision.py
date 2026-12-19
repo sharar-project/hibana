@@ -14,6 +14,9 @@ from hibana.model.nemochonk.wide_residual import rms_norm
 IMAGE_TOKEN, IMAGE_BREAK, IMAGE_END, MARKER = 10, 12, 13, "[IMG]"
 IDENTITY = b"nemochonk pixtral: 14-pixel patches, 2x2 merge, max 1540px, CLIP normalized\n"
 NORM_MEAN, NORM_STD = (0.48145466, 0.4578275, 0.40821073), (0.26862954, 0.26130258, 0.27577711)
+# One encode's device memory beyond its output, on the executor's side stream: 871 MiB at the peak of a largest image
+# (110 x 110 patches), 1,022 MiB with the allocator's blocks (measured on GB10)
+ENCODE_BYTES = 1100 * 2**20
 
 
 def _target_size(width: int, height: int, max_image_size: int, patch_size: int, merge_size: int) -> tuple[int, int]:
@@ -69,7 +72,7 @@ class PixtralVision(nn.Module):
     """Pixtral ViT + spatial patch merger + GELU-tanh language adapter."""
 
     image_token, image_start, image_break, image_end, marker = IMAGE_TOKEN, None, IMAGE_BREAK, IMAGE_END, MARKER
-    mrope, identity, workspace_bytes = False, IDENTITY, 256 * 2**20
+    mrope, identity, workspace_bytes = False, IDENTITY, ENCODE_BYTES
 
     def __init__(self, lm_hidden_size: int, hidden_size: int = 2048, num_layers: int = 30, num_heads: int = 16,
                  intermediate_size: int = 6144, patch_size: int = 14, spatial_merge_size: int = 2,
