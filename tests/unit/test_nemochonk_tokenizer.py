@@ -1,0 +1,340 @@
+"""Tekken v15 tokenizer, Mistral v15 chat template, Detokenizer, MistralParser, xgrammar, and vLLM/mistral_common parity."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import httpx
+import pytest
+
+from hibana.api.detok import Detokenizer
+from hibana.api.parsers.mistral import MistralParser
+from hibana.api.parsers.tools import parse_tool_calls
+from hibana.api.server import _message_boundary, create_app
+from hibana.engine.grammar import GrammarState, Grammars, host_bitmask
+from hibana.model.nemochonk import config as nc_cfg
+from hibana.model.nemochonk.tokenizer import MistralChatTemplate, TekkenTokenizer
+
+_TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+    r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_ORACLE_ENV = os.environ.get("HIBANA_MISTRAL_COMMON_PY")
+_SGLANG_ORACLE_PY = Path(_ORACLE_ENV) if _ORACLE_ENV else None
+_CANONICAL_V15_VECTORS = {
+    "Hello world!": [21424, 7451, 1033],
+    "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)": [
+        2884, 17973, 4444, 4441, 1919, 1309, 1784, 1309, 1453, 1032, 1050,
+        3025, 17973, 4444, 1045, 1049, 1041, 1677, 17973, 4444, 1045, 1050, 1041],
+    "naïve café — 日本語 🚀 €100": [2284, 3648, 1651, 37862, 3206, 72127, 54456, 14809, 1154, 1128, 3706, 2270],
+    "1234567890 123 45": [1049, 16557, 28299, 22756, 1032, 9768, 1032, 2666],
+    "   \n\n  \t  hello  ": [152062, 1256, 18936, 67951, 1256],
+}
+_CANONICAL_CHAT_V15_TOKENS = [
+    1, 17, 5123, 24966, 1046, 18, 5, 1091, 3745, 4999, 1557, 1418, 3980, 1588, 1418, 3980, 1557, 6333, 2061, 1557,
+    1418, 1751, 1095, 45333, 1588, 1418, 8490, 1557, 29130, 1418, 27766, 1557, 6333, 4999, 1557, 1418, 6692, 1588,
+    1418, 58455, 1557, 6333, 27348, 1557, 6333, 4999, 1557, 1418, 3711, 62551, 3500, 11686, 6, 36, 3745, 69242,
+    1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 54892, 1320, 13125, 1063, 4, 34, 60332, 6689, 35,
+    142785, 1046, 9, 1751, 1095, 45333, 32, 3745, 27348, 1557, 1418, 65852, 23665, 2, 7, 3745, 10338, 1557, 1032,
+    1806, 1125, 8, 3, 30839, 4,
+]
+
+
+@pytest.fixture
+def synth_dir(tmp_path) -> Path:
+    d = tmp_path / "tok"
+    by_rank = {r: {"rank": r, "token_str": s, "is_control": r not in (34, 35)} for r, s in (
+        (0, "<unk>"), (1, "<s>"), (2, "</s>"), (3, "[INST]"), (4, "[/INST]"), (5, "[AVAILABLE_TOOLS]"),
+        (6, "[/AVAILABLE_TOOLS]"), (7, "[TOOL_RESULTS]"), (8, "[/TOOL_RESULTS]"), (9, "[TOOL_CALLS]"),
+        (10, "[IMG]"), (11, "<pad>"), (12, "[IMG_BREAK]"), (13, "[IMG_END]"), (17, "[SYSTEM_PROMPT]"),
+        (18, "[/SYSTEM_PROMPT]"), (32, "[ARGS]"), (33, "[CALL_ID]"), (34, "[THINK]"), (35, "[/THINK]"),
+        (36, "[MODEL_SETTINGS]"), (37, "[/MODEL_SETTINGS]"))}
+    specials = [by_rank.get(i, {"rank": i, "token_str": f"<SPECIAL_{i}>", "is_control": True}) for i in range(40)]
+    merges = [b"He", b"ll", b"lo", b"Hel", b"Hell", b"Hello", b" w", b"wo", b"rl", b"wor", b"worl", b"world", b" world",
+              b"ge", b"et", b"get", b"get_", b"we", b"ea", b"th", b"er", b"wea", b"ther", b"weather", b"get_weather",
+              b"ci", b"ty", b"city", b"Pa", b"ri", b"is", b"Paris", b"{\"", b"\":", b"\"city\"", b"\"Paris\""]
+    raw_tokens = [bytes([i]) for i in range(256)] + merges
+    vocab = [{"rank": r, "token_bytes": base64.b64encode(raw).decode("ascii"), "token_str": raw.decode("utf-8", errors="replace")}
+             for r, raw in enumerate(raw_tokens)]
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "tekken.json").write_text(json.dumps({
+        "config": {"pattern": _TEKKEN_PATTERN, "num_vocab_tokens": 40 + len(vocab), "default_vocab_size": 40 + len(vocab),
+                   "default_num_special_tokens": 40, "version": "v15"},
+        "vocab": vocab, "special_tokens": specials,
+        "model_settings_builder": {"reasoning_effort": {"type": "enum", "accepts_none": True, "default": "high", "values": ["low", "high", "max"]}},
+    }), encoding="utf-8")
+    return d
+
+
+@pytest.fixture(scope="module")
+def real_tekken_dir() -> Path:
+    base = Path.home() / ".cache" / "huggingface" / "hub" / nc_cfg.MODEL_CACHE_KEY / "snapshots"
+    if base.is_dir():
+        for cand in [base / nc_cfg.MODEL_REVISION, *sorted(base.iterdir())]:
+            if (cand / "tekken.json").is_file():
+                return cand
+    pytest.skip("NemoChonk tekken.json snapshot not cached locally")
+
+
+@pytest.fixture(scope="module")
+def real_tok(real_tekken_dir: Path) -> TekkenTokenizer:
+    return TekkenTokenizer(real_tekken_dir)
+
+
+def _feed_parser(text: str, step: int, *, tools: bool = True) -> tuple[MistralParser, str, str]:
+    p = MistralParser(tools=tools)
+    rc, cc = zip(*[p.feed(text[i : i + step]) for i in range(0, len(text), step)], p.finish())
+    return p, "".join(rc), "".join(cc)
+
+
+def _query_mistral_common_oracle(tekken_json: Path, plain_texts: list[str], chat: dict) -> dict | None:
+    if _SGLANG_ORACLE_PY is None or not _SGLANG_ORACLE_PY.is_file():
+        return None
+    script = """import json, sys; from pathlib import Path
+from mistral_common.tokens.tokenizers.tekken import Tekkenizer, TokenizerVersion, SpecialTokenPolicy
+from mistral_common.tokens.tokenizers.instruct import InstructTokenizerV15, InstructRequest
+from mistral_common.tokens.tokenizers.model_settings_builder import ModelSettingsBuilder
+from mistral_common.protocol.instruct.messages import SystemMessage, UserMessage, AssistantMessage, ToolMessage, ThinkChunk, TextChunk
+from mistral_common.protocol.instruct.tool_calls import Tool, Function, ToolCall, FunctionCall
+from mistral_common.protocol.instruct.request import ModelSettings
+p = json.loads(sys.stdin.read()); d = json.loads(Path(p["tekken_json"]).read_text("utf-8"))
+msb = ModelSettingsBuilder.model_validate({"reasoning_effort": {"type": "enum", "accepts_none": True, "default": "high", "values": ["none", "high"]}})
+tk = Tekkenizer(d["vocab"], d["special_tokens"], d["config"]["pattern"], d["config"]["default_vocab_size"], d["config"]["default_num_special_tokens"], TokenizerVersion("v15"), model_settings_builder=msb)
+plain = {s: {"ids": (ids := tk.encode(s, bos=False, eos=False)), "decoded_keep": tk.decode(ids, SpecialTokenPolicy.KEEP), "decoded_ignore": tk.decode(ids, SpecialTokenPolicy.IGNORE)} for s in p["plain_texts"]}
+c = p["chat"]
+res = InstructTokenizerV15(tk).encode_instruct(InstructRequest(
+    messages=[SystemMessage(content=c["system"]), UserMessage(content=c["user1"]),
+              AssistantMessage(content=[ThinkChunk(thinking=c["think"]), TextChunk(text=c["asst_text"])],
+                               tool_calls=[ToolCall(id="abc123456", function=FunctionCall(name=c["tool_name"], arguments=c["tool_args"]))]),
+              ToolMessage(tool_call_id="abc123456", name=c["tool_name"], content=c["tool_result"]), UserMessage(content=c["user2"])],
+    available_tools=[Tool(function=Function(name=c["tool_name"], description="", parameters=c["tool_params"]))],
+    settings=ModelSettings(reasoning_effort=c["reasoning_effort"])))
+print(json.dumps({"plain": plain, "chat_tokens": res.tokens, "chat_text": tk.decode(res.tokens, SpecialTokenPolicy.KEEP)}))"""
+    proc = subprocess.run([str(_SGLANG_ORACLE_PY), "-c", script], input=json.dumps({"tekken_json": str(tekken_json), "plain_texts": plain_texts, "chat": chat}),
+                          text=True, capture_output=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        pytest.skip(f"mistral_common oracle unavailable: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
+def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
+    tok = TekkenTokenizer(synth_dir)
+    for text in ("Hello world!", "def f(x): return x + 12345", "naïve café — 日本語 🚀"):
+        ids, off = tok.encode_with_offsets(text)
+        assert ids == tok.encode(text) and tok.decode(ids, skip_special_tokens=False) == text and len(ids) == len(off)
+        assert off[0][0] == 0 and off[-1][1] == len(text) and all(0 <= a <= b <= len(text) for a, b in off)
+    prompt = "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]Hello world![IMG][/INST]"
+    ids, _ = tok.encode_with_offsets(prompt)
+    assert (ids[0], ids[1], ids[-1]) == (1, 17, 4) and 18 in ids and 3 in ids and 10 in ids
+    assert tok.decode(ids, skip_special_tokens=True) == "Be brief.Hello world!"
+    assert 10 not in tok.without_specials({10, None}).encode("literal [IMG] here")
+
+    det_src = "[THINK]naïve café[/THINK]Hello [TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}"
+    det_ids = tok.encode(det_src)
+    d, d_plain = Detokenizer(tok, skip_special=False), Detokenizer(tok, skip_special=True)
+    pieces = [d.update(det_ids[: i + 1]) for i in range(len(det_ids))]
+    for i in range(len(det_ids)): d_plain.update(det_ids[: i + 1])
+    assert "".join(pieces) == d.text == det_src and all("\ufffd" not in p for p in pieces)
+    assert "[THINK]" not in d_plain.text and "naïve café" in d_plain.text
+
+    # With Target.text_tokens, `skip_special=True` keeps MistralParser tags while stripping EOS token ID 2
+    # (never leaking trailing `</s>` into JSON) and preserving literal `<s>old</s>` text encoded as BPE tokens.
+    tok_text = TekkenTokenizer(synth_dir, nc_cfg.TEXT_TOKENS)
+    plain_bpe = tok_text.without_specials({tok_text.bos_token_id, tok_text.eos_token_id})
+    json_ids = tok_text.encode('[THINK]plan[/THINK]{"ok": true}') + [tok_text.eos_token_id]
+    det_json = Detokenizer(tok_text, skip_special=True)
+    # Test both token-by-token and speculative multi-token+EOS finish
+    det_json.update(json_ids[:-2])
+    det_json.update(json_ids)
+    rp_json = MistralParser(in_reasoning=False, tools=False)
+    rp_json.feed(det_json.text)
+    rp_json.finish()
+    assert rp_json.reasoning == "plan" and json.loads(rp_json.content) == {"ok": True} and "</s>" not in rp_json.content
+    html_ids = plain_bpe.encode("<s>old</s> new price") + [tok_text.eos_token_id]
+    det_html = Detokenizer(tok_text, skip_special=True)
+    det_html.update(html_ids)
+    assert det_html.text == "<s>old</s> new price"
+
+    for bad in ("\ud800", "prefix \udfff suffix"):
+        with pytest.raises((UnicodeEncodeError, ValueError)):
+            tok.encode(bad)
+    emoji = "😀🚀🧑‍🔬"
+    eb = [tok.num_special_tokens + tok._ranks[bytes([b])] for b in emoji.encode("utf-8")]
+    de = Detokenizer(tok, skip_special=False)
+    assert "".join(de.update(eb[:i]) for i in range(1, len(eb) + 1)) == emoji
+    bad_b = [tok.num_special_tokens + tok._ranks[bytes([b])] for b in (0xFF, 0xFE, ord("o"), ord("k"))]
+    d_bad, d_mix = Detokenizer(tok, skip_special=False), Detokenizer(tok, skip_special=False)
+    assert "".join(d_bad.update(bad_b[:i]) for i in range(1, len(bad_b) + 1)) == "\ufffd\ufffdok"
+    mix = [eb[0], eb[1], tok.token_to_id("[THINK]"), tok.encode("x")[0]]
+    assert "".join(d_mix.update(mix[:i]) for i in range(1, len(mix) + 1)) == "\ufffd[THINK]x"
+
+    tmpl = MistralChatTemplate(synth_dir, tuple(nc_cfg.TEMPLATE_EFFORTS.items()))
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+    msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": "", "reasoning_content": "Need tool", "tool_calls": [{"id": "abc123456", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+            {"role": "tool", "tool_call_id": "abc123456", "content": '{"temp": 20}'}, {"role": "user", "content": "Thanks"}]
+    head = tmpl.render(msgs[:-1], add_generation_prompt=False, enable_thinking=True, tools=tools, reasoning_effort="high")
+    full = tmpl.render(msgs, add_generation_prompt=True, enable_thinking=True, tools=tools, reasoning_effort="high")
+    assert full.startswith(head) and '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]' in full
+    assert "[THINK]Need tool[/THINK][TOOL_CALLS]get_weather[ARGS]" in full and '[TOOL_RESULTS]{"temp": 20}[/TOOL_RESULTS][INST]Thanks[/INST]' in full
+    b_ids, boundary = _message_boundary(tok, full, head)
+    assert boundary > 0 and tok.decode(b_ids[:boundary], skip_special_tokens=False) == head
+
+
+def test_real_tekken_v15_and_live_mistral_common_parity(real_tekken_dir: Path, real_tok: TekkenTokenizer):
+    assert (real_tok.version, real_tok.vocab_size, real_tok.num_special_tokens, real_tok.bos_token_id, real_tok.eos_token_id) == ("v15", 262_144, 1000, 1, 2)
+    for tok_s, tid in (("[INST]", 3), ("[/INST]", 4), ("[AVAILABLE_TOOLS]", 5), ("[/AVAILABLE_TOOLS]", 6), ("[TOOL_RESULTS]", 7), ("[/TOOL_RESULTS]", 8),
+                       ("[TOOL_CALLS]", 9), ("[IMG]", 10), ("[IMG_BREAK]", 12), ("[IMG_END]", 13), ("[SYSTEM_PROMPT]", 17), ("[/SYSTEM_PROMPT]", 18),
+                       ("[ARGS]", 32), ("[CALL_ID]", 33), ("[THINK]", 34), ("[/THINK]", 35), ("[MODEL_SETTINGS]", 36), ("[/MODEL_SETTINGS]", 37)):
+        assert real_tok.token_to_id(tok_s) == tid
+    for text, exp in _CANONICAL_V15_VECTORS.items():
+        ids, off = real_tok.encode_with_offsets(text)
+        assert ids == exp == real_tok.encode(text) and len(ids) == len(off) and real_tok.decode(ids, skip_special_tokens=False) == text
+
+    tmpl = MistralChatTemplate(real_tekken_dir, tuple(nc_cfg.TEMPLATE_EFFORTS.items()))
+    assert tmpl.chat_format == "mistral" and tmpl.has_model_settings
+    assert tmpl.render([{"role": "user", "content": "hi"}], enable_thinking=False) == '<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]hi[/INST]'
+    for eff in ("low", "high", "max"):
+        assert f'[MODEL_SETTINGS]{{"reasoning_effort": "{eff}"}}[/MODEL_SETTINGS]' in tmpl.render([{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort=eff)
+    assert "[INST][IMG]Describe[/INST]" in tmpl.render([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "Describe"}]}], enable_thinking=False)
+    assert tmpl.render([{"role": "user", "content": "2+2="}, {"role": "assistant", "content": "4"}], add_generation_prompt=False, continue_final_message=True, enable_thinking=False).endswith("4")
+
+    chat = {"system": "Be brief.", "user1": "Weather in Paris?", "think": "Need tool", "asst_text": "Checking.",
+            "tool_name": "get_weather", "tool_args": '{"city": "Paris"}', "tool_result": '{"temp": 20}', "user2": "Thanks",
+            "tool_params": {"type": "object", "properties": {"city": {"type": "string"}}}, "reasoning_effort": "high"}
+    msgs = [{"role": "system", "content": chat["system"]}, {"role": "user", "content": chat["user1"]},
+            {"role": "assistant", "content": chat["asst_text"], "reasoning_content": chat["think"],
+             "tool_calls": [{"id": "abc123456", "type": "function", "function": {"name": chat["tool_name"], "arguments": chat["tool_args"]}}]},
+            {"role": "tool", "tool_call_id": "abc123456", "content": chat["tool_result"]}, {"role": "user", "content": chat["user2"]}]
+    tools = [{"type": "function", "function": {"name": chat["tool_name"], "description": "", "parameters": chat["tool_params"]}}]
+    rendered = tmpl.render(msgs, enable_thinking=True, tools=tools, reasoning_effort="high")
+    assert real_tok.encode(rendered) == _CANONICAL_CHAT_V15_TOKENS
+
+    samples = ["Hello world!", "def fib(n): return n if n < 2 else fib(n-1) + fib(n-2)", "naïve café — 日本語 🚀 €100",
+               "Straße äöü 你好世界 안녕하세요 Привет мир مرحبا بالعالم", "Combining e\u0301 and ZWJ 🧑‍🔬🎉 flag 🇺🇸 and JSON {\"k\": [1, 2, \"\\n\"]}"]
+    if (oracle := _query_mistral_common_oracle(real_tekken_dir / "tekken.json", samples, chat)) is not None:
+        for s in samples:
+            got = real_tok.encode(s)
+            assert got == oracle["plain"][s]["ids"]
+            assert real_tok.decode(got, skip_special_tokens=False) == oracle["plain"][s]["decoded_keep"]
+        assert rendered == oracle["chat_text"] and real_tok.encode(rendered) == oracle["chat_tokens"]
+
+    plain_ids = real_tok.without_specials({9, 32, 34, 35, 10}).encode("literal [THINK] [TOOL_CALLS] [ARGS] [IMG] text")
+    assert all(tid >= real_tok.num_special_tokens for tid in plain_ids)
+    s_src = '[THINK]naïve café — 日本語 🚀[/THINK]Result: €42[TOOL_CALLS]lookup[ARGS]{"q": "東京 🚀"}'
+    s_ids = real_tok.encode(s_src)
+    det = Detokenizer(real_tok, skip_special=False)
+    pieces = [det.update(s_ids[: i + 1]) for i in range(len(s_ids))]
+    assert "".join(pieces) == det.text == s_src and all("\ufffd" not in pc for pc in pieces)
+
+
+@pytest.mark.parametrize("step", [1, 2, 5, 13, 1000])
+def test_mistral_parser_streaming_and_adversarial(step: int):
+    raw = ('[THINK]First [THINK]thought with 日本語 🚀 and €10.[/THINK][/THINK]Answer:\n'
+           '[TOOL_CALLS]run_code[ARGS]{"code": "if (a) { return \\"}\\"; }", "n": 3}'
+           '[TOOL_CALLS]get_city[CALL_ID]987654321[ARGS]{"city": "naïve café"}Done.')
+    p, rc, cc = _feed_parser(raw, step)
+    assert rc == p.reasoning == "First thought with 日本語 🚀 and €10." and cc == p.content
+    assert p.content.endswith("Done.")
+    content, calls = parse_tool_calls(p.content, None)
+    assert content == "Answer:" and len(calls) == 2
+    assert (calls[0]["function"]["name"], json.loads(calls[0]["function"]["arguments"])) == ("run_code", {"code": 'if (a) { return "}"; }', "n": 3})
+    assert (calls[1]["function"]["name"], json.loads(calls[1]["function"]["arguments"])) == ("get_city", {"city": "naïve café"})
+
+    # Literal HTML / prompt-like tags in assistant output must pass through untouched (never truncated as EOS).
+    for literal in ("<s>old</s> new price", "<s>x</s> y", "prefix [INST]literal[/INST] suffix"):
+        pl, rl, cl = _feed_parser(literal, step)
+        assert rl == "" and cl == pl.content == literal
+
+    for sample, name, args in (
+        ('[TOOL_CALLS]echo[ARGS]{"msg": "a [INST] [THINK] </s> b"}', "echo", {"msg": "a [INST] [THINK] </s> b"}),
+        ('[TOOL_CALLS]echo[ARGS]{"msg": "q \\" [TOOL_CALLS][ARGS] \\\\"}', "echo", {"msg": 'q " [TOOL_CALLS][ARGS] \\'}),
+        ('[TOOL_CALLS][{"name": "echo", "arguments": {"msg": "x [/THINK] [CALL_ID] </s> y"}}]', "echo", {"msg": "x [/THINK] [CALL_ID] </s> y"}),
+    ):
+        pm, _, _ = _feed_parser(sample, step)
+        cm, c_m = parse_tool_calls(pm.content, None)
+        assert cm == "" and len(c_m) == 1 and c_m[0]["function"]["name"] == name and json.loads(c_m[0]["function"]["arguments"]) == args
+
+    if step == 5:
+        big = "[TOOL_CALLS]bulk[ARGS]" + json.dumps({"rows": [{"i": i, "s": "abc[123]<tag>"} for i in range(1200)]}) + "tail"
+        pb, _, _ = _feed_parser(big, step)
+        assert pb.content.startswith("<tool_call>\n") and pb.content.endswith("</tool_call>tail")
+        for s_in, tools_on, exp_r, exp_n in (
+            ('[THINK]need tool[TOOL_CALLS]f{"a": 1}', True, "need tool", 1),
+            ('Hi[TOOL_CALLS][{"name": "add", "arguments": {"x": 2}}]', True, "", 1),
+            ('Wait[TOOL_CALLS]f[ARGS]{"city": "Par', True, "", 0),
+            ('[THINK]thinking[TOOL_CALLS]not_a_call[ARGS]{"x": 1}', False, "thinking", 0),
+        ):
+            pe, _, _ = _feed_parser(s_in, 1000, tools=tools_on)
+            assert pe.reasoning == exp_r and len(parse_tool_calls(pe.content, None)[1]) == exp_n
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_xgrammar_and_server_mistral_chat(synth_dir, stream):
+    tok = TekkenTokenizer(synth_dir, nc_cfg.TEXT_TOKENS)
+    if not stream:
+        g = Grammars.from_tokenizer(tok._tok, tok.vocab_size, [2])
+        schema = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+        state, mask = GrammarState(g.json_schema(schema, armed=True)), host_bitmask(1, tok.vocab_size)
+        for tid in tok.encode('{"city": "'): assert state.accept(tid)
+        state.fill(mask, 0)
+        assert all(((int(mask[0, sp // 32]) >> (sp % 32)) & 1) == 0 for sp in (0, 1, 3, 9, 34))
+        for tid in tok.encode('Paris"}'): assert state.accept(tid)
+        state.fill(mask, 0)
+        assert {i for i in range(tok.vocab_size) if (int(mask[0, i // 32]) >> (i % 32)) & 1} == {2} and state.accept(2)
+        tools = [{"type": "function", "function": {"name": "get_weather", "parameters": schema}}]
+        tc_s = GrammarState(g.tool_call(tools, "get_weather", armed=True))
+        assert all(tc_s.accept(t) for t in tok.encode('[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}')) and tc_s.accept(2)
+
+    tmpl = MistralChatTemplate(synth_dir, tuple(nc_cfg.TEMPLATE_EFFORTS.items()))
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+
+    async def scenario():
+        out_ids = tok.encode('[THINK]Let me check.[/THINK]Sure.[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}') + [tok.eos_token_id]
+        queue = asyncio.Queue()
+        for idx, tid in enumerate(out_ids):
+            queue.put_nowait(([tid], idx == len(out_ids) - 1, "stop" if idx == len(out_ids) - 1 else None))
+        engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
+        app = create_app(engine, tok, tmpl, {"target": "nemochonk", "model_path": nc_cfg.MODEL_ID, "context_length": 4096})
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            resp = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Weather?"}], "tools": tools, "stream": stream})
+        assert resp.status_code == 200
+        if not stream:
+            ch = resp.json()["choices"][0]
+            assert (ch["finish_reason"], ch["message"]["reasoning_content"], ch["message"]["content"]) == ("tool_calls", "Let me check.", "Sure.")
+            assert json.loads(ch["message"]["tool_calls"][0]["function"]["arguments"]) == {"city": "Paris"}
+        else:
+            evs = [json.loads(ln.removeprefix("data: ")) for ln in resp.text.splitlines() if ln.startswith("data: {")]
+            assert "".join(e["choices"][0]["delta"].get("reasoning_content", "") for e in evs if e["choices"]) == "Let me check."
+            assert "".join(e["choices"][0]["delta"].get("content", "") for e in evs if e["choices"]) == "Sure."
+            assert json.loads([c for e in evs if e["choices"] for c in e["choices"][0]["delta"].get("tool_calls", [])][0]["function"]["arguments"]) == {"city": "Paris"}
+
+    asyncio.run(scenario())
+
+
+def test_real_cached_xgrammar_if_present(real_tok: TekkenTokenizer):
+    g = Grammars.from_tekken(real_tok, real_tok.vocab_size, [real_tok.eos_token_id])
+    schema = {"type": "object", "properties": {"lang": {"type": "string", "enum": ["en", "ja", "fr"]}, "items": {"type": "array", "items": {"type": "integer"}}},
+              "required": ["lang", "items"], "additionalProperties": False}
+    mask, state = host_bitmask(1, real_tok.vocab_size), GrammarState(g.json_schema(schema, armed=False))
+    think_ids = real_tok.encode("[THINK]思考中 naïve 🚀[/THINK]")
+    for tid in think_ids[:-1]:
+        state.fill(mask, 0)
+        assert int(mask[0, 0]) == -1 and state.accept(tid)
+    assert state.accept(think_ids[-1])
+    for tid in real_tok.encode('{"lang": "ja", "items": [1, 2, 3]}'): assert state.accept(tid)
+    state.fill(mask, 0)
+    assert {i for i in range(real_tok.vocab_size) if (int(mask[0, i // 32]) >> (i % 32)) & 1} == {real_tok.eos_token_id} and state.accept(real_tok.eos_token_id)
+    tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},
+             {"type": "function", "function": {"name": "sum_nums", "parameters": {"type": "object", "properties": {"vals": {"type": "array", "items": {"type": "integer"}}}, "required": ["vals"]}}}]
+    tc_auto = GrammarState(g.tool_call(tools, None, armed=True))
+    assert all(tc_auto.accept(t) for t in real_tok.encode('[TOOL_CALLS]search[ARGS]{"q": "café 日本語"}[TOOL_CALLS]sum_nums[ARGS]{"vals": [10, 20]}')) and tc_auto.accept(real_tok.eos_token_id)
+    tc_named = GrammarState(g.tool_call(tools, "search", armed=True))
+    assert all(tc_named.accept(t) for t in real_tok.encode('[TOOL_CALLS]search[ARGS]{"q": "test"}')) and tc_named.accept(real_tok.eos_token_id)

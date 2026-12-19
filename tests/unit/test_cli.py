@@ -24,7 +24,7 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setenv("HIBANA_HF_CACHE", str(tmp_path / "hf"))
     monkeypatch.setattr(ctl, "server_info", lambda port: None)
     monkeypatch.setattr(service, "running", lambda unit: False)
-    monkeypatch.setattr(preflight, "check_host", lambda floor_kib=None: {"gpu": "GB10", "memory": "128 GiB"})
+    monkeypatch.setattr(preflight, "check_host", lambda floor_kib=None, peak_kib=None: {"gpu": "GB10", "memory": "128 GiB"})
     monkeypatch.setattr(preflight, "ensure_snapshots", lambda s, log=print, fetch=True: [])
     monkeypatch.setattr(preflight, "ensure_w3", lambda s, log=print, fetch=True: tmp_path / "w3" if s.get("HIBANA_W3_DECODE") == "1" else None)
     from hibana.launch import lxcfs
@@ -75,7 +75,7 @@ def test_engine_by_hand_serves_what_serve_would(home):
 
 
 @pytest.mark.parametrize("profile", ["--exact", "--fast", "--throughput"])
-@pytest.mark.parametrize("target", ["27b", "flashnext"])
+@pytest.mark.parametrize("target", ["27b", "flashnext", "nemochonk"])
 def test_engine_resolution_keeps_what_serve_prepared(home, monkeypatch, target, profile):
     from hibana.engine.config import EngineConfig
 
@@ -150,10 +150,10 @@ def test_serve_needs_a_named_model(home, monkeypatch):
 
 
 def test_nothing_serving_names_every_target(home, capsys):
-    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, bolt, inkling or qwen4 first"):
+    with pytest.raises(SystemExit, match="hibana serve 27b, flashnext, nemotron, bolt, inkling, qwen4 or nemochonk first"):
         cli.main(["chat"])
     assert run.status(cli.build_parser().parse_args(["status"])) == 0
-    assert "hibana serve 27b, flashnext, nemotron, bolt, inkling or qwen4" in capsys.readouterr().out
+    assert "hibana serve 27b, flashnext, nemotron, bolt, inkling, qwen4 or nemochonk" in capsys.readouterr().out
 
 
 def test_serve_refuses_a_busy_port_and_bad_settings(home, monkeypatch):
@@ -198,7 +198,7 @@ def test_service_start_composes_systemd_run(home, monkeypatch, tmp_path):
 def test_stop_status_and_logs_follow_what_is_serving(home, monkeypatch, capsys):
     stopped = []
     monkeypatch.setattr(service, "stop", lambda unit: stopped.append(unit) or unit == "hibana-flashnext")
-    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-bolt", "hibana-inkling", "hibana-qwen4"]
+    assert cli.main(["stop"]) == 0 and stopped == ["hibana-qwen38", "hibana-flashnext", "hibana-nemotron", "hibana-bolt", "hibana-inkling", "hibana-qwen4", "hibana-nemochonk"]
     assert "stopped hibana-flashnext" in capsys.readouterr().out
     monkeypatch.setattr(ctl, "server_info", lambda port: {"config": {"profile": "fast"}, "tp_size": 1, "context_length": 262144,
                                                            "max_running_requests": 4} if port == "30004" else None)
@@ -296,3 +296,45 @@ def test_the_peer_copy_resolves_links_out_of_each_directory(monkeypatch):
     tp.copy("peer", [Path("/cache/hub/models--org--m")], log=lambda *_: None)
     assert calls == [("ssh", "peer", "mkdir -p /cache/hub/models--org--m"),
                      ("run", "rsync", "-a", "--copy-unsafe-links", "/cache/hub/models--org--m/", "peer:/cache/hub/models--org--m/")]
+
+
+def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
+    seen = []
+    monkeypatch.setattr(preflight, "check_host",
+                        lambda floor_kib=None, peak_kib=None: seen.append((floor_kib, peak_kib)) or {"gpu": "GB10", "memory": "128 GiB"})
+    monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
+    monkeypatch.setattr(cli, "run_engine", lambda args, parser: 0)
+    monkeypatch.setattr(service, "start", lambda unit, argv, log, description: None)
+    monkeypatch.setattr(service, "follow_startup", lambda unit, log, url: 0)
+    monkeypatch.setattr(sys, "argv", ["hibana", "serve", "nemochonk", "--detach"])
+    assert cli.main(["serve", "nemochonk", "--detach"]) == 0
+    assert cli.main(["serve", "nemochonk"]) == 0
+    expected_peak = preflight.load_peak_kib("nemochonk")
+    assert expected_peak == 74 * 2**20
+    assert [peak for _, peak in seen] == [expected_peak, expected_peak]
+    # Existing targets (including --tp 2) keep flat LOAD_PEAK_KIB and do not regress preflight.
+    assert preflight.load_peak_kib("flashnext", tp=1) == preflight.LOAD_PEAK_KIB
+    assert preflight.load_peak_kib("flashnext", tp=2) == preflight.LOAD_PEAK_KIB
+    assert preflight.load_peak_kib("nemotron", tp=2) == preflight.LOAD_PEAK_KIB
+
+
+def test_nemochonk_serve_and_engine_enable_spec_by_default(home, monkeypatch):
+    from hibana.engine.config import EngineConfig
+
+    started = []
+    monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
+    monkeypatch.setattr(cli, "run_engine", lambda args, parser: started.append((args, dict(os.environ))) or 0)
+    assert cli.main(["serve", "nemochonk"]) == 0
+    s_args, s_env = started[-1]
+    assert (s_args.target, s_args.port, s_args.proposer, s_args.spec) == ("nemochonk", 30009, "mtp", 6)
+    s_cfg = EngineConfig.from_env(s_env)
+    assert (s_cfg.spec, s_cfg.draft_head, s_cfg.draft_head_rescore) == ("6", "w2", 16)
+    assert (s_cfg.spec_step_cost, s_cfg.spec_depths, s_cfg.nemochonk_lm_head, s_cfg.nemochonk_trunk, s_cfg.w3_decode) == (0.10, "2:5,4:4", "w3", "fp8", True)
+    assert (s_cfg.device_accept, s_cfg.mtp_sample, s_cfg.moe_keep, s_cfg.moe_budget, s_cfg.moe_budget_per_request) == (True, True, 6, 128, 24)
+    assert (s_cfg.accept_default, s_cfg.accept_soft, s_cfg.accept_soft_gate) == ("2:0.5", 0.25, "3:2.0")
+
+    args = cli.engine_parser().parse_args(["--target", "nemochonk"])
+    cfg = EngineConfig.from_env(cli.resolved_engine_env(args))
+    assert (args.port, args.proposer, args.verify_state) == (30009, "mtp", "reconstruct")
+    assert (cfg.spec, cfg.draft_head, cfg.draft_head_rescore) == ("6", "w2", 16)
+    assert (cfg.spec_step_cost, cfg.spec_depths, cfg.nemochonk_lm_head, cfg.nemochonk_trunk) == (0.10, "2:5,4:4", "w3", "fp8")

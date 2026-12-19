@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from hibana.target import FLASHNEXT, QWEN38
+from hibana.target import FLASHNEXT, NEMOCHONK, QWEN38
 from hibana.weights import w3_checkpoint
 
 
@@ -106,6 +106,79 @@ def test_a_target_without_a_published_checkpoint_says_so(tmp_path):
         w3_checkpoint.fetch(replace(QWEN38, w3_repo=None, w3_revision=None), tmp_path)
 
 
-@pytest.mark.parametrize("target", [QWEN38, FLASHNEXT])
+@pytest.mark.parametrize("target", [QWEN38, FLASHNEXT, NEMOCHONK])
 def test_both_targets_pin_their_checkpoint_by_revision(target):
     assert target.w3_repo and len(target.w3_revision) == 40
+
+
+def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch):
+    import torch
+    from safetensors.torch import save_file
+    from hibana.kernels import w3
+
+    def _pack_nibbles(codes: torch.Tensor) -> torch.Tensor:
+        return (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+
+    def _entry(prefix: str, codes: torch.Tensor) -> dict[str, torch.Tensor]:
+        shape = codes.shape
+        return {
+            f"{prefix}.w3_codes": _pack_nibbles(codes),
+            f"{prefix}.w3_scale": torch.full((*shape[:-1], shape[-1] // 32), 0.5, dtype=torch.float8_e4m3fn),
+            f"{prefix}.w3_row_scale": torch.full(shape[:-1], 0.25, dtype=torch.float32),
+        }
+
+    def _make_expert_codes(tags: str, n: int, k: int) -> torch.Tensor:
+        rows = []
+        for ch in tags:
+            # lloyd: equal c1/c6 (r61=1.0); zero8: asymmetric c6/c1=2.0
+            pat = [1, 6, 2, 5] if ch == "L" else [1, 6, 6, 4]
+            rows.append(torch.tensor(pat, dtype=torch.uint8).repeat((n * k) // len(pat)).reshape(n, k))
+        return torch.stack(rows, dim=0)
+
+    calls = []
+
+    def snapshot_download(repo_id, revision, local_dir, allow_patterns):
+        calls.append((repo_id, revision))
+        local_dir.mkdir(parents=True, exist_ok=True)
+        # Block 0 = sublayer 0 (GDP); Block 3 = sublayer 5 (Attn + MoE)
+        b0 = {}
+        for part, n in (("wq", 32), ("wk", 32), ("wv", 32), ("wo_gate", 32), ("wo", 128)):
+            b0.update(_entry(f"layers.0.attention.{part}", torch.randint(0, 8, (n, 128), dtype=torch.uint8)))
+        save_file(b0, str(local_dir / "w3-b00.safetensors"))
+
+        b3 = {}
+        for part, n in (("wq", 64), ("wk", 32), ("wv", 32), ("wo", 128)):
+            b3.update(_entry(f"layers.5.attention.{part}", torch.randint(0, 8, (n, 128), dtype=torch.uint8)))
+        b3.update(_entry("layers.5.experts.w1", _make_expert_codes("LZLZ", 128, 128)))
+        b3.update(_entry("layers.5.experts.w2", _make_expert_codes("ZZZZ", 128, 128)))
+        save_file(b3, str(local_dir / "w3-b03.safetensors"))
+
+        head = _entry("output", torch.randint(0, 8, (128, 128), dtype=torch.uint8))
+        save_file(head, str(local_dir / "w3-head.safetensors"))
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
+    dest = w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=lambda *_: None)
+    assert calls == [(NEMOCHONK.w3_repo, NEMOCHONK.w3_revision)]
+    assert dest == tmp_path / f"nemochonk-{NEMOCHONK.w3_revision[:12]}"
+    assert (tmp_path / "nemochonk-current").resolve() == dest.resolve()
+    assert not (tmp_path / f"{dest.name}.partial").exists()
+    assert not (tmp_path / f"{dest.name}.packed").exists()
+
+    cal = w3_checkpoint.CalibratedWeights(dest, revision=NEMOCHONK.model_revision)
+    assert set(cal.weights) == {
+        "layers.0.mixer.qkvz", "layers.0.mixer.out",
+        "layers.3.mixer.wqkv", "layers.3.mixer.wo",
+        "layers.3.experts.w1", "layers.3.experts.w2",
+        "output",
+    }
+    assert cal.weights["layers.3.experts.w1"]["expert_codebooks"] == "LZLZ"
+    assert "expert_codebooks" not in cal.weights["layers.3.experts.w2"]
+    assert tuple(cal.weights["layers.3.experts.w2"]["codebook"]) == w3.CODEBOOKS["zero8"]
+    luts, cbs = cal.expert_luts("layers.3.experts.w1", 4, torch.device("cpu"))
+    assert luts.tolist() == [w3.lut_of(w3.CODEBOOKS[k]) for k in ("lloyd", "zero8", "lloyd", "zero8")]
+    assert cbs == tuple(w3.CODEBOOKS[k] for k in ("lloyd", "zero8", "lloyd", "zero8"))
+    assert cal.expert_luts("layers.3.experts.w2", 4, torch.device("cpu")) == (None, None)
+
+    # Second fetch is a no-op
+    w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=lambda *_: None)
+    assert len(calls) == 1
