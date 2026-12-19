@@ -359,8 +359,11 @@ class MistralChatTemplate:
                 end = pos
                 while end < len(rest) and rest[end]["role"] == "tool":
                     end += 1
-                order = {cid: i for i, cid in enumerate(call_ids)}
-                for m in sorted(rest[pos:end], key=lambda m: order.get(m["id"], math.inf)):  # in call order; stable
+                order, run = {cid: i for i, cid in enumerate(call_ids)}, rest[pos:end]
+                # media.prepare lists images in request order: results that carry images in two messages keep it
+                if sum(any(k == "image" for k, _ in m["parts"]) for m in run) < 2:
+                    run = sorted(run, key=lambda m: order.get(m["id"], math.inf))  # in call order; stable
+                for m in run:
                     parts.append(f"[TOOL_RESULTS]{''.join(t for _, t in m['parts'])}[/TOOL_RESULTS]")
                 call_ids, pos = [], end
                 continue

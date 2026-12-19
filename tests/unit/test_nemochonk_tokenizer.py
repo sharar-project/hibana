@@ -275,6 +275,10 @@ def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
     out = tmpl.render(hist, enable_thinking=False, tools=[{"type": "function", "function": {"name": "c1", "strict": True}}]).translate(UNESCAPE)
     assert '[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "c1", "description": "", "parameters": {}}}][/AVAILABLE_TOOLS]' in out
     assert out.endswith("[INST]q[/INST]a\n\nb[TOOL_CALLS]c1[ARGS]{}[TOOL_CALLS]c2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]")
+    # Results with images in two of them keep the request's order, the order media.prepare lists the images in.
+    img = [{"type": "image_url", "image_url": {"url": "x"}}]
+    hist[-2:] = [{**m, "content": [{"type": "text", "text": m["content"]}, *img]} for m in hist[-2:]]
+    assert tmpl.render(hist, enable_thinking=False).endswith("[TOOL_RESULTS]R2[IMG][/TOOL_RESULTS][TOOL_RESULTS]R1[IMG][/TOOL_RESULTS]")
 
 
 def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, real_tok: TekkenTokenizer):
