@@ -12,6 +12,7 @@ No re-quantization is performed: codes and scales are bit-packed losslessly via 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import time
@@ -21,7 +22,7 @@ import torch
 from safetensors.torch import load_file
 
 from hibana.kernels import w3
-from hibana.model.nemochonk.config import SUBLAYER_BLOCKS
+from hibana.model.nemochonk.config import SUBLAYER_BLOCKS, W3_EXPERT_CODEBOOKS_SHA256, W3_REVISION
 from hibana.weights.mistral import drop_page_cache
 from hibana.weights.w3_checkpoint import FORMAT_VERSION, save_weight
 
@@ -146,6 +147,21 @@ def detect_expert_codebooks(codes_u8: torch.Tensor) -> tuple[str, str | None, st
     return "lloyd", tags, f"mixed(L={n_l}/Z={n_z})"
 
 
+def check_expert_codebooks(detected: list[str], source_revision: str, log=print) -> str:
+    """The sha256 of the detected per-expert tags (`detected`: one "<matrix>=<L|Z per expert>" each), compared with
+    the pin when importing the pinned container: a histogram read the wrong way fails here instead of serving."""
+    digest = hashlib.sha256("\n".join(detected).encode()).hexdigest()
+    if source_revision != W3_REVISION:
+        return digest
+    if not W3_EXPERT_CODEBOOKS_SHA256:
+        if log:
+            log(f"WARNING: expert codebooks unchecked (no W3_EXPERT_CODEBOOKS_SHA256 pinned); detected sha256 {digest}")
+    elif digest != W3_EXPERT_CODEBOOKS_SHA256:
+        raise ValueError(f"expert codebooks detected in W3 {source_revision[:12]} hash to {digest}, not the pinned "
+                         f"{W3_EXPERT_CODEBOOKS_SHA256}: some expert's lloyd/zero8 guess changed (per-layer summary above)")
+    return digest
+
+
 @torch.no_grad()
 def import_container(
     source: Path,
@@ -203,11 +219,15 @@ def import_container(
             entry["expert_codebook_palette"] = {"L": "lloyd", "Z": "zero8"}
         manifest["weights"][name] = entry
 
-    def _pick_expert_cb(codes_u8: torch.Tensor, fixed: str | None) -> tuple[str, str | None, str]:
+    detected: list[str] = []
+
+    def _pick_expert_cb(name: str, codes_u8: torch.Tensor, fixed: str | None) -> tuple[str, str | None, str]:
         if fixed is not None:
             return fixed, None, "fixed"
         if auto_expert_codebook:
-            return detect_expert_codebooks(codes_u8)
+            cb, spec, summary = detect_expert_codebooks(codes_u8)
+            detected.append(f"{name}={spec or {'lloyd': 'L', 'zero8': 'Z'}[cb] * codes_u8.shape[0]}")
+            return cb, spec, summary
         return codebook, None, "default"
 
     for blk_idx, path in block_files:
@@ -259,8 +279,8 @@ def import_container(
         if has_moe:
             c1, s1, r1 = (sd[f"layers.{sub_idx}.experts.w1.{k}"] for k in ("w3_codes", "w3_scale", "w3_row_scale"))
             c2, s2, r2 = (sd[f"layers.{sub_idx}.experts.w2.{k}"] for k in ("w3_codes", "w3_scale", "w3_row_scale"))
-            cb1, spec1, d1 = _pick_expert_cb(c1, expert_w1_codebook)
-            cb2, spec2, d2 = _pick_expert_cb(c2, expert_w2_codebook)
+            cb1, spec1, d1 = _pick_expert_cb(f"layers.{blk_idx}.experts.w1", c1, expert_w1_codebook)
+            cb2, spec2, d2 = _pick_expert_cb(f"layers.{blk_idx}.experts.w2", c2, expert_w2_codebook)
             _emit(f"layers.{blk_idx}.experts.w1", c1, s1, r1, cb1, check=not checked_expert, expert_spec=spec1)
             _emit(f"layers.{blk_idx}.experts.w2", c2, s2, r2, cb2, check=not checked_expert, expert_spec=spec2)
             checked_expert = True
@@ -272,6 +292,10 @@ def import_container(
             kind = ("GDP" if is_gdp else "Attn") + ("+MoE" if has_moe else "")
             log(f"  [b{blk_idx:02d}/{len(block_files) - 1:02d}] layers.{sub_idx:2d} -> block {blk_idx:2d} ({kind:8s}) "
                 f"{time.perf_counter() - tb:.1f}s (total {time.perf_counter() - t0:.1f}s){moe_note}")
+    if detected and not (expert_w1_codebook or expert_w2_codebook):
+        digest = check_expert_codebooks(detected, source_revision, log)
+        if log:
+            log(f"  expert codebooks of {len(detected)} matrices: sha256 {digest}")
 
     head_path = source / "w3-head.safetensors"
     if head_path.is_file():

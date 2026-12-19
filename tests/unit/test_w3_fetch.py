@@ -111,10 +111,13 @@ def test_both_targets_pin_their_checkpoint_by_revision(target):
     assert target.w3_repo and len(target.w3_revision) == 40
 
 
-def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pin", ["", "detected", "0" * 64])
+def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch, pin):
+    import hashlib
     import torch
     from safetensors.torch import save_file
     from hibana.kernels import w3
+    from hibana.weights import nemochonk_w3_import
 
     def _pack_nibbles(codes: torch.Tensor) -> torch.Tensor:
         return (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
@@ -158,7 +161,17 @@ def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)  # the import packs on the GPU when there is one
-    dest = w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=lambda *_: None)
+    detected = hashlib.sha256(b"layers.3.experts.w1=LZLZ\nlayers.3.experts.w2=ZZZZ").hexdigest()
+    monkeypatch.setattr(nemochonk_w3_import, "W3_EXPERT_CODEBOOKS_SHA256", detected if pin == "detected" else pin)
+    notes = []
+    if pin == "0" * 64:  # another guess than the pinned one: nothing is linked
+        with pytest.raises(ValueError, match=f"hash to {detected}, not the pinned"):
+            w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=notes.append)
+        assert not (tmp_path / "nemochonk-current").exists()
+        assert not (tmp_path / f"nemochonk-{NEMOCHONK.w3_revision[:12]}").exists()
+        return
+    dest = w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=notes.append)
+    assert any("WARNING" in n and detected in n for n in notes) == (pin == "")
     assert calls == [(NEMOCHONK.w3_repo, NEMOCHONK.w3_revision)]
     assert dest == tmp_path / f"nemochonk-{NEMOCHONK.w3_revision[:12]}"
     assert (tmp_path / "nemochonk-current").resolve() == dest.resolve()
