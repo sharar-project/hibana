@@ -140,7 +140,7 @@ def test_serve_needs_a_named_model(home, monkeypatch):
     started = []
     monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
     monkeypatch.setattr(cli, "run_engine", lambda args, parser: started.append(os.environ["HIBANA_TARGET"]) or 0)
-    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, bolt, inkling or qwen4"):
+    with pytest.raises(SystemExit, match="name a model: 27b, flashnext, nemotron, bolt, inkling, qwen4 or nemochonk"):
         cli.main(["serve"])
     assert started == []
     (home / "none.env").write_text("HIBANA_TARGET=bolt\n")
