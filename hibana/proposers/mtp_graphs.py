@@ -15,7 +15,7 @@ from hibana.engine.spec_graphs import _prefill_wrapper
 class DraftGraphs:
     """One-row-per-request graphs for every step, including the pending input."""
 
-    sparse_mqa: bool = False
+    sparse_mqa = False  # the head attends with its own sparse kernels over the graph's index buffers: no FlashInfer plan
 
     def __init__(self, proposer):
         self.proposer = proposer
@@ -25,16 +25,13 @@ class DraftGraphs:
         self.k = proposer.k
         self.max_context = proposer.context.max_context + proposer.k
         self.sizes = capture_sizes(proposer.context.max_batch)
-        self.sparse_mqa = bool(getattr(self.mtp, "USES_SPARSE_MQA", False))
-        self.variants = (
-            ("dense", "selecting")
-            if self.sparse_mqa and self.max_context > getattr(self.mtp, "index_topk", 2048)
-            else ("dense",)
-        )
+        self.sparse_mqa = self.mtp.USES_SPARSE_MQA
+        # past the head's indexer budget a second graph selects each row's pages on the device, as the target's graphs do
+        self.variants = ("dense", "selecting") if self.sparse_mqa and self.max_context > self.mtp.index_topk else ("dense",)
         self._pool = torch.cuda.graph_pool_handle()
         self._ws = None if self.sparse_mqa else torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=self.device)
         self._st: dict[int, dict] = {}
-        self._graphs: dict = {}
+        self._graphs: dict = {}  # by batch size; by (batch size, variant) for a sparse head
         # plan() writes its schedule into the wrapper's pinned buffer and queues the copy to the device behind the
         # previous step's replay; the host plans every step of a round before the GPU reaches those copies, so with one
         # buffer a step could read a later step's schedule (it changes with the attended length). One pinned buffer per
@@ -58,7 +55,7 @@ class DraftGraphs:
 
             sms = torch.cuda.get_device_properties(d).multi_processor_count if d.type == "cuda" else 1
             splits = verify_splits(b, sms)
-            topk = int(getattr(self.mtp, "index_topk", 2048))
+            topk = self.mtp.index_topk
             scratch = None
             if self.max_context > topk:
                 chunk_rows = max(1, min(b, (16 << 20) // (4 * max(1, self.max_context))))
