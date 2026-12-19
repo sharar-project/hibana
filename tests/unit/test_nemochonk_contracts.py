@@ -148,21 +148,15 @@ def test_moe_budget_guarantee_router_guard_and_cpu_fallbacks(monkeypatch):
     seen = []
     monkeypatch.setattr(moe_mod, "mxfp4_moe", lambda lat, *a, **kw: torch.zeros_like(lat))
 
-    def _r_legacy(logits, biases, k, keep, budget, *, routed_scale=3.16, slots=None, steps=1, per_request=0, min_cap=0):
-        seen.append((keep, budget, None, logits.dtype))
-        return torch.zeros((logits.shape[0], k), dtype=torch.int32), torch.full((logits.shape[0], k), routed_scale / k)
-
     def _r_strict(logits, biases, k, keep, budget, *, routed_scale=3.16, slots=None, steps=1, per_request=0, min_cap=0, strict=False):
         seen.append((keep, budget, strict, logits.dtype))
         return torch.zeros((logits.shape[0], k), dtype=torch.int32), torch.full((logits.shape[0], k), routed_scale / k)
 
-    monkeypatch.setattr(moe_mod, "sigmoid_score_route_budget", _r_legacy)
-    assert m.forward_routed(x, ctx=ctx).shape == x.shape
     monkeypatch.setattr(moe_mod, "sigmoid_score_route_budget", _r_strict)
     mm_calls = []
     monkeypatch.setattr(torch, "mm", lambda a, b, *, out_dtype=None: mm_calls.append(1) or F.linear(a.float(), b.t().float()))
-    m.forward_routed(x, ctx=ctx)
-    assert seen == [(4, 48, None, torch.float32), (4, 48, True, torch.float32)] and mm_calls == []
+    assert m.forward_routed(x, ctx=ctx).shape == x.shape
+    assert seen == [(4, 48, True, torch.float32)] and mm_calls == []
 
     from hibana.kernels.mxfp8 import Mxfp8Linear
     lt, ft = nc_cfg.parse_hybrid_layer_pattern("M-*E")

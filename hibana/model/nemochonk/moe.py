@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -23,20 +21,6 @@ from hibana.model.nemochonk.config import (
     ROUTED_SCALING_FACTOR,
 )
 from hibana.model.nemochonk.wide_residual import WideResidualReadout, rms_norm
-
-_STRICT_CACHE: tuple[object | None, bool] = (None, False)
-
-
-def _supports_strict(fn: object) -> bool:
-    global _STRICT_CACHE
-    if fn is _STRICT_CACHE[0]:
-        return _STRICT_CACHE[1]
-    try:
-        res = any(p.name == "strict" or p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(fn).parameters.values())
-    except (TypeError, ValueError):
-        res = False
-    _STRICT_CACHE = (fn, res)
-    return res
 
 
 class NemoChonkDenseFfn(nn.Module):
@@ -210,11 +194,10 @@ class NemoChonkShortcutMoe(nn.Module):
             # the budget kernel takes at most BUDGET_MAX_ROWS rows; a larger call keeps each row's own top `keep`
             if self.keep and self.budget and router_logits.shape[0] <= BUDGET_MAX_ROWS:
                 max_experts = self._cap(router_logits.shape[0], steps)
-                kw = {"strict": True} if _supports_strict(sigmoid_score_route_budget) else {}
                 ids, weights = sigmoid_score_route_budget(
                     router_logits, self.router_biases, self.topk, self.guarantee(router_logits.shape[0], steps),
                     self.budget, routed_scale=self.routed_scale, slots=slots, steps=steps,
-                    per_request=self.per_request, min_cap=self.MIN_CAP, **kw,
+                    per_request=self.per_request, min_cap=self.MIN_CAP, strict=True,
                 )
             else:
                 ids, weights = sigmoid_score_route(
