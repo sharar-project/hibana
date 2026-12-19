@@ -84,7 +84,7 @@ def budget(spec, batch, *, cache_slots=96, target=None):
             # The expert tensors (most of the bytes) are stored FP8 and loaded one expert at a time.
             weights, largest = weights // 2, 4 * 2**20
         fixed += weights + 2 * largest + 128 * 2**20
-        page_bytes = (t.kv_row_bytes or 2 * t.num_kv_heads * t.head_dim * 2) + t.index_row_bytes
+        page_bytes = 2 * t.num_kv_heads * t.head_dim * 2 + t.index_row_bytes
     elif spec.name == 'dflash2':
         from hibana.proposers.factory import draft_snapshot
         snapshot = draft_snapshot(spec.name, spec.draft_dir, t)  # the checkpoint served: pinned, or --draft DIR

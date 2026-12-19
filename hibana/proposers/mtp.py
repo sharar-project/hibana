@@ -109,8 +109,7 @@ class MtpProposer:
         self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
         target = getattr(head, 'target', DEFAULT_TARGET)
         self.target = target
-        kv_tag = f"packed-kv-{target.kv_row_bytes}b-v1" if target.kv_row_bytes else "bf16-kv-target-forced-v1"
-        self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", kv_tag)
+        self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
         self.cache_hits = self.cache_fallbacks = 0
 
     def auxiliary_codec(self):
@@ -129,7 +128,7 @@ class MtpProposer:
         """The draft layer's KV (and any indexer `page_aux`), indexed by the target's page ids: stored with the target's
         KV blocks, so a restored prefix keeps the draft's attention history too."""
         kv = self.head.kv
-        return ([(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid])) if pool is not None]
+        return ([(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
                 + [(f"draft.paux.{name}", pool) for name, pool in kv.page_aux.items()])
 
     def _state(self, req) -> MtpState:
