@@ -32,10 +32,10 @@ def meminfo() -> dict[str, int]:
     return out
 
 
-def load_peak_kib(target: str | None = None, tp: int = 1) -> int:
-    """Streaming-load MemAvailable peak in KiB (`WEIGHT_LOAD_PEAK_BYTES // tp` for NemoChonk; flat `LOAD_PEAK_KIB` for existing targets)."""
+def load_peak_kib(target: str) -> int:
+    """The MemAvailable a target's streaming load takes, in KiB: NemoChonk's own peak, `LOAD_PEAK_KIB` for the rest."""
     if target == "nemochonk":
-        return model_config(target).WEIGHT_LOAD_PEAK_BYTES // 1024 // max(1, tp)
+        return model_config(target).WEIGHT_LOAD_PEAK_BYTES // 1024
     return LOAD_PEAK_KIB
 
 

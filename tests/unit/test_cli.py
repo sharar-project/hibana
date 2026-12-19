@@ -309,13 +309,10 @@ def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["hibana", "serve", "nemochonk", "--detach"])
     assert cli.main(["serve", "nemochonk", "--detach"]) == 0
     assert cli.main(["serve", "nemochonk"]) == 0
+    assert cli.main(["serve", "flashnext"]) == 0  # the other targets keep the flat peak
     expected_peak = preflight.load_peak_kib("nemochonk")
     assert expected_peak == 74 * 2**20
-    assert [peak for _, peak in seen] == [expected_peak, expected_peak]
-    # Existing targets (including --tp 2) keep flat LOAD_PEAK_KIB and do not regress preflight.
-    assert preflight.load_peak_kib("flashnext", tp=1) == preflight.LOAD_PEAK_KIB
-    assert preflight.load_peak_kib("flashnext", tp=2) == preflight.LOAD_PEAK_KIB
-    assert preflight.load_peak_kib("nemotron", tp=2) == preflight.LOAD_PEAK_KIB
+    assert [peak for _, peak in seen] == [expected_peak, expected_peak, preflight.LOAD_PEAK_KIB]
 
 
 def test_nemochonk_serve_and_engine_enable_spec_by_default(home, monkeypatch):
