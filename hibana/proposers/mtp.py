@@ -10,7 +10,6 @@ from hibana.target import DEFAULT_TARGET
 from hibana.engine.config import current
 from hibana.engine.contracts import Capabilities, FeatureRequest, ProposerContext, ProposerRequirements
 from hibana.engine.rejection import DraftColumns, Proposal
-from hibana.engine.upload import upload
 
 
 @dataclass
@@ -104,22 +103,12 @@ class MtpProposer:
                                         pin_memory=context.device.type == "cuda")
         self._upload_done = torch.cuda.Event() if context.device.type == "cuda" else None
         self._upload_pending = False
-        target = getattr(head, 'target', DEFAULT_TARGET)
-        self.target = target
-        self._need_columns = target.family == "flashnext"
-        self._steps_col = torch.arange(k, dtype=torch.int64, device=context.device).unsqueeze(1)
         # Each drafted column's host copy, behind its step (DraftColumns): Flash-Next reads a draft
         # token's PLE rows while the next step runs.
-        self._host_drafts = (
-            torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
-            if self._need_columns
-            else None
-        )
-        self._draft_events = (
-            [torch.cuda.Event() for _ in range(k)]
-            if (self._need_columns and context.device.type == "cuda")
-            else None
-        )
+        self._host_drafts = torch.empty((k, context.max_batch), dtype=torch.int64, pin_memory=context.device.type == "cuda")
+        self._draft_events = [torch.cuda.Event() for _ in range(k)] if context.device.type == "cuda" else None
+        target = getattr(head, 'target', DEFAULT_TARGET)
+        self.target = target
         self.cache_identity = (target.model_id, target.model_revision, "native-mtp", "final_norm-v1", "bf16-kv-target-forced-v1")
         self.cache_hits = self.cache_fallbacks = 0
 
@@ -175,7 +164,7 @@ class MtpProposer:
                 self.cache_fallbacks += 1
         first = max(1, start)
         if first < end:
-            toks = upload(new_ids[first - start:], torch.int64, self.context.device)
+            toks = torch.tensor(new_ids[first - start:], dtype=torch.int64, device=self.context.device)
             if first == start:
                 hid = torch.cat([state.last_hidden.unsqueeze(0), norm_rows[:n - 1]], dim=0)
             else:
@@ -217,15 +206,15 @@ class MtpProposer:
             # every step's attended pages, built once a round: step j (from 1) attends the first pos - 1 + j of them
             full.append(torch.cat([req.pages[1:pos], pages[i, :depth]]))
         # each step's positions and pages, [depth, batch], so a step's row is a contiguous view and not a launch
-        positions = inputs.positions.unsqueeze(0) + self._steps_col[:depth]
-        step_pages = pages[0, :depth].unsqueeze(1) if len(requests) == 1 else pages[:, :depth].t().contiguous()
+        steps = torch.arange(depth, dtype=inputs.positions.dtype, device=inputs.positions.device).unsqueeze(1)
+        positions = inputs.positions.unsqueeze(0) + steps
+        step_pages = pages[:, :depth].t().contiguous()
         sampled = self.sample and any(not r.params.greedy for r in requests)
         laws, supports = [], []
         if sampled and self.context.device.type == "cuda":
             self._rows = draft_rows(requests, depth, self.sample_width, self.context.device)
         drafts, confs = [], []
-        hidden = hids[0] if len(hids) == 1 else torch.cat(hids)
-        token = inputs.tokens
+        hidden, token = torch.cat(hids), inputs.tokens
         for j in range(1, depth + 1):
             kv = [f[:r.context_len - 2 + j] for f, r in zip(full, requests)]
             hidden, token, conf, cand = self._step(token, hidden, positions[j - 1], step_pages[j - 1], kv, graphs, sampled, step=j - 1)
@@ -233,8 +222,7 @@ class MtpProposer:
                 token = self._draw(cand, requests, j - 1, laws, supports)
             drafts.append(token)
             confs.append(conf)
-            if self._need_columns:
-                self._column(j - 1, token)
+            self._column(j - 1, token)
         columns = DraftColumns(self._host_drafts, self._draft_events, len(requests)) if self._draft_events is not None else None
         confidence = torch.stack(confs, dim=1) if self.with_confidence else None
         if sampled:
@@ -262,12 +250,9 @@ class MtpProposer:
             hidden, token, conf = self.graphs.run(tokens, hidden, positions, pages, kv, step=step)
             # graph outputs are borrowed until the next replay: the drafts are kept, the hidden row only feeds the next
             # step, whose run copies it into the graph's input before replaying
-            conf = conf.clone() if conf is not None else None
+            token, conf = token.clone(), conf.clone() if conf is not None else None
             if sampled:
-                cand_ids, cand_vals = self.graphs.candidates(tokens.shape[0])
-                cand = (cand_ids.clone(), cand_vals)
-            else:
-                token = token.clone()
+                cand = tuple(t.clone() for t in self.graphs.candidates(tokens.shape[0]))
         else:
             hidden = self.head.forward(tokens, hidden, positions, pages, [1] * len(kv), kv)
             token, conf, cand = draft_outputs(self.head, hidden, self.with_confidence, self.sample_width if self.sample else 0)
@@ -358,8 +343,7 @@ class MtpProposer:
         if any(s.pending_token is None or s.pending_hidden is None or s.draft_pos != req.committed_len
                for s, req in zip(states, requests)):
             raise ValueError("MTP feedback does not follow the pending input")
-        pending_src = states[0].pending_hidden if len(states) == 1 else torch.cat([s.pending_hidden for s in states])
-        self._feedback_buffers()["pending"][:len(requests)].copy_(pending_src)
+        self._feedback_buffers()["pending"][:len(requests)].copy_(torch.cat([s.pending_hidden for s in states]))
         return [req.committed_len for req in requests], [0] * len(requests)
 
     def feedback_device(self, features, starts, ring_slots, counts, steps, *, norm=None, tokens=None, pages=None):

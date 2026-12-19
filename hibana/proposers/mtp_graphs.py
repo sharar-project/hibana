@@ -40,8 +40,6 @@ class DraftGraphs:
         # buffer a step could read a later step's schedule (it changes with the attended length). One pinned buffer per
         # step of a round (`run(step=)`), each reused only by the next round's same step, after the round's drafts ran.
         self._pinned: list[torch.Tensor] = []
-        self._sparse_pinned: dict[tuple[int, int], torch.Tensor] = {}
-        self._pad_kv = torch.zeros(2, dtype=torch.int32, device=self.device)
 
     def _static(self, b: int) -> dict:
         d = self.device
@@ -50,8 +48,10 @@ class DraftGraphs:
             "hidden": torch.zeros(b, self.mtp.hidden_width, dtype=torch.bfloat16, device=d),
             "positions": torch.zeros(b, dtype=torch.int64, device=d),
             "pages": torch.zeros(b, dtype=torch.int32, device=d),
+            "qo_indptr": torch.arange(0, b + 1, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
             "kv_indices": torch.zeros(b * self.max_context, dtype=torch.int32, device=d),
+            "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
         }
         if self.sparse_mqa:
             from hibana.kernels.sparse_mqa import alloc_splitk_workspace, verify_splits
@@ -72,53 +72,28 @@ class DraftGraphs:
                 "splitk_ws": alloc_splitk_workspace(b, splits, heads=self.mtp.num_heads, device=d),
             })
             return st
-        st["qo_indptr"] = torch.arange(0, b + 1, dtype=torch.int32, device=d)
-        st["last_page_len"] = torch.ones(b, dtype=torch.int32, device=d)
-        st["qo_indptr_host"] = torch.arange(0, b + 1, dtype=torch.int32)
-        st["last_page_len_host"] = torch.ones(b, dtype=torch.int32)
-        st["indptr_host"] = torch.empty(b + 1, dtype=torch.int32)
         st["wrapper"] = _prefill_wrapper(self._ws, st)
         return st
 
     def _plan(self, st: dict, kv_all: list[torch.Tensor], step: int = 0) -> None:
         check_context_capacity([p.shape[0] for p in kv_all], self.max_context)
-        b = len(kv_all)
-        if self.sparse_mqa:
-            host = self._sparse_pinned.get((b, step))
-            if host is None:
-                host = torch.empty(b + 1, dtype=torch.int32, pin_memory=self.device.type == "cuda")
-                self._sparse_pinned[(b, step)] = host
-            host_np = host.numpy()
-            host_np[0] = 0
-            total = 0
-            for i, p in enumerate(kv_all):
-                total += p.shape[0]
-                host_np[i + 1] = total
-            st["kv_indptr"].copy_(host, non_blocking=True)
-            if total:
-                if b == 1:
-                    st["kv_indices"][:total].copy_(kv_all[0])
-                else:
-                    torch.cat(kv_all, out=st["kv_indices"][:total])
+        if self.sparse_mqa:  # no plan: the head's attention reads the graph's index buffers
+            indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
+            indices = torch.cat(kv_all)
+            st["kv_indptr"].copy_(indptr, non_blocking=True)
+            st["kv_indices"][:indices.shape[0]].copy_(indices)
             return
-        indptr = st.setdefault("indptr_host", torch.empty(b + 1, dtype=torch.int32))
-        indptr_np = indptr.numpy()
-        indptr_np[0] = 0
-        total = 0
-        for i, p in enumerate(kv_all):
-            total += p.shape[0]
-            indptr_np[i + 1] = total
-        pages = kv_all[0] if b == 1 else torch.cat(kv_all)
         wrapper = st["wrapper"]
         if not self._pinned:
             self._pinned.append(wrapper._pin_memory_int_workspace_buffer)
         while len(self._pinned) <= step:
             self._pinned.append(torch.empty_like(self._pinned[0], pin_memory=True))
         wrapper._pin_memory_int_workspace_buffer = self._pinned[step]
-        qo_indptr = st.setdefault("qo_indptr_host", torch.arange(0, b + 1, dtype=torch.int32))
-        last_page_len = st.setdefault("last_page_len_host", torch.ones(b, dtype=torch.int32))
-        self.mtp.attention.paged_prefill(st["wrapper"], qo_indptr, indptr, pages,
-                                         last_page_len, causal=True, guard=False)  # graph-bound buffers
+        b = len(kv_all)
+        indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)  # host: no sync in plan()
+        pages = kv_all[0] if b == 1 else torch.cat(kv_all)  # plan() copies the pages into the graph's buffer itself
+        self.mtp.attention.paged_prefill(st["wrapper"], torch.arange(0, b + 1, dtype=torch.int32), indptr, pages,
+                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False)  # graph-bound buffers
 
     def _forward(self, st: dict, variant: str = "dense"):
         """(hidden, argmax, confidence, candidates): with HIBANA_MTP_SAMPLE one head pass gives the candidates and the
@@ -172,7 +147,6 @@ class DraftGraphs:
                     st["out_hidden"], st["out_argmax"], st["out_confidence"], cand = self._forward(st)
                     if cand is not None:  # one graph for both: greedy batches leave the candidates unread
                         st["out_ids"], st["out_values"] = cand
-
                 self._graphs[b] = graph_set.capture(self._pool, body, warmup=lambda: self._forward(st))
             self._st[b] = st
             if log:
@@ -191,18 +165,16 @@ class DraftGraphs:
         st["hidden"][:b].copy_(hidden)
         st["positions"][:b].copy_(positions)
         st["pages"][:b].copy_(pages)
-        if st.get("_last_b") != b:
-            if self.sparse_mqa:
-                st["slots"][:b].fill_(1)
-                if size > b:
-                    st["slots"][b:].zero_()
-            if size > b:
-                st["tokens"][b:].zero_()
-                st["positions"][b:].zero_()
-                st["pages"][b:].copy_(self.mtp.kv.pad_pages(size - b))  # distinct pages: rows writing one page race
-            st["_last_b"] = b
-        kv_plan = [*kv_all, *([self._pad_kv] * (size - b))] if size > b else kv_all
-        self._plan(st, kv_plan, step)
+        if self.sparse_mqa and st.get("slot_rows") != b:  # padded rows take slot 0: the router gives them no expert
+            st["slots"][:b].fill_(1)
+            st["slots"][b:].zero_()
+            st["slot_rows"] = b
+        if size > b:
+            st["tokens"][b:].zero_()
+            st["positions"][b:].zero_()
+            st["pages"][b:].copy_(self.mtp.kv.pad_pages(size - b))  # distinct pages: rows writing one page race
+        pad = [torch.zeros(2, dtype=torch.int32, device=self.device) for _ in range(size - b)]
+        self._plan(st, list(kv_all) + pad, step)
         if self.sparse_mqa:
             max_kv = max((int(p.shape[0]) for p in kv_all), default=0)
             variant = "selecting" if ("selecting" in self.variants and max_kv > self.mtp.index_topk) else "dense"
