@@ -123,31 +123,6 @@ def wide_write_read_norm(
     return new_streams, res1, res2
 
 
-def wide_write(
-    streams: torch.Tensor,
-    update: torch.Tensor,
-    write_logit: torch.Tensor,
-    retention_logit: torch.Tensor,
-    max_forget: float = 0.1,
-    extra_update: torch.Tensor | None = None,
-    inplace: bool = False,
-) -> torch.Tensor:
-    """Write `update (+ extra_update)` into `streams` in FP32 and return BF16 streams."""
-    t, width = streams.shape
-    num_streams = write_logit.numel()
-    d = width // num_streams
-    out = streams if inplace else torch.empty_like(streams, memory_format=torch.contiguous_format)
-    if t == 0:
-        return out
-    residuals = streams.unflatten(-1, (num_streams, d))
-    upd = update.float() + (extra_update.float() if extra_update is not None else 0.0)
-    w = (2.0 * torch.sigmoid(write_logit.float())).view(1, num_streams, 1)
-    r = (1.0 - max_forget * torch.sigmoid(-retention_logit.float())).view(1, num_streams, 1)
-    res = (residuals.float() * r + upd.unsqueeze(-2) * w).to(torch.bfloat16).flatten(-2)
-    out.copy_(res)
-    return out
-
-
 def wide_read_norm(
     streams: torch.Tensor,
     read_logit: torch.Tensor,

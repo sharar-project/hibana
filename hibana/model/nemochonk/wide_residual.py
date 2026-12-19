@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from hibana.kernels.wide_residual import rms_norm_cuda, wide_read_norm, wide_write, wide_write_read_norm
+from hibana.kernels.wide_residual import rms_norm_cuda, wide_read_norm, wide_write_read_norm
 from hibana.model.nemochonk.config import NUM_RESIDUAL_STREAMS, WIDE_RESIDUAL_MAX_FORGET
 
 
@@ -36,16 +36,6 @@ class WideResidualConnection(nn.Module):
         d = streams.shape[-1] // self.num_streams
         factors = torch.sigmoid(self.read_logits.float()).to(streams.dtype).float()
         return (streams.view(-1, self.num_streams, d).float() * factors[None, :, None]).sum(dim=1).to(streams.dtype)
-
-    def read_normed(self, streams: torch.Tensor, norm_weight: torch.Tensor, *, eps: float = 1e-5, quantize: bool = False):
-        return wide_read_norm(streams, self.read_logits, norm_weight, eps=eps, quantize=quantize)
-
-    def write(self, streams: torch.Tensor, update: torch.Tensor, *, extra_update: torch.Tensor | None = None,
-              inplace: bool = False) -> torch.Tensor:
-        return wide_write(
-            streams, update, self.write_logits, self.retention_logits,
-            max_forget=self.max_forget, extra_update=extra_update, inplace=inplace,
-        )
 
     def write_and_read_norm(
         self,
