@@ -164,6 +164,13 @@ def test_tekken_bpe_detok_template_and_adversarial(synth_dir):
     # mistral_common's normalizer: a user run is one turn, and a trailing image goes first when the rest is text.
     run = [{"role": "user", "content": "a"}, {"role": "user", "content": [{"type": "text", "text": "b"}, {"type": "image_url", "image_url": {"url": "x"}}]}]
     assert tmpl.render(run, enable_thinking=False).endswith("[INST][IMG]a\n\nb[/INST]")
+    # ... so is an assistant run; tool definitions are normalized, and tool results follow the calls' order.
+    hist = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"},
+            {"role": "assistant", "content": "b", "tool_calls": [{"id": i, "function": {"name": i, "arguments": "{}"}} for i in ("c1", "c2")]},
+            {"role": "tool", "tool_call_id": "c2", "content": "R2"}, {"role": "tool", "tool_call_id": "c1", "content": "R1"}]
+    out = tmpl.render(hist, enable_thinking=False, tools=[{"type": "function", "function": {"name": "c1", "strict": True}}]).translate(UNESCAPE)
+    assert '[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "c1", "description": "", "parameters": {}}}][/AVAILABLE_TOOLS]' in out
+    assert out.endswith("[INST]q[/INST]a\n\nb[TOOL_CALLS]c1[ARGS]{}[TOOL_CALLS]c2[ARGS]{}</s>[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]")
 
 
 def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, real_tok: TekkenTokenizer):

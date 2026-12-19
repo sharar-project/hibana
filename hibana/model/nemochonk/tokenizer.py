@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import heapq
 import json
+import math
 from functools import lru_cache
 from pathlib import Path
 
@@ -246,22 +247,31 @@ def _content_text(content) -> str:
 
 
 def _merged(messages: list[dict]) -> list[dict]:
-    """Consecutive user messages as one, as mistral_common's normalizer: the text of two that meet joined by a blank
-    line; an image between them joins nothing."""
+    """Messages as rendered parts, consecutive user (or assistant) messages as one, as mistral_common's normalizer: the
+    text of two that meet joined by a blank line; an image or reasoning block between them joins nothing."""
     out: list[dict] = []
     for msg in messages:
-        if msg.get("role") != "user":
-            out.append(msg)
-            continue
-        parts = _parts(msg.get("content"))
-        if out and out[-1].get("role") == "user" and "parts" in out[-1]:
-            prev = out[-1]["parts"]
-            if parts and prev and prev[-1][0] == parts[0][0] == "text":
+        role = "tool" if msg.get("role") == "tool_results" else msg.get("role")
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning")) if role == "assistant" else None
+        parts = [("think", f"[THINK]{_esc(reasoning)}[/THINK]")] if reasoning else []
+        parts += _parts(msg.get("content"))
+        calls = list(msg.get("tool_calls") or []) if role == "assistant" else []
+        if out and role in ("user", "assistant") and out[-1]["role"] == role:
+            prev = out[-1]
+            if parts and prev["parts"] and prev["parts"][-1][0] == parts[0][0] == "text":
                 parts[0] = ("text", "\n\n" + parts[0][1])
-            prev += parts
+            prev["parts"] += parts
+            prev["calls"] += calls
         else:
-            out.append({"role": "user", "parts": parts})
+            out.append({"role": role, "parts": parts, "calls": calls, "id": msg.get("tool_call_id")})
     return out
+
+
+def _tool_spec(tool: dict) -> dict:
+    """A tool definition as mistral_common writes it: name, description ("" if none) and parameters ({} if none)."""
+    fn = tool.get("function", tool) if isinstance(tool, dict) else {}
+    return {"type": "function", "function": {"name": fn.get("name", ""), "description": fn.get("description") or "",
+                                             "parameters": fn.get("parameters") or {}}}
 
 
 class MistralChatTemplate:
@@ -293,29 +303,38 @@ class MistralChatTemplate:
             parts.append(f"[SYSTEM_PROMPT]{_content_text(messages[idx].get('content'))}[/SYSTEM_PROMPT]")
             idx += 1
         if tools:
-            parts.append(f"[AVAILABLE_TOOLS]{_esc(json.dumps(tools, ensure_ascii=False))}[/AVAILABLE_TOOLS]")
+            parts.append(f"[AVAILABLE_TOOLS]{_esc(json.dumps([_tool_spec(t) for t in tools], ensure_ascii=False))}[/AVAILABLE_TOOLS]")
         if self.has_model_settings:
             parts.append(self._settings(enable_thinking, kwargs.get("reasoning_effort"), kwargs.get("json_schema")))
 
         continue_final, rest = bool(kwargs.get("continue_final_message", False)), _merged(messages[idx:])
-        for pos, msg in enumerate(rest):
-            role = msg.get("role")
+        call_ids: list = []  # the calls the next tool results answer, as mistral_common's latest_call_ids
+        pos = 0
+        while pos < len(rest):
+            msg, role = rest[pos], rest[pos]["role"]
             if role == "user":
                 p = msg["parts"]
                 if len(p) >= 2 and p[-1][0] == "image" and all(k == "text" for k, _ in p[:-1]):
                     p = [p[-1], *p[:-1]]  # mistral_common puts a trailing image first when the rest is text
                 parts.append(f"[INST]{''.join(t for _, t in p)}[/INST]")
             elif role == "assistant":
-                reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
-                content = _content_text(msg.get("content"))
-                body = ([f"[THINK]{_esc(reasoning)}[/THINK]"] if reasoning else []) + ([content] if content else [])
-                for tc in (msg.get("tool_calls") or []):
+                body = [t for _, t in msg["parts"]]
+                for tc in msg["calls"]:
                     fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else tc
                     args = fn.get("arguments", {})
                     body.append(f"[TOOL_CALLS]{_esc(fn.get('name', ''))}[ARGS]{_esc(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))}")
+                    call_ids.append(tc.get("id"))
                 parts.append("".join(body))
                 if not (pos == len(rest) - 1 and not add_generation_prompt and continue_final):
                     parts.append("</s>")
-            elif role in ("tool", "tool_results"):
-                parts.append(f"[TOOL_RESULTS]{_content_text(msg.get('content'))}[/TOOL_RESULTS]")
+            elif role == "tool":
+                end = pos
+                while end < len(rest) and rest[end]["role"] == "tool":
+                    end += 1
+                order = {cid: i for i, cid in enumerate(call_ids)}
+                for m in sorted(rest[pos:end], key=lambda m: order.get(m["id"], math.inf)):  # in call order; stable
+                    parts.append(f"[TOOL_RESULTS]{''.join(t for _, t in m['parts'])}[/TOOL_RESULTS]")
+                call_ids, pos = [], end
+                continue
+            pos += 1
         return "".join(parts)
