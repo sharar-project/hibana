@@ -15,12 +15,12 @@ import torch.nn.functional as F
 from hibana.cache.kv_pool import KvPool
 from hibana.engine.config import current
 from hibana.engine.upload import upload
-from hibana.kernels.dsa_indexer import INDEX_NORM_EPS, INDEX_TOPK, PAGE_AUX_BYTES, fused_k_norm_scatter, fused_q_quant_scale, layernorm, select_topk
+from hibana.kernels.dsa_indexer import INDEX_TOPK, fused_k_norm_scatter, fused_q_quant_scale, layernorm, select_topk
 from hibana.kernels.mxfp8 import Mxfp8Linear
 from hibana.kernels.sparse_mqa import sparse_mqa_decode_bf16, verify_splits, write_bf16_kv_cache
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.nemochonk.attention import NemoChonkIndexer
-from hibana.model.nemochonk.config import ACTIVATION_TANH_CLAMP_SCALE
+from hibana.model.nemochonk.config import ACTIVATION_TANH_CLAMP_SCALE, INDEXER_NORM_EPS
 from hibana.model.nemochonk.model import _copy_p, _load_attention_tensor, _load_moe_tensor, _pair_mxfp8
 from hibana.model.nemochonk.moe import NemoChonkShortcutMoe
 from hibana.model.nemochonk.wide_residual import rms_norm
@@ -75,7 +75,7 @@ class NemoChonkMtpHead(nn.Module):
         self.mtp_linear: Mxfp8Linear | None = None
         self.wq = self.wk = self.wv = self.wqkv = self.wo = None
         self.indexer = NemoChonkIndexer(
-            layer_id=0, hidden_size=h, n_heads=t.indexer_n_heads, head_dim=t.indexer_head_dim, topk=self.index_topk, eps=INDEX_NORM_EPS,
+            layer_id=0, hidden_size=h, n_heads=t.indexer_n_heads, head_dim=t.indexer_head_dim, topk=self.index_topk, eps=INDEXER_NORM_EPS,
         ).to(self.device)
         self.moe = NemoChonkShortcutMoe(
             hidden_size=h, num_experts=t.num_experts, topk=t.experts_per_token, moe_intermediate_size=t.moe_intermediate_size,
@@ -86,7 +86,7 @@ class NemoChonkMtpHead(nn.Module):
 
         bf16_kv_target = dataclasses.replace(t, kv_row_bytes=0)
         self.kv = KvPool(num_pages, self.device, layer_ids=[0], dtype=torch.bfloat16, target=bf16_kv_target, padding_rows=padding_rows)
-        self.kv.register_page_aux("idx.0", (PAGE_AUX_BYTES,), torch.uint8)
+        self.kv.register_page_aux("idx.0", (t.index_row_bytes,), torch.uint8)
         self._graph_side = None
         if w is not None:
             self._load_weights(w, prefix=getattr(t, "mtp_prefix", PREFIX_MTP))

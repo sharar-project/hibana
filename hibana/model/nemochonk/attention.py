@@ -8,15 +8,16 @@ import torch.nn.functional as F
 
 from hibana.engine.context import ForwardContext
 from hibana.kernels import w3
-from hibana.kernels.dsa_indexer import INDEX_NORM_EPS, INDEX_TOPK, fused_k_norm_scatter, fused_q_quant_scale, layernorm, select_topk
+from hibana.kernels.dsa_indexer import INDEX_TOPK, fused_k_norm_scatter, fused_q_quant_scale, layernorm, select_topk
 from hibana.kernels.mxfp8 import Mxfp8Linear
 from hibana.kernels.sparse_mqa import sparse_mqa_decode_fp8, sparse_mqa_prefill_fp8, write_fp8_kv_cache
+from hibana.model.nemochonk.config import INDEXER_NORM_EPS
 
 
 class NemoChonkIndexer(nn.Module):
     """DSA Lightning Indexer with fused FP8 K scatter and ReLU MQA Top-K selection."""
 
-    def __init__(self, layer_id: int, hidden_size: int, n_heads: int = 4, head_dim: int = 128, topk: int = INDEX_TOPK, eps: float = INDEX_NORM_EPS):
+    def __init__(self, layer_id: int, hidden_size: int, n_heads: int = 4, head_dim: int = 128, topk: int = INDEX_TOPK, eps: float = INDEXER_NORM_EPS):
         super().__init__()
         self.layer_id, self.hidden_size, self.n_heads, self.head_dim, self.topk, self.eps = layer_id, hidden_size, n_heads, head_dim, topk, eps
         self.weights_scale = (head_dim ** -0.5) * (n_heads ** -0.5)
@@ -48,7 +49,7 @@ class NemoChonkAttention(nn.Module):
     """Sparse MQA NoPE attention with 528B packed FP8 KV cache."""
 
     def __init__(self, layer_id: int, hidden_size: int, num_heads: int = 16, num_kv_heads: int = 1, head_dim: int = 256,
-                 indexer_n_heads: int = 4, indexer_head_dim: int = 128, index_topk: int = INDEX_TOPK, indexer_eps: float = INDEX_NORM_EPS):
+                 indexer_n_heads: int = 4, indexer_head_dim: int = 128, index_topk: int = INDEX_TOPK, indexer_eps: float = INDEXER_NORM_EPS):
         super().__init__()
         self.layer_id, self.hidden_size, self.num_heads, self.num_kv_heads, self.head_dim = layer_id, hidden_size, num_heads, num_kv_heads, head_dim
         self.sm_scale = head_dim ** -0.5
