@@ -157,6 +157,7 @@ def test_fetch_auto_imports_portable_nemochonk_container(tmp_path, monkeypatch):
         save_file(head, str(local_dir / "w3-head.safetensors"))
 
     monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)  # the import packs on the GPU when there is one
     dest = w3_checkpoint.fetch(NEMOCHONK, tmp_path, log=lambda *_: None)
     assert calls == [(NEMOCHONK.w3_repo, NEMOCHONK.w3_revision)]
     assert dest == tmp_path / f"nemochonk-{NEMOCHONK.w3_revision[:12]}"

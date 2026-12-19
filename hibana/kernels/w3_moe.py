@@ -82,6 +82,8 @@ class W3Experts:
 
     def stacked(self, fc1: bool) -> w3.W3Weight:
         """All experts' fc1 or fc2 as one W3Weight of E * N rows (the checkpoint entry)."""
+        if (self.fc1_codebooks if fc1 else self.fc2_codebooks) is not None:
+            raise ValueError("stacked: one W3Weight cannot carry per-expert codebooks")
         p, s, r = (self.planes13, self.scales13, self.row13) if fc1 else (self.planes2, self.scales2, self.row2)
         e, n, k = p.shape[0], p.shape[1] * 32, p.shape[2] * w3.CHUNK
         return w3.W3Weight(p.reshape(e * n // 32, *p.shape[2:]), s.reshape(e * n // 32, *s.shape[2:]), r.reshape(-1),
