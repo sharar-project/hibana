@@ -11,7 +11,7 @@ from hibana.kernels.dsa_indexer import (
 )
 from hibana.kernels.sparse_mqa import (
     FP8_ROW_BYTES, HEAD_DIM, NUM_Q_HEADS, SM_SCALE, alloc_splitk_workspace,
-    sparse_mqa_decode_bf16, sparse_mqa_decode_fp8, sparse_mqa_prefill_bf16, sparse_mqa_prefill_fp8,
+    sparse_mqa_decode_bf16, sparse_mqa_decode_fp8, sparse_mqa_prefill_fp8,
     verify_splits, write_bf16_kv_cache, write_fp8_kv_cache,
 )
 
@@ -290,17 +290,13 @@ def test_k6_k7_prefill_stride1_boundaries_and_cuda_graph():
     page_aux, kv_indices, kv_indptr, row_seq, positions, _, _ = _setup_k6([190, 95], [64, 48], 64, 1515)
     npg = page_aux.shape[0]
     kv_cache = torch.zeros((npg, 64, FP8_ROW_BYTES), dtype=torch.uint8, device="cuda")
-    kp, vp = torch.zeros((npg, 64, 1, HEAD_DIM), dtype=torch.bfloat16, device="cuda"), torch.zeros((npg, 64, 1, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
     k, v = torch.randn(285, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 0.5, torch.randn(285, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 0.5
     write_fp8_kv_cache(k, v, kv_cache, kv_indices)
-    write_bf16_kv_cache(k, v, kp, vp, kv_indices)
     q_s1 = (torch.randn(112, 20, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 0.5)[:, :NUM_Q_HEADS, :]
     qo = torch.tensor([0, 64, 112], dtype=torch.int32, device="cuda")
     o_rs = sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, positions=positions)
     o_qo = sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions)
     torch.testing.assert_close(o_rs, o_qo)
-    o_bf = sparse_mqa_prefill_bf16(q_s1, kp, vp, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions)
-    assert (o_bf.float() - _ref_mqa(q_s1, kp.reshape(-1, HEAD_DIM), vp.reshape(-1, HEAD_DIM), kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, positions=positions)).abs().max().item() < 2e-2
     o_cg = torch.empty_like(q_s1)
     sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions, out=o_cg)
     g = torch.cuda.CUDAGraph()

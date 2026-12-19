@@ -17,7 +17,7 @@ from hibana.engine.config import current
 from hibana.engine.upload import upload
 from hibana.kernels.dsa_indexer import INDEX_NORM_EPS, INDEX_TOPK, PAGE_AUX_BYTES, fused_k_norm_scatter, fused_q_quant_scale, layernorm, select_topk
 from hibana.kernels.mxfp8 import Mxfp8Linear
-from hibana.kernels.sparse_mqa import sparse_mqa_decode_bf16, sparse_mqa_prefill_bf16, verify_splits, write_bf16_kv_cache
+from hibana.kernels.sparse_mqa import sparse_mqa_decode_bf16, verify_splits, write_bf16_kv_cache
 from hibana.model.flashnext.linear import TrunkLinear
 from hibana.model.nemochonk.attention import NemoChonkIndexer
 from hibana.model.nemochonk.config import ACTIVATION_TANH_CLAMP_SCALE
@@ -37,9 +37,6 @@ class _SparseSide:
     positions: torch.Tensor
     max_len: int
     selecting: bool
-    is_prefill: bool = False
-    qo_indptr: torch.Tensor | None = None
-    max_q_len: int | None = None
     scores_scratch: torch.Tensor | None = None
     topk_out: torch.Tensor | None = None
     splits: int | None = None
@@ -190,12 +187,12 @@ class NemoChonkMtpHead(nn.Module):
 
     def bind_graph_buffers(self, **kw) -> None:
         """Bind static device buffers for CUDA-graphed `forward_static()`."""
-        self._graph_side = _SparseSide(is_prefill=False, **kw)
+        self._graph_side = _SparseSide(**kw)
 
     def _build_side(self, qo_lens: list[int], kv_pages: list[torch.Tensor]) -> _SparseSide:
         dev = self.device
         kv_lens = [int(p.shape[0]) for p in kv_pages]
-        max_len, max_q_len = max(kv_lens, default=0), max(qo_lens, default=0)
+        max_len = max(kv_lens, default=0)
         kv_indices = (
             torch.empty(0, dtype=torch.int32, device=dev) if not kv_pages
             else (kv_pages[0] if len(kv_pages) == 1 else torch.cat(kv_pages)).to(device=dev, dtype=torch.int32).contiguous()
@@ -205,8 +202,7 @@ class NemoChonkMtpHead(nn.Module):
         return _SparseSide(
             kv_indices=kv_indices, kv_indptr=upload([0, *accumulate(kv_lens)], torch.int32, dev),
             row_seq=upload(row_seq_vals, torch.int32, dev), positions=upload(pos_vals, torch.int64, dev),
-            max_len=max_len, selecting=max_len > self.index_topk, is_prefill=max_q_len > 1,
-            qo_indptr=upload([0, *accumulate(qo_lens)], torch.int32, dev), max_q_len=max_q_len,
+            max_len=max_len, selecting=max_len > self.index_topk,
         )
 
     def _fuse(self, tokens: torch.Tensor, hidden: torch.Tensor) -> torch.Tensor:
@@ -245,19 +241,13 @@ class NemoChonkMtpHead(nn.Module):
                 topk=self.index_topk, max_len=side.max_len, output="pages", scores_scratch=side.scores_scratch, out=side.topk_out,
             )
 
-        if side.is_prefill:
-            attn_out = sparse_mqa_prefill_bf16(
-                q, k_pool, v_pool, topk_indices=topk_indices, kv_indices=side.kv_indices, kv_indptr=side.kv_indptr,
-                row_seq=side.row_seq, positions=side.positions, qo_indptr=side.qo_indptr, max_q_len=side.max_q_len, sm_scale=self.sm_scale,
-            )
-        else:
-            dense = topk_indices is None
-            attn_out = sparse_mqa_decode_bf16(
-                q, k_pool, v_pool, topk_indices=topk_indices,
-                kv_indices=side.kv_indices if dense else None, kv_indptr=side.kv_indptr if dense else None,
-                row_seq=side.row_seq if dense else None, positions=side.positions if dense else None,
-                sm_scale=self.sm_scale, splits=side.splits if side.splits is not None else verify_splits(t), workspace=side.splitk_workspace,
-            )
+        dense = topk_indices is None
+        attn_out = sparse_mqa_decode_bf16(
+            q, k_pool, v_pool, topk_indices=topk_indices,
+            kv_indices=side.kv_indices if dense else None, kv_indptr=side.kv_indptr if dense else None,
+            row_seq=side.row_seq if dense else None, positions=side.positions if dense else None,
+            sm_scale=self.sm_scale, splits=side.splits if side.splits is not None else verify_splits(t), workspace=side.splitk_workspace,
+        )
         return self.wo(attn_out.reshape(t, q_dim))
 
     def _layer(self, u: torch.Tensor, write_pages: torch.Tensor, side: _SparseSide) -> torch.Tensor:

@@ -12,7 +12,7 @@ Supports:
      FP8 KV cache for both dense (L <= 2048) and sparse (L > 2048).
 2. MTP BF16 Sparse MQA:
    - Reads/writes standard [N_pages, page_size, 1, 256] BF16 K/V pools using the same
-     Tensor-Core Split-K & Prefill kernels (for L <= 2048 and L > 2048), CUDA-graph safe.
+     Tensor-Core Split-K kernel (for L <= 2048 and L > 2048), CUDA-graph safe.
 """
 
 from __future__ import annotations
@@ -221,108 +221,8 @@ def sparse_mqa_decode_bf16(q: torch.Tensor, k_pool: torch.Tensor, v_pool: torch.
 
 
 # -----------------------------------------------------------------------------
-# Prefill Tensor-Core H_q=16 MQA (Triton tl.dot) over BF16 Pool & FP8 528B Pool
+# Prefill Tensor-Core H_q=16 MQA (Triton tl.dot) over the FP8 528B Pool
 # -----------------------------------------------------------------------------
-
-@triton.jit
-def _dense_mqa_prefill_paged_bf16_kernel(
-    q_ptr,
-    k_pool_ptr,
-    v_pool_ptr,
-    kv_indices_ptr,
-    qo_indptr_ptr,
-    kv_indptr_ptr,
-    positions_ptr,
-    out_ptr,
-    sq_t, sq_h,
-    sk_p, sk_o,
-    sv_p, sv_o,
-    page_size,
-    so_t, so_h,
-    sm_scale_log2,
-    H_Q: tl.constexpr,
-    T_TILE: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-):
-    """Causal dense MQA directly over paged BF16 K/V pools (for MTP BF16 prefill)."""
-    t_block = tl.program_id(0)
-    seq = tl.program_id(1)
-
-    q_start = tl.load(qo_indptr_ptr + seq)
-    q_end = tl.load(qo_indptr_ptr + seq + 1)
-    q_tok0 = q_start + t_block * T_TILE
-    if q_tok0 >= q_end:
-        return
-
-    kv_start = tl.load(kv_indptr_ptr + seq)
-    kv_end = tl.load(kv_indptr_ptr + seq + 1)
-    kv_len = kv_end - kv_start
-
-    BLOCK_M: tl.constexpr = T_TILE * H_Q
-    offs_m = tl.arange(0, BLOCK_M)
-    offs_t = q_tok0 + (offs_m // H_Q)
-    offs_h = offs_m % H_Q
-    offs_d = tl.arange(0, HEAD_DIM)
-
-    q_mask = offs_t < q_end
-    q_pos = tl.load(positions_ptr + offs_t, mask=q_mask, other=-1)
-    max_pos = tl.max(q_pos, axis=0)
-    vis_end = tl.minimum(kv_len, tl.maximum(max_pos + 1, 0))
-
-    q = tl.load(
-        q_ptr + offs_t[:, None].to(tl.int64) * sq_t + offs_h[:, None] * sq_h + offs_d[None, :],
-        mask=q_mask[:, None],
-        other=0.0,
-    )
-
-    e_max = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
-    e_sum = tl.zeros([BLOCK_M], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-
-    offs_n = tl.arange(0, BLOCK_N)
-    for n0 in range(0, vis_end, BLOCK_N):
-        n = n0 + offs_n
-        in_kv = n < kv_len
-        slots = tl.load(kv_indices_ptr + kv_start + n, mask=in_kv, other=-1).to(tl.int64)
-        valid_kv = in_kv & (slots >= 0)
-        safe_slots = tl.where(valid_kv, slots, 0)
-        pg = safe_slots // page_size
-        off = safe_slots % page_size
-
-        k = tl.load(
-            k_pool_ptr + pg[None, :] * sk_p + off[None, :] * sk_o + offs_d[:, None],
-            mask=valid_kv[None, :],
-            other=0.0,
-        )
-        qk = tl.dot(q, k) * sm_scale_log2
-        causal = q_mask[:, None] & valid_kv[None, :] & (n[None, :] <= q_pos[:, None])
-        qk = tl.where(causal, qk, -float("inf"))
-
-        tile_max = tl.max(qk, axis=1)
-        n_max = tl.maximum(e_max, tile_max)
-        safe_max = tl.where(n_max == -float("inf"), 0.0, n_max)
-        alpha = tl.where(e_max == -float("inf"), 0.0, tl.exp2(e_max - safe_max))
-        p = tl.where(causal, tl.exp2(qk - safe_max[:, None]), 0.0)
-        e_sum = e_sum * alpha + tl.sum(p, axis=1)
-        e_max = n_max
-
-        v = tl.load(
-            v_pool_ptr + pg[:, None] * sv_p + off[:, None] * sv_o + offs_d[None, :],
-            mask=valid_kv[:, None],
-            other=0.0,
-        )
-        acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
-
-    has_valid = e_sum > 0.0
-    e_sum_safe = tl.where(has_valid, e_sum, 1.0)
-    out_vals = tl.where(has_valid[:, None], acc / e_sum_safe[:, None], 0.0).to(out_ptr.dtype.element_ty)
-    tl.store(
-        out_ptr + offs_t[:, None].to(tl.int64) * so_t + offs_h[:, None] * so_h + offs_d[None, :],
-        out_vals,
-        mask=q_mask[:, None],
-    )
-
 
 @triton.jit
 def _sparse_mqa_prefill_fp8_kernel(
@@ -646,67 +546,3 @@ def sparse_mqa_prefill_fp8(
     )
     return out
 
-
-def sparse_mqa_prefill_bf16(
-    q: torch.Tensor,
-    k_pool: torch.Tensor,
-    v_pool: torch.Tensor,
-    *,
-    topk_indices: torch.Tensor | None = None,
-    kv_indices: torch.Tensor | None = None,
-    kv_indptr: torch.Tensor | None = None,
-    row_seq: torch.Tensor | None = None,
-    positions: torch.Tensor | None = None,
-    qo_indptr: torch.Tensor | None = None,
-    max_q_len: int | None = None,
-    sm_scale: float = SM_SCALE,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Variable-length Prefill MQA over MTP BF16 [N_pages, page_size, 1, 256] pools."""
-    if q.stride(-1) != 1:
-        q = q.contiguous()
-    rows, heads, dim = q.shape
-    assert heads == NUM_Q_HEADS and dim == HEAD_DIM
-    if out is None:
-        out = torch.empty((rows, heads, dim), dtype=q.dtype, device=q.device)
-    if rows == 0:
-        return out
-
-    if topk_indices is not None:
-        # Sparse over physical slot IDs (`topk_indices`).
-        return sparse_mqa_decode_bf16(
-            q, k_pool, v_pool, topk_indices=topk_indices, sm_scale=sm_scale, out=out,
-        )
-
-    assert kv_indices is not None and kv_indptr is not None and positions is not None
-    kv_indices = _as_int32_contig(kv_indices)
-    kv_indptr = _as_int32_contig(kv_indptr)
-    num_seqs = kv_indptr.shape[0] - 1
-    if qo_indptr is None:
-        assert row_seq is not None
-        qo_indptr, max_q = _qo_indptr_from_row_seq(row_seq, num_seqs, rows)
-    else:
-        qo_indptr = _as_int32_contig(qo_indptr)
-        max_q = max_q_len if max_q_len is not None else rows
-    if max_q == 0:
-        return out
-
-    kp = k_pool.squeeze(2) if k_pool.ndim == 4 else k_pool
-    vp = v_pool.squeeze(2) if v_pool.ndim == 4 else v_pool
-    page_size = kp.shape[1] if kp.ndim == 3 else 1
-    sk_o = kp.stride(1) if kp.ndim == 3 else 0
-    sv_o = vp.stride(1) if vp.ndim == 3 else 0
-
-    t_tile = 4
-    _dense_mqa_prefill_paged_bf16_kernel[(triton.cdiv(max_q, t_tile), num_seqs)](
-        q, kp, vp, kv_indices, qo_indptr, kv_indptr, positions, out,
-        q.stride(0), q.stride(1),
-        kp.stride(0), sk_o,
-        vp.stride(0), sv_o,
-        page_size,
-        out.stride(0), out.stride(1),
-        float(sm_scale) * _LOG2E,
-        H_Q=NUM_Q_HEADS, T_TILE=t_tile, BLOCK_N=32, HEAD_DIM=HEAD_DIM,
-        num_warps=4, num_stages=2,
-    )
-    return out
