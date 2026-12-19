@@ -11,6 +11,8 @@ from pathlib import Path
 
 import regex
 
+THINKING_OFF_EFFORT = "low"  # the model has no off level (low, high, max); thinking off asks for the cheapest one
+
 
 def _byte_pair_merge(piece: bytes, ranks: dict[bytes, int]) -> tuple[bytes, ...]:
     """Tiktoken-equivalent byte-pair merge over `piece` using `ranks`: the lowest-ranked pair first, the leftmost on
@@ -239,7 +241,21 @@ class MistralChatTemplate:
     def __init__(self, snap: Path, efforts: tuple[tuple[str, str], ...] = ()):
         path = snap / "tekken.json" if snap.is_dir() else snap
         self.chat_format, self.efforts = "mistral", dict(efforts) or None
-        self.has_model_settings = bool(json.loads(path.read_text(encoding="utf-8")).get("model_settings_builder")) if path.is_file() else False
+        builder = (json.loads(path.read_text(encoding="utf-8")).get("model_settings_builder") or {}) if path.is_file() else {}
+        effort = builder.get("reasoning_effort") or {}
+        self.has_model_settings = bool(builder)
+        self.effort_values, self.effort_default = tuple(effort.get("values") or ()), effort.get("default")
+        self.effort_off = THINKING_OFF_EFFORT if THINKING_OFF_EFFORT in self.effort_values else self.effort_default
+
+    def _settings(self, enable_thinking: bool, effort) -> str:
+        """The [MODEL_SETTINGS] block mistral_common writes once, before the first turn: a level it accepts, always."""
+        settings = {}
+        if self.effort_values:
+            settings["reasoning_effort"] = (self.effort_off if not enable_thinking else
+                                            effort if effort in self.effort_values else self.effort_default)
+        if not settings:
+            return ""
+        return f"[MODEL_SETTINGS]{json.dumps(settings, ensure_ascii=False)}[/MODEL_SETTINGS]"
 
     def render(self, messages: list[dict], *, add_generation_prompt: bool = True, enable_thinking: bool = False, tools: list | None = None, **kwargs) -> str:
         parts, idx = ["<s>"], 0
@@ -249,11 +265,7 @@ class MistralChatTemplate:
         if tools:
             parts.append(f"[AVAILABLE_TOOLS]{json.dumps(tools, ensure_ascii=False)}[/AVAILABLE_TOOLS]")
         if self.has_model_settings:
-            effort = kwargs.get("reasoning_effort")
-            if not enable_thinking:
-                parts.append('[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS]')
-            elif isinstance(effort, str) and effort in ("low", "high", "max"):
-                parts.append(f'[MODEL_SETTINGS]{json.dumps({"reasoning_effort": effort})}[/MODEL_SETTINGS]')
+            parts.append(self._settings(enable_thinking, kwargs.get("reasoning_effort")))
 
         continue_final, rest = bool(kwargs.get("continue_final_message", False)), messages[idx:]
         for pos, msg in enumerate(rest):

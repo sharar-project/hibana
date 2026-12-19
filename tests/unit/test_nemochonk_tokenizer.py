@@ -168,7 +168,9 @@ def test_real_tekken_v15_canonical_vectors_and_template(real_tekken_dir: Path, r
 
     tmpl = MistralChatTemplate(real_tekken_dir, tuple(nc_cfg.TEMPLATE_EFFORTS.items()))
     assert tmpl.chat_format == "mistral" and tmpl.has_model_settings
-    assert tmpl.render([{"role": "user", "content": "hi"}], enable_thinking=False) == '<s>[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS][INST]hi[/INST]'
+    assert tmpl.render([{"role": "user", "content": "hi"}], enable_thinking=False) == '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST]'
+    for eff in (None, "none", "bogus"):  # no level or one the model lacks: tekken.json's default, as mistral_common
+        assert tmpl.render([{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort=eff) == '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]hi[/INST]'
     for eff in ("low", "high", "max"):
         assert f'[MODEL_SETTINGS]{{"reasoning_effort": "{eff}"}}[/MODEL_SETTINGS]' in tmpl.render([{"role": "user", "content": "hi"}], enable_thinking=True, reasoning_effort=eff)
     assert "[INST][IMG]Describe[/INST]" in tmpl.render([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "Describe"}]}], enable_thinking=False)
