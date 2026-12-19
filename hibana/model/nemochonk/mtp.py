@@ -171,7 +171,6 @@ class NemoChonkMtpHead(nn.Module):
                 self.mtp_linear, self.wq, self.wk, self.wv, self.wo,
                 self.indexer.wq_b, self.moe.shared_experts.w1, self.moe.shared_experts.w2,
                 self.moe.routed_down_fp8, self.moe.routed_up_fp8,
-                self.moe.routed_down_nf12, self.moe.routed_up_nf12,
             ) if m is not None
         )
         param_bytes = sum(

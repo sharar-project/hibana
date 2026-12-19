@@ -222,7 +222,7 @@ def main() -> None:
             return self_f.w2(act)
         return orig_ffn_fwd(self_f, x, prequantized=prequantized)
 
-    def hooked_moe_lp(self_s, x, fp8_lin, nf12_w, bf16_w, w3_w=None):
+    def hooked_moe_lp(self_s, x, fp8_lin, bf16_w, w3_w=None):
         li = moe_map.get(id(self_s))
         if li is not None and bf16_w is not None:
             if bf16_w is self_s.routed_expert_down_proj:
@@ -233,7 +233,7 @@ def main() -> None:
                 nm = None
             if nm is not None and nm in want:
                 _add_cov(matrices, rows, probes, nm, x, state["is_probe"])
-        return orig_moe_lp(self_s, x, fp8_lin, nf12_w, bf16_w, w3_w)
+        return orig_moe_lp(self_s, x, fp8_lin, bf16_w, w3_w)
 
     NemoChonkGdp.prefill = hooked_gdp_prefill
     NemoChonkGdp._finish = hooked_gdp_finish

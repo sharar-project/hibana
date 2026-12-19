@@ -450,7 +450,7 @@ def test_prefill_sm121_fused_up_quant_parity_and_graph(M):
     assert _cos(_cg(lambda: mxfp4_moe(x, ids, wts, w1, s1, w2, s2, clamp_scale=16.0, scales_swizzled=True)), eager) >= 0.99999
 
 
-def test_shortcut_moe_pack_fused_projections_nf12_fp8():
+def test_shortcut_moe_pack_fused_projections_fp8():
     from hibana.model.nemochonk.moe import NemoChonkShortcutMoe
 
     dev, (h, e, inter, latent, topk) = torch.device("cuda"), (3072, 64, 4096, 768, 10)
@@ -465,8 +465,7 @@ def test_shortcut_moe_pack_fused_projections_nf12_fp8():
     moe.pack_fused_projections("bf16")
     xs = {m: torch.randn((m, h), dtype=torch.bfloat16, device=dev) * 0.5 for m in (1, 4, 6, 9, 24, 48, 64)}
     ref = {m: moe.forward_routed(x) for m, x in xs.items()}
-    for mode in ("nf12", "fp8"):
-        moe.pack_fused_projections(mode)
-        assert all(_cos(moe.forward_routed(x), ref[m]) >= 0.99 for m, x in xs.items())
-        warm9 = moe.forward_routed(xs[9])
-        assert torch.equal(_cg(lambda: moe.forward_routed(xs[9])), warm9)
+    moe.pack_fused_projections("fp8")
+    assert all(_cos(moe.forward_routed(x), ref[m]) >= 0.99 for m, x in xs.items())
+    warm9 = moe.forward_routed(xs[9])
+    assert torch.equal(_cg(lambda: moe.forward_routed(xs[9])), warm9)
