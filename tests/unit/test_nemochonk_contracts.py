@@ -131,6 +131,7 @@ def test_nemochonk_launch_settings_and_preflight(tmp_path, monkeypatch):
     assert EngineConfig.from_env(fast.engine_env(None)).draft_head == "w2"
     for kw, msg in (({"overrides": {"HIBANA_KV_FORMAT": "nvfp4"}}, "FP8 KV cache only"), ({"tp": 2}, "one Spark"),
                     ({"overrides": {"HIBANA_SSM_STATE": "int8"}}, "HIBANA_SSM_STATE must be fp32"),
+                    ({"overrides": {"HIBANA_DRAFT_VOCAB": "32768"}}, "no reduced draft vocabulary"),
                     ({"overrides": {"HIBANA_NEMOCHONK_LM_HEAD": "int4"}}, "HIBANA_NEMOCHONK_LM_HEAD"),
                     ({"overrides": {"HIBANA_NEMOCHONK_TRUNK": "int4"}}, "HIBANA_NEMOCHONK_TRUNK")):
         with pytest.raises(ValueError, match=msg):
