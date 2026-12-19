@@ -388,8 +388,7 @@ class NemoChonkReference:
 def _apply_profile_config(profile: str, ssd_dir: str) -> tuple[dict, dict[str, str]]:
     from hibana.launch import preflight, settings as launch_settings
 
-    settings = launch_settings.resolve("nemochonk", profile=profile, env={})
-    resolved = settings.values
+    resolved = launch_settings.resolve("nemochonk", profile=profile, env={}).values
     b_raw = resolved.get("HIBANA_MOE_BUDGET", "0")
     p_str, b_str = b_raw.split(":", 1) if ":" in b_raw else ("0", b_raw)
     w3_decode = resolved.get("HIBANA_W3_DECODE", "0") == "1"
