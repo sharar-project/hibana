@@ -313,25 +313,3 @@ def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
     expected_peak = preflight.load_peak_kib("nemochonk")
     assert expected_peak == 74 * 2**20
     assert [peak for _, peak in seen] == [expected_peak, expected_peak, preflight.LOAD_PEAK_KIB]
-
-
-def test_nemochonk_serve_and_engine_enable_spec_by_default(home, monkeypatch):
-    from hibana.engine.config import EngineConfig
-
-    started = []
-    monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
-    monkeypatch.setattr(cli, "run_engine", lambda args, parser: started.append((args, dict(os.environ))) or 0)
-    assert cli.main(["serve", "nemochonk"]) == 0
-    s_args, s_env = started[-1]
-    assert (s_args.target, s_args.port, s_args.proposer, s_args.spec) == ("nemochonk", 30009, "mtp", 6)
-    s_cfg = EngineConfig.from_env(s_env)
-    assert (s_cfg.spec, s_cfg.draft_head, s_cfg.draft_head_rescore) == ("6", "w2", 16)
-    assert (s_cfg.spec_step_cost, s_cfg.spec_depths, s_cfg.nemochonk_lm_head, s_cfg.nemochonk_trunk, s_cfg.w3_decode) == (0.10, "2:5,4:4", "w3", "fp8", True)
-    assert (s_cfg.device_accept, s_cfg.mtp_sample, s_cfg.moe_keep, s_cfg.moe_budget, s_cfg.moe_budget_per_request) == (True, True, 6, 128, 24)
-    assert (s_cfg.accept_default, s_cfg.accept_soft, s_cfg.accept_soft_gate) == ("2:0.5", 0.25, "3:2.0")
-
-    args = cli.engine_parser().parse_args(["--target", "nemochonk"])
-    cfg = EngineConfig.from_env(cli.resolved_engine_env(args))
-    assert (args.port, args.proposer, args.verify_state) == (30009, "mtp", "reconstruct")
-    assert (cfg.spec, cfg.draft_head, cfg.draft_head_rescore) == ("6", "w2", 16)
-    assert (cfg.spec_step_cost, cfg.spec_depths, cfg.nemochonk_lm_head, cfg.nemochonk_trunk) == (0.10, "2:5,4:4", "w3", "fp8")

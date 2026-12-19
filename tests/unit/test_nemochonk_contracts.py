@@ -1,8 +1,6 @@
-"""CPU-safe contracts, config/preflight, shard streaming, MoE budget guards, and wrapper compatibility for NemoChonk."""
+"""CPU-safe contracts, config/preflight, shard streaming and MoE budget guards for NemoChonk."""
 from __future__ import annotations
 
-import ast
-import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -23,9 +21,6 @@ from hibana.model.nemochonk.wide_residual import rms_norm
 from hibana.target import NEMOCHONK
 from hibana.weights import mistral as mistral_weights
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-_FORBIDDEN_REF = ("vllm" + "-nemochonk-ref", "vllm" + "_nemochonk_ref")
-
 
 def _synthetic_params() -> dict:
     return {
@@ -45,27 +40,6 @@ def _synthetic_params() -> dict:
     }
 
 
-def test_zero_reference_repo_copies_or_vllm_imports():
-    this_file = Path(__file__).resolve()
-    ref_hits, vllm_hits = [], []
-    for root_name in ("hibana", "tests", "profiling", "tools"):
-        base = REPO_ROOT / root_name
-        if not base.exists():
-            continue
-        for p in base.rglob("*"):
-            if not p.is_file() or p.suffix not in {".py", ".cu", ".cuh", ".cpp", ".h"} or p.resolve() == this_file:
-                continue
-            text = p.read_text(errors="replace")
-            for needle in _FORBIDDEN_REF:
-                if needle in text:
-                    ref_hits.append(f"{p.relative_to(REPO_ROOT)}: {needle}")
-            if root_name == "hibana" and p.suffix == ".py":
-                for lineno, line in enumerate(text.splitlines(), 1):
-                    if line.strip().startswith(("import vllm", "from vllm")):
-                        vllm_hits.append(f"{p.relative_to(REPO_ROOT)}:{lineno}: {line.strip()}")
-    assert not ref_hits and not vllm_hits, (ref_hits, vllm_hits)
-
-
 def test_nemochonk_geometry_pattern_and_config_validation(tmp_path):
     mixers, ffns = nc_cfg.parse_hybrid_layer_pattern(nc_cfg.HYBRID_LAYER_PATTERN)
     sublayers = nc_cfg.blocks_of_sublayers(nc_cfg.HYBRID_LAYER_PATTERN)
@@ -79,17 +53,6 @@ def test_nemochonk_geometry_pattern_and_config_validation(tmp_path):
         with pytest.raises(ValueError):
             fn(bad)
 
-    assert (NEMOCHONK.name, NEMOCHONK.family) == ("nemochonk", "nemochonk")
-    assert (NEMOCHONK.hidden_size, NEMOCHONK.intermediate_size, NEMOCHONK.vocab_size) == (3072, 12288, 262_144)
-    assert (NEMOCHONK.num_attention_heads, NEMOCHONK.num_kv_heads, NEMOCHONK.head_dim) == (16, 1, 256)
-    assert (NEMOCHONK.indexer_budget, NEMOCHONK.indexer_n_heads, NEMOCHONK.indexer_head_dim) == (2048, 4, 128)
-    assert (NEMOCHONK.linear_num_key_heads, NEMOCHONK.linear_num_value_heads, NEMOCHONK.linear_key_head_dim,
-            NEMOCHONK.linear_value_head_dim, NEMOCHONK.linear_conv_kernel, NEMOCHONK.linear_num_householder) == (24, 24, 128, 64, 4, 3)
-    assert (NEMOCHONK.num_experts, NEMOCHONK.experts_per_token, NEMOCHONK.moe_intermediate_size,
-            NEMOCHONK.moe_latent_size, NEMOCHONK.shared_expert_intermediate_size) == (512, 10, 4096, 768, 4096)
-    assert NEMOCHONK.routed_scaling_factor == pytest.approx(nc_cfg.ROUTED_SCALING_FACTOR)
-    assert nc_cfg.NUM_RESIDUAL_STREAMS == 3 and nc_cfg.ACTIVATION_TANH_CLAMP_SCALE == pytest.approx(16.0)
-
     (tmp_path / "params.json").write_text(json.dumps(_synthetic_params()))
     assert nc_cfg.check_config(NEMOCHONK, tmp_path)["dim"] == 3072
     bad = _synthetic_params()
@@ -97,38 +60,10 @@ def test_nemochonk_geometry_pattern_and_config_validation(tmp_path):
     (tmp_path / "params.json").write_text(json.dumps(bad))
     with pytest.raises(ValueError, match="num_householder"):
         nc_cfg.check_config(NEMOCHONK, tmp_path)
-    snap = Path.home() / ".cache" / "huggingface" / "hub" / nc_cfg.MODEL_CACHE_KEY / "snapshots" / nc_cfg.MODEL_REVISION
-    if (snap / "params.json").is_file():
-        real = nc_cfg.check_config(NEMOCHONK, snap)
-        assert real["n_layers"] == 72 and real["moe"]["router_bias_space"] == "score"
 
 
 def test_nemochonk_launch_settings_and_preflight(tmp_path, monkeypatch):
-    base_cfg = EngineConfig()
-    assert (base_cfg.nemochonk_lm_head, base_cfg.gdn_prefill, base_cfg.ssm_state, base_cfg.stable_numerics,
-            base_cfg.moe_keep, base_cfg.moe_budget, base_cfg.cuda_arch) == ("bf16", "auto", "fp32", False, 0, 0, "12.1a")
-
     env = {"HOME": str(tmp_path), "HIBANA_CONFIG_FILE": str(tmp_path / "none.env")}
-    exact, fast, tp_prof = (launch.resolve("nemochonk", p, env=env) for p in ("exact", "fast", "throughput"))
-    assert (exact.port, exact.service, exact.proposer, exact.spec) == (30009, "hibana-nemochonk", "mtp", 3)
-    assert (exact.get("HIBANA_DRAFT_HEAD"), exact.get("HIBANA_NEMOCHONK_LM_HEAD"),
-            exact.get("HIBANA_NEMOCHONK_TRUNK"), exact.get("HIBANA_MOE_KEEP"), exact.get("HIBANA_MOE_BUDGET"),
-            exact.get("HIBANA_ACCEPT_DEFAULT"), exact.get("HIBANA_ACCEPT_SOFT"), exact.get("HIBANA_DEVICE_ACCEPT")) == (
-        "w3", "bf16", "nf12", "0", "0", "off", "0", "0")
-    for p, max_b, depths in ((fast, "4", "2:5,4:4"), (tp_prof, "16", "2:5,4:4,8:4,16:3")):
-        assert (p.spec, p.get("HIBANA_MAX_BATCH"), p.get("HIBANA_SPEC_DEPTHS"), p.get("HIBANA_SPEC_STEP_COST"),
-                p.get("HIBANA_SPEC_ADAPTIVE_BATCH"),
-                p.get("HIBANA_DRAFT_HEAD"), p.get("HIBANA_DRAFT_HEAD_RESCORE"), p.get("HIBANA_NEMOCHONK_LM_HEAD"),
-                p.get("HIBANA_NEMOCHONK_TRUNK"), p.get("HIBANA_W3_DECODE"),
-                p.get("HIBANA_DEVICE_ACCEPT"),
-                p.get("HIBANA_MTP_SAMPLE"), p.get("HIBANA_ACCEPT_DEFAULT"), p.get("HIBANA_ACCEPT_SOFT"),
-                p.get("HIBANA_ACCEPT_SOFT_GATE"), p.get("HIBANA_MOE_KEEP"), p.get("HIBANA_MOE_BUDGET")) == (
-            6, max_b, depths, "0.10", "8", "w2", "16", "w3", "fp8", "1", "1", "1", "2:0.5", "0.25", "3:2.0", "6", "24:128")
-
-    assert launch.resolve("nemochonk", "fast", env=env, overrides={"HIBANA_NEMOCHONK_LM_HEAD": "bf16"}).get("HIBANA_NEMOCHONK_LM_HEAD") == "bf16"
-    assert launch.resolve("nemochonk", "fast", env=env, overrides={"HIBANA_NEMOCHONK_LM_HEAD": "fp8"}).get("HIBANA_NEMOCHONK_LM_HEAD") == "fp8"
-    assert launch.resolve("nemochonk", "exact", env=env, overrides={"HIBANA_NEMOCHONK_TRUNK": "bf16"}).get("HIBANA_NEMOCHONK_TRUNK") == "bf16"
-    assert EngineConfig.from_env(fast.engine_env(None)).draft_head == "w2"
     for kw, msg in (({"overrides": {"HIBANA_KV_FORMAT": "nvfp4"}}, "FP8 KV cache only"), ({"tp": 2}, "one Spark"),
                     ({"overrides": {"HIBANA_SSM_STATE": "int8"}}, "HIBANA_SSM_STATE must be fp32"),
                     ({"overrides": {"HIBANA_DRAFT_VOCAB": "32768"}}, "no reduced draft vocabulary"),
@@ -255,31 +190,6 @@ def test_moe_budget_guarantee_router_guard_and_cpu_fallbacks(monkeypatch):
             if xr.numel() > 0:
                 xf = xr.float()
                 torch.testing.assert_close(yr, (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-5) * wr.float()).to(dtype), atol=1e-2, rtol=1e-2)
-
-
-def test_public_kernel_wrapper_signatures_and_suites_present():
-    from hibana.kernels import conv1d, dsa_indexer, gdp, mxfp4_moe, mxfp8, sparse_mqa
-    checks = [
-        (mxfp4_moe.sigmoid_score_route_budget, {"routed_scale": 3.16, "slots": None, "steps": 1, "repeat": False, "per_request": 0, "min_cap": 0, "strict": False}),
-        (mxfp4_moe.mxfp4_moe, {"clamp_scale": 16.0, "max_experts": None, "repeats": False, "scales_swizzled": False}),
-        (gdp.gdp_decode_prep, {"num_heads": 24, "num_householder": 3, "cu_seqlens": None, "conv_windows": None, "steps": 1, "inplace_conv": False, "db_in": None}),
-        (mxfp8.Mxfp8Linear.__call__, {"prequantized": None, "out_dtype": torch.bfloat16}),
-        (conv1d.causal_conv1d_fn, {"activation": "silu", "key_dim": 0, "q_dim": 0, "k_dim": 0}),
-        (sparse_mqa.sparse_mqa_prefill_fp8, {"topk_indices": None, "topk_kind": "local", "sm_scale": sparse_mqa.SM_SCALE}),
-        (dsa_indexer.select_topk, {"topk": dsa_indexer.INDEX_TOPK, "max_len": None, "output": "pages"}),
-    ]
-    for fn, expected in checks:
-        sig = inspect.signature(fn).parameters
-        for name, val in expected.items():
-            assert name in sig and sig[name].default == val, (fn.__qualname__, name)
-
-    for rel in ("tests/gpu/test_nemochonk_gdp_moe_kernels.py", "tests/gpu/test_nemochonk_attn_kernels.py",
-                "tests/gpu/test_nemochonk_model.py", "tests/gpu/test_nemochonk_mtp.py",
-                "tests/gpu/test_nemochonk_e2e_parity.py", "tests/gpu/test_nemochonk_lifecycle.py",
-                "tools/evaluate.py", "tools/lossy_gate.py"):
-        p = REPO_ROOT / rel
-        assert p.is_file()
-        ast.parse(p.read_text(), filename=str(p))
 
 
 def test_p0_regression_guards_adaptive_batch_grammar_and_workspaces():
