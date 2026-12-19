@@ -4,8 +4,7 @@
 //  1. Fused KV quantize+scatter into paged 528B uint8 pool:
 //     [K0_e4m3(128) | K1_e4m3(128) | V0_e4m3(128) | V1_e4m3(128) | sk0, sk1, sv0, sv1 (4x fp32)]
 //  2. Fused BF16 KV scatter into [N_pages, page_size, 1, 256] pools (MTP).
-//  3. Fast dequantize-gather from 528B FP8 pool to BF16 workspace [M, 2, 256].
-//  4. CUDA-graph safe Split-K Tensor-Core (m16n8k16) sparse & dense attention for both
+//  3. CUDA-graph safe Split-K Tensor-Core (m16n8k16) sparse & dense attention for both
 //     Target FP8 528B KV and MTP BF16 KV.
 
 #include <cuda_bf16.h>
@@ -56,8 +55,7 @@ __device__ __forceinline__ float subwarp8_reduce_sum(float v) {
   return v;
 }
 
-__device__ __forceinline__ float ue8m0_pow2_scale(float amax, float amax_floor) {
-  amax = fmaxf(amax, amax_floor);
+__device__ __forceinline__ float ue8m0_pow2_scale(float amax) {
   float scale = amax / FP8_MAX;
   uint32_t bits = (__float_as_uint(scale) + 0x007FFFFFu) & 0x7F800000u;
   return __uint_as_float(bits);
@@ -125,7 +123,7 @@ __global__ void write_fp8_kv_528_kernel(
     const __nv_bfloat16* __restrict__ key, int64_t k_s0,
     const __nv_bfloat16* __restrict__ value, int64_t v_s0,
     uint8_t* __restrict__ cache, int64_t page_size, int64_t c_s0, int64_t c_s1,
-    const SLOT_T* __restrict__ slots, int64_t num_tokens, float amax_floor) {
+    const SLOT_T* __restrict__ slots, int64_t num_tokens) {
   const int64_t tok = blockIdx.x;
   if (tok >= num_tokens) return;
   const int64_t slot = static_cast<int64_t>(slots[tok]);
@@ -145,7 +143,7 @@ __global__ void write_fp8_kv_528_kernel(
   float x3 = __bfloat162float(kb[3]);
 
   float amax = warp_reduce_max(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
-  float scale = ue8m0_pow2_scale(amax, amax_floor);
+  float scale = ue8m0_pow2_scale(amax);
   float inv_scale = (scale == 0.0f) ? 0.0f : (1.0f / scale);
 
   uint8_t* dst = cache + (slot / page_size) * c_s0 + (slot % page_size) * c_s1;
@@ -188,49 +186,9 @@ __global__ void write_bf16_kv_paged_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 3. Fast Dequantize-Gather (528B FP8 -> BF16 [M, 2, 256])
-// -----------------------------------------------------------------------------
-
-template <typename SLOT_T>
-__global__ void dequant_fp8_kv_528_kernel(
-    const uint8_t* __restrict__ cache, int64_t page_size, int64_t c_s0, int64_t c_s1,
-    const SLOT_T* __restrict__ slots, int64_t num_rows,
-    __nv_bfloat16* __restrict__ ws_kv, int64_t ws_s0) {
-  const int64_t r = blockIdx.x;
-  if (r >= num_rows) return;
-  const int warp = threadIdx.x >> 5;  // 0:K0, 1:K1, 2:V0, 3:V1
-  const int lane = threadIdx.x & 31;
-  const int64_t slot = static_cast<int64_t>(slots[r]);
-  __nv_bfloat16* dst = ws_kv + r * ws_s0 + warp * GROUP_DIM + lane * 4;
-
-  if (slot < 0) {
-    *reinterpret_cast<uint2*>(dst) = make_uint2(0, 0);
-    return;
-  }
-
-  const uint8_t* src = cache + (slot / page_size) * c_s0 + (slot % page_size) * c_s1;
-  const uint32_t codes = *reinterpret_cast<const uint32_t*>(src + warp * GROUP_DIM + lane * 4);
-  float scale = 0.0f;
-  if (lane == 0) scale = *reinterpret_cast<const float*>(src + 512 + warp * 4);
-  scale = __shfl_sync(0xffffffffu, scale, 0);
-
-  __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(codes & 0xFFFFu), __NV_E4M3);
-  __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(codes >> 16), __NV_E4M3);
-  float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-  float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-  __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * scale, f0.y * scale);
-  __nv_bfloat162 b1 = __floats2bfloat162_rn(f1.x * scale, f1.y * scale);
-
-  uint2 out_pack;
-  out_pack.x = *reinterpret_cast<const uint32_t*>(&b0);
-  out_pack.y = *reinterpret_cast<const uint32_t*>(&b1);
-  *reinterpret_cast<uint2*>(dst) = out_pack;
-}
-
-// -----------------------------------------------------------------------------
-// 4. Split-K Tensor-Core (m16n8k16) Sparse & Dense Attention Kernel
+// 3. Split-K Tensor-Core (m16n8k16) Sparse & Dense Attention Kernel
 //    Handles BOTH Target FP8 528B KV (IS_FP8=true) AND MTP BF16 KV (IS_FP8=false),
-//    and BOTH Sparse topk_indices (IS_DENSE=false, TOPK_KIND=0:pages,1:local,2:flat)
+//    and BOTH Sparse topk_indices (IS_DENSE=false, TOPK_KIND=0:pages,1:local)
 //    AND Dense causal (IS_DENSE=true).
 // -----------------------------------------------------------------------------
 
@@ -245,15 +203,13 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
     int64_t page_size,
     // Sparse indices (when !IS_DENSE)
     const int32_t* __restrict__ topk_indices, int64_t idx_s0, int index_topk,
-    const int32_t* __restrict__ topk_lengths,
-    // Page table (when IS_DENSE or TOPK_KIND in {1, 2})
+    // Page table (when IS_DENSE or TOPK_KIND == 1)
     const int32_t* __restrict__ kv_indices, const int32_t* __restrict__ kv_indptr,
     const ROW_T* __restrict__ row_seq, const POS_T* __restrict__ positions,
     // Output buffers
     float* __restrict__ mid_out, int64_t mo_s0, int64_t mo_s1, int64_t mo_s2,
     float* __restrict__ mid_lse, int64_t ml_s0, int64_t ml_s1,
     __nv_bfloat16* __restrict__ direct_out, int64_t do_s0, int64_t do_s1,
-    float* __restrict__ direct_lse, int64_t dl_s0,
     float sm_scale_log2, int splits) {
   extern __shared__ uint8_t smem[];
 
@@ -305,8 +261,7 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
       const int seq = static_cast<int>(row_seq[cur_q]);
       dense_base = static_cast<int64_t>(kv_indptr[seq]);
     }
-    eff_len = (topk_lengths != nullptr) ? min(topk_lengths[cur_q], index_topk) : index_topk;
-    if (eff_len < 0) eff_len = 0;
+    eff_len = index_topk;
   }
 
   const int split_chunk = (eff_len + splits - 1) / splits;
@@ -343,12 +298,9 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
       return static_cast<int64_t>(__ldg(kv_indices + dense_base + k_idx));
     } else if constexpr (TOPK_KIND == 0) {
       return static_cast<int64_t>(__ldg(topk_indices + cur_q * idx_s0 + k_idx));
-    } else if constexpr (TOPK_KIND == 1) {
-      const int32_t idx = __ldg(topk_indices + cur_q * idx_s0 + k_idx);
-      return (idx < 0) ? -1 : static_cast<int64_t>(__ldg(kv_indices + dense_base + idx));
     } else {
       const int32_t idx = __ldg(topk_indices + cur_q * idx_s0 + k_idx);
-      return (idx < 0) ? -1 : static_cast<int64_t>(__ldg(kv_indices + idx));
+      return (idx < 0) ? -1 : static_cast<int64_t>(__ldg(kv_indices + dense_base + idx));
     }
   };
 
@@ -645,9 +597,6 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
                                                        has0 ? acc[nt][1] * inv0 : 0.0f);
         *reinterpret_cast<__nv_bfloat162*>(direct_out + cur_q * do_s0 + group_id * do_s1 + col) = out_bf;
       }
-      if (warp == 0 && tid_in_grp == 0 && direct_lse != nullptr) {
-        direct_lse[cur_q * dl_s0 + group_id] = has0 ? (max0 + log2f(sum0)) * LOGE2 : CUDART_INF_F;
-      }
     }
     if (group_id + 8 < n_heads) {
 #pragma unroll
@@ -656,9 +605,6 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
         __nv_bfloat162 out_bf = __floats2bfloat162_rn(has1 ? acc[nt][2] * inv1 : 0.0f,
                                                        has1 ? acc[nt][3] * inv1 : 0.0f);
         *reinterpret_cast<__nv_bfloat162*>(direct_out + cur_q * do_s0 + (group_id + 8) * do_s1 + col) = out_bf;
-      }
-      if (warp == 0 && tid_in_grp == 0 && direct_lse != nullptr) {
-        direct_lse[cur_q * dl_s0 + group_id + 8] = has1 ? (max1 + log2f(sum1)) * LOGE2 : CUDART_INF_F;
       }
     }
   } else {
@@ -688,14 +634,13 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
 }
 
 // -----------------------------------------------------------------------------
-// 5. Split-K Merge Kernel
+// 4. Split-K Merge Kernel
 // -----------------------------------------------------------------------------
 
 __global__ void sparse_mqa_merge_kernel(
     const float* __restrict__ mid_out, int64_t mo_s0, int64_t mo_s1, int64_t mo_s2,
     const float* __restrict__ mid_lse, int64_t ml_s0, int64_t ml_s1,
     __nv_bfloat16* __restrict__ out, int64_t out_s0, int64_t out_s1,
-    float* __restrict__ lse_out, int64_t lo_s0,
     int n_heads, int splits) {
   const int64_t cur_q = blockIdx.x;
   const int head = blockIdx.y;
@@ -710,9 +655,6 @@ __global__ void sparse_mqa_merge_kernel(
   if (max_lse == -CUDART_INF_F) {
     *reinterpret_cast<__nv_bfloat162*>(out + cur_q * out_s0 + head * out_s1 + tid * 2) =
         __floats2bfloat162_rn(0.0f, 0.0f);
-    if (tid == 0 && lse_out != nullptr) {
-      lse_out[cur_q * lo_s0 + head] = CUDART_INF_F;
-    }
     return;
   }
 
@@ -730,9 +672,6 @@ __global__ void sparse_mqa_merge_kernel(
   const float inv = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
   *reinterpret_cast<__nv_bfloat162*>(out + cur_q * out_s0 + head * out_s1 + tid * 2) =
       __floats2bfloat162_rn(acc0 * inv, acc1 * inv);
-  if (tid == 0 && lse_out != nullptr) {
-    lse_out[cur_q * lo_s0 + head] = (sum_w > 0.0f) ? (max_lse + logf(sum_w)) : CUDART_INF_F;
-  }
 }
 
 size_t splitk_smem_bytes(bool is_fp8) {
@@ -775,7 +714,7 @@ inline void dispatch_slot_t(const torch::Tensor& slots, FN&& fn) {
 }
 
 void write_fp8_kv_528(
-    torch::Tensor key, torch::Tensor value, torch::Tensor kv_cache, torch::Tensor slots, double scale_floor) {
+    torch::Tensor key, torch::Tensor value, torch::Tensor kv_cache, torch::Tensor slots) {
   const c10::cuda::CUDAGuard guard(key.device());
   TORCH_CHECK(key.is_cuda() && value.is_cuda() && kv_cache.is_cuda() && slots.is_cuda());
   TORCH_CHECK(key.dtype() == torch::kBFloat16 && value.dtype() == torch::kBFloat16);
@@ -787,13 +726,12 @@ void write_fp8_kv_528(
   int64_t page_size, c_s0, c_s1;
   auto cache = unpack_paged(kv_cache, page_size, c_s0, c_s1);
   auto stream = c10::cuda::getCurrentCUDAStream(key.device().index());
-  const float amax_floor = FP8_MAX * static_cast<float>(scale_floor);
   dispatch_slot_t(slots, [&](auto slot_dummy) {
     using SLOT_T = decltype(slot_dummy);
     write_fp8_kv_528_kernel<SLOT_T><<<T, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(k2.data_ptr()), k2.stride(0),
         reinterpret_cast<const __nv_bfloat16*>(v2.data_ptr()), v2.stride(0),
-        cache.data_ptr<uint8_t>(), page_size, c_s0, c_s1, slots.data_ptr<SLOT_T>(), T, amax_floor);
+        cache.data_ptr<uint8_t>(), page_size, c_s0, c_s1, slots.data_ptr<SLOT_T>(), T);
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -821,37 +759,18 @@ void write_bf16_kv(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void dequant_fp8_kv_528(torch::Tensor kv_cache, torch::Tensor slots, torch::Tensor ws_kv) {
-  const c10::cuda::CUDAGuard guard(kv_cache.device());
-  TORCH_CHECK(kv_cache.is_cuda() && slots.is_cuda() && ws_kv.is_cuda());
-  const int64_t M = slots.size(0);
-  if (M == 0) return;
-  int64_t page_size, c_s0, c_s1;
-  auto cache = unpack_paged(kv_cache, page_size, c_s0, c_s1);
-  auto ws2 = ws_kv.reshape({M, 2 * HEAD_DIM});
-  auto stream = c10::cuda::getCurrentCUDAStream(kv_cache.device().index());
-  dispatch_slot_t(slots, [&](auto slot_dummy) {
-    using SLOT_T = decltype(slot_dummy);
-    dequant_fp8_kv_528_kernel<SLOT_T><<<M, 128, 0, stream>>>(
-        cache.data_ptr<uint8_t>(), page_size, c_s0, c_s1, slots.data_ptr<SLOT_T>(), M,
-        reinterpret_cast<__nv_bfloat16*>(ws2.data_ptr()), ws2.stride(0));
-  });
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
 void sparse_mqa_fwd(
     torch::Tensor q,
     c10::optional<torch::Tensor> fp8_cache_opt,
     c10::optional<torch::Tensor> k_pool_opt,
     c10::optional<torch::Tensor> v_pool_opt,
     c10::optional<torch::Tensor> topk_indices_opt,
-    c10::optional<torch::Tensor> topk_lengths_opt,
     c10::optional<torch::Tensor> kv_indices_opt,
     c10::optional<torch::Tensor> kv_indptr_opt,
     c10::optional<torch::Tensor> row_seq_opt,
     c10::optional<torch::Tensor> positions_opt,
     torch::Tensor mid_out, torch::Tensor mid_lse,
-    torch::Tensor out, c10::optional<torch::Tensor> lse_opt,
+    torch::Tensor out,
     double sm_scale, int64_t splits, int64_t topk_kind) {
   const int64_t T = q.size(0);
   const int n_heads = static_cast<int>(q.size(1));
@@ -887,15 +806,10 @@ void sparse_mqa_fwd(
   const int32_t* idx_ptr = is_dense ? nullptr : topk_indices_opt->data_ptr<int32_t>();
   const int64_t idx_s0 = is_dense ? 0 : topk_indices_opt->stride(0);
   const int index_topk = is_dense ? 0 : static_cast<int>(topk_indices_opt->size(1));
-  const int32_t* tlen_ptr = topk_lengths_opt.has_value() ? topk_lengths_opt->data_ptr<int32_t>() : nullptr;
 
-  const bool need_kvi = is_dense || (topk_kind == 1 || topk_kind == 2);
-  const bool need_kvp = is_dense || (topk_kind == 1);
-  const int32_t* kvi_ptr = need_kvi ? kv_indices_opt->data_ptr<int32_t>() : nullptr;
-  const int32_t* kvp_ptr = need_kvp ? kv_indptr_opt->data_ptr<int32_t>() : nullptr;
-
-  float* lse_ptr = lse_opt.has_value() ? lse_opt->data_ptr<float>() : nullptr;
-  int64_t dl_s0 = lse_opt.has_value() ? lse_opt->stride(0) : 0;
+  const bool need_kv = is_dense || (topk_kind == 1);
+  const int32_t* kvi_ptr = need_kv ? kv_indices_opt->data_ptr<int32_t>() : nullptr;
+  const int32_t* kvp_ptr = need_kv ? kv_indptr_opt->data_ptr<int32_t>() : nullptr;
 
   const c10::cuda::CUDAGuard guard(q.device());
   const int dev_idx = q.device().index();
@@ -922,12 +836,12 @@ void sparse_mqa_fwd(
         reinterpret_cast<const __nv_bfloat16*>(q.data_ptr()), q.stride(0), q.stride(1), n_heads,
         fp8_ptr, fp8_s0, fp8_s1,
         kp_ptr, kp_s0, kp_s1, vp_ptr, vp_s0, vp_s1, page_size,
-        idx_ptr, idx_s0, index_topk, tlen_ptr,
+        idx_ptr, idx_s0, index_topk,
         kvi_ptr, kvp_ptr, r_ptr, p_ptr,
         mid_out.data_ptr<float>(), mid_out.stride(0), mid_out.stride(1), mid_out.stride(2),
         mid_lse.data_ptr<float>(), mid_lse.stride(0), mid_lse.stride(1),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), out.stride(0), out.stride(1),
-        lse_ptr, dl_s0, sm_scale_log2, static_cast<int>(splits));
+        sm_scale_log2, static_cast<int>(splits));
   };
 
   auto dispatch_dt = [&](auto fp8_tag, auto dense_tag, auto kind_tag) {
@@ -952,13 +866,11 @@ void sparse_mqa_fwd(
   if (is_fp8) {
     if (is_dense) dispatch_dt(std::true_type{}, std::true_type{}, std::integral_constant<int, 0>{});
     else if (topk_kind == 0) dispatch_dt(std::true_type{}, std::false_type{}, std::integral_constant<int, 0>{});
-    else if (topk_kind == 1) dispatch_dt(std::true_type{}, std::false_type{}, std::integral_constant<int, 1>{});
-    else dispatch_dt(std::true_type{}, std::false_type{}, std::integral_constant<int, 2>{});
+    else dispatch_dt(std::true_type{}, std::false_type{}, std::integral_constant<int, 1>{});
   } else {
     if (is_dense) dispatch_dt(std::false_type{}, std::true_type{}, std::integral_constant<int, 0>{});
     else if (topk_kind == 0) dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
-    else if (topk_kind == 1) dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 1>{});
-    else dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{});
+    else dispatch_dt(std::false_type{}, std::false_type{}, std::integral_constant<int, 1>{});
   }
 
   if (splits > 1) {
@@ -967,7 +879,7 @@ void sparse_mqa_fwd(
         mid_out.data_ptr<float>(), mid_out.stride(0), mid_out.stride(1), mid_out.stride(2),
         mid_lse.data_ptr<float>(), mid_lse.stride(0), mid_lse.stride(1),
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), out.stride(0), out.stride(1),
-        lse_ptr, dl_s0, n_heads, static_cast<int>(splits));
+        n_heads, static_cast<int>(splits));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -975,6 +887,5 @@ void sparse_mqa_fwd(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("write_fp8_kv_528", &write_fp8_kv_528);
   m.def("write_bf16_kv", &write_bf16_kv);
-  m.def("dequant_fp8_kv_528", &dequant_fp8_kv_528);
   m.def("sparse_mqa_fwd", &sparse_mqa_fwd);
 }

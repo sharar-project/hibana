@@ -26,7 +26,7 @@ from hibana.kernels.attention_plan import AttentionGeometry, AttentionPlanner
 from hibana.kernels.dsa_indexer import INDEX_NORM_EPS
 from hibana.kernels.gdp import AcceptedState
 from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
-from hibana.kernels.sparse_mqa import dequantize_fp8_kv, write_fp8_kv_cache
+from hibana.kernels.sparse_mqa import write_fp8_kv_cache
 from hibana.model.nemochonk.attention import NemoChonkAttention
 from hibana.model.nemochonk.gdp import NemoChonkGdp
 from hibana.model.nemochonk.model import NemoChonk, load_nemochonk
@@ -91,7 +91,7 @@ def _ref_forward_seq(model: NemoChonk, token_ids: torch.Tensor) -> tuple[torch.T
             q = _ref_mxfp8_linear(attn_in, a.wq).view(t, a.num_heads, a.head_dim)
             tkv, tsl = torch.empty((t, 1, 1, 528), dtype=torch.uint8, device=dev), torch.arange(t, dtype=torch.int32, device=dev)
             write_fp8_kv_cache(_ref_mxfp8_linear(attn_in, a.wk).to(torch.bfloat16).view(t, 1, a.head_dim), _ref_mxfp8_linear(attn_in, a.wv).to(torch.bfloat16).view(t, 1, a.head_dim), tkv, tsl)
-            kvd = dequantize_fp8_kv(tkv, tsl).float()
+            kvd = (tkv[..., :512].contiguous().view(torch.float8_e4m3fn).float().view(t, 4, 128) * tkv[..., 512:].contiguous().view(torch.float32).view(t, 4, 1)).view(t, 2, 256)
             k, v, idx = kvd[:, 0], kvd[:, 1], a.indexer
             kw = F.linear(attn_in, idx.wk_weights_proj)
             kn = F.layer_norm(kw[:, :idx.head_dim].float(), (idx.head_dim,), idx.k_norm_weight.float(), idx.k_norm_bias.float(), eps=INDEX_NORM_EPS)

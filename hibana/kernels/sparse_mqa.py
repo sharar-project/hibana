@@ -28,10 +28,8 @@ from hibana.kernels.builds import load_cuda_extension
 
 FP8_ROW_BYTES = 528
 NUM_Q_HEADS = 16
-NUM_KV_HEADS = 1
 HEAD_DIM = 256
 SM_SCALE = HEAD_DIM ** -0.5  # 1/16
-TOPK = 2048
 _LOG2E = 1.4426950408889634
 
 _SRC = Path(__file__).resolve().parent / "csrc" / "sparse_mqa.cu"
@@ -95,7 +93,7 @@ def _splitk_workspace(device: torch.device, rows: int, splits: int, heads: int) 
 
 
 # -----------------------------------------------------------------------------
-# KV Cache Writers & Dequantizers
+# KV Cache Writers
 # -----------------------------------------------------------------------------
 
 def _as_int32_contig(t: torch.Tensor) -> torch.Tensor:
@@ -115,8 +113,6 @@ def write_fp8_kv_cache(
     value: torch.Tensor,
     kv_cache: torch.Tensor,
     slots: torch.Tensor,
-    *,
-    scale_floor: float = 0.0,
 ) -> None:
     """Fused quantize (4x128 UE8M0 FP8) + scatter into paged 528B uint8 pool.
 
@@ -128,7 +124,6 @@ def write_fp8_kv_cache(
         _as_stride1_kv(value),
         kv_cache,
         slots if slots.is_contiguous() else slots.contiguous(),
-        float(scale_floor),
     )
 
 
@@ -152,27 +147,11 @@ def write_bf16_kv_cache(
     )
 
 
-def dequantize_fp8_kv(
-    kv_cache: torch.Tensor,
-    slots: torch.Tensor,
-    *,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Dequantize 528-byte FP8 KV cache rows at `slots` into [M, 2, 256] BF16."""
-    m = slots.shape[0]
-    if out is None:
-        out = torch.empty((m, 2, HEAD_DIM), dtype=torch.bfloat16, device=kv_cache.device)
-    if m == 0:
-        return out
-    _module().dequant_fp8_kv_528(kv_cache, slots if slots.is_contiguous() else slots.contiguous(), out)
-    return out
-
-
 # -----------------------------------------------------------------------------
 # Decode / Verify Split-K Tensor-Core Sparse & Dense Attention (CUDA-Graph Safe)
 # -----------------------------------------------------------------------------
 
-_TOPK_KIND_MAP = {"pages": 0, "local": 1, "flat": 2}
+_TOPK_KIND_MAP = {"pages": 0, "local": 1}
 
 
 def _run_splitk(
@@ -183,7 +162,6 @@ def _run_splitk(
     v_pool: torch.Tensor | None = None,
     topk_indices: torch.Tensor | None = None,
     topk_kind: str = "pages",
-    topk_lengths: torch.Tensor | None = None,
     kv_indices: torch.Tensor | None = None,
     kv_indptr: torch.Tensor | None = None,
     row_seq: torch.Tensor | None = None,
@@ -192,7 +170,6 @@ def _run_splitk(
     splits: int | None = None,
     workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
     out: torch.Tensor | None = None,
-    lse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if q.stride(-1) != 1:
         q = q.contiguous()
@@ -217,13 +194,9 @@ def _run_splitk(
     kind_id = _TOPK_KIND_MAP[topk_kind]
     if topk_indices is not None:
         topk_indices = _as_int32_contig(topk_indices)
-        if topk_lengths is not None:
-            topk_lengths = _as_int32_contig(topk_lengths)
-        if kind_id in (1, 2):
-            assert kv_indices is not None
-            kv_indices = _as_int32_contig(kv_indices)
         if kind_id == 1:
-            assert kv_indptr is not None and row_seq is not None
+            assert kv_indices is not None and kv_indptr is not None and row_seq is not None
+            kv_indices = _as_int32_contig(kv_indices)
             kv_indptr = _as_int32_contig(kv_indptr)
     else:
         assert kv_indices is not None and kv_indptr is not None and row_seq is not None and positions is not None
@@ -231,8 +204,8 @@ def _run_splitk(
         kv_indptr = _as_int32_contig(kv_indptr)
 
     _module().sparse_mqa_fwd(
-        q, fp8_cache, k_pool, v_pool, topk_indices, topk_lengths, kv_indices, kv_indptr,
-        row_seq, positions, mid_out, mid_lse, out, lse, float(sm_scale), int(splits), int(kind_id),
+        q, fp8_cache, k_pool, v_pool, topk_indices, kv_indices, kv_indptr,
+        row_seq, positions, mid_out, mid_lse, out, float(sm_scale), int(splits), int(kind_id),
     )
     return out
 
@@ -406,7 +379,7 @@ def _sparse_mqa_prefill_fp8_kernel(
             valid = mask_n & (idx >= 0)
             slots = idx.to(tl.int64)
         else:
-            k_pos = (idx + kv_base) if TOPK_KIND == 1 else idx
+            k_pos = idx + kv_base
             in_k = mask_n & (idx >= 0) & (k_pos >= 0) & (k_pos < kv_total_len)
             slots = tl.load(kv_indices_ptr + tl.where(in_k, k_pos, 0), mask=in_k, other=-1).to(tl.int64)
             valid = in_k & (slots >= 0)
@@ -587,16 +560,14 @@ def sparse_mqa_prefill_fp8(
     qo_indptr: torch.Tensor | None = None,
     max_q_len: int | None = None,
     sm_scale: float = SM_SCALE,
-    workspace: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Variable-length direct FP8 Prefill MQA over 528B FP8 KV pool (zero dequant workspace).
 
     - Dense mode (`topk_indices is None`, L <= 2048): tiled causal direct-FP8 Tensor-Core MQA.
     - Sparse mode (`topk_indices` provided, L > 2048): direct-FP8 Tensor-Core MQA over
-      `topk_kind in ("local", "flat", "pages")`.
+      `topk_kind in ("local", "pages")`.
     """
-    del workspace
     if q.stride(-1) != 1:
         q = q.contiguous()
     rows, heads, dim = q.shape
@@ -614,8 +585,8 @@ def sparse_mqa_prefill_fp8(
     page_size_one = page_size == 1
 
     if topk_indices is not None:
-        assert topk_kind in ("pages", "local", "flat"), f"Unsupported topk_kind {topk_kind!r}"
-        if topk_kind in ("local", "flat"):
+        assert topk_kind in ("pages", "local"), f"Unsupported topk_kind {topk_kind!r}"
+        if topk_kind == "local":
             assert kv_indices is not None
             if kv_indices.shape[0] == 0:
                 out.zero_()

@@ -10,7 +10,7 @@ from hibana.kernels.dsa_indexer import (
     PAGE_AUX_BYTES, WEIGHTS_SCALE, fused_k_norm_scatter, fused_q_quant_scale, layernorm, score_mqa, select_topk,
 )
 from hibana.kernels.sparse_mqa import (
-    FP8_ROW_BYTES, HEAD_DIM, NUM_Q_HEADS, SM_SCALE, alloc_splitk_workspace, dequantize_fp8_kv,
+    FP8_ROW_BYTES, HEAD_DIM, NUM_Q_HEADS, SM_SCALE, alloc_splitk_workspace,
     sparse_mqa_decode_bf16, sparse_mqa_decode_fp8, sparse_mqa_prefill_bf16, sparse_mqa_prefill_fp8,
     verify_splits, write_bf16_kv_cache, write_fp8_kv_cache,
 )
@@ -197,19 +197,20 @@ def test_k6_cuda_graph_capture_and_replay():
 
 
 @pytest.mark.parametrize("page_size", [1, 64])
-def test_k7_write_and_dequant_fp8_528(page_size):
+def test_k7_write_fp8_528(page_size):
     torch.manual_seed(606 + page_size)
     T, npg = 45, max(12, (61 + page_size - 1) // page_size)
     kv_cache = torch.zeros((npg, page_size, FP8_ROW_BYTES), dtype=torch.uint8, device="cuda")
     slots = torch.randperm(npg * page_size, device="cuda", dtype=torch.int32)[:T]
     slots[2], slots[18] = -1, -1
-    write_fp8_kv_cache(torch.randn(T, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 3.0,
-                       torch.randn(T, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 2.0, kv_cache, slots)
-    rk, rv = _dequant_fp8_528(kv_cache)
-    valid = slots[slots >= 0]
-    deq = dequantize_fp8_kv(kv_cache, valid)
-    torch.testing.assert_close(deq[:, 0].float(), rk[valid.long()], rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(deq[:, 1].float(), rv[valid.long()], rtol=1e-2, atol=1e-2)
+    k, v = torch.randn(T, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 3.0, torch.randn(T, 1, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 2.0
+    write_fp8_kv_cache(k, v, kv_cache, slots)
+    valid = slots >= 0
+    for got, src in zip(_dequant_fp8_528(kv_cache), (k, v)):
+        ref_q, ref_s = _ref_quant_e4m3_ue8m0(src.view(T, 2, HEAD_DIM // 2))
+        assert torch.equal(got[slots[valid].long()], (ref_q.float() * ref_s[..., None]).view(T, HEAD_DIM)[valid])
+    written = torch.zeros(npg * page_size, dtype=torch.bool, device="cuda").index_fill_(0, slots[valid].long(), True)
+    assert not kv_cache.reshape(-1, FP8_ROW_BYTES)[~written].any()
 
 
 @pytest.mark.parametrize("seq_lens,rows_per_seq,page_size", [([128, 1900], 1, 1), ([64, 1500, 2048], 4, 64)])
@@ -295,7 +296,7 @@ def test_k6_k7_prefill_stride1_boundaries_and_cuda_graph():
     write_bf16_kv_cache(k, v, kp, vp, kv_indices)
     q_s1 = (torch.randn(112, 20, HEAD_DIM, device="cuda", dtype=torch.bfloat16) * 0.5)[:, :NUM_Q_HEADS, :]
     qo = torch.tensor([0, 64, 112], dtype=torch.int32, device="cuda")
-    o_rs = sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, positions=positions, workspace=None)
+    o_rs = sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, positions=positions)
     o_qo = sparse_mqa_prefill_fp8(q_s1, kv_cache, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions)
     torch.testing.assert_close(o_rs, o_qo)
     o_bf = sparse_mqa_prefill_bf16(q_s1, kp, vp, kv_indices=kv_indices, kv_indptr=kv_indptr, qo_indptr=qo, max_q_len=64, positions=positions)
