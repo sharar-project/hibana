@@ -230,16 +230,38 @@ def _esc(text: str) -> str:
     return text.translate(_ESCAPE)
 
 
+def _parts(content) -> list[tuple[str, str]]:
+    """A message's content as ("text", escaped text) and ("image", "[IMG]") parts, empty text dropped."""
+    out = []
+    for item in [content] if isinstance(content, str) else content if isinstance(content, list) else ():
+        if isinstance(item, dict) and item.get("type") in ("image_url", "input_image", "image"):
+            out.append(("image", "[IMG]"))
+        elif text := item if isinstance(item, str) else item.get("text") if isinstance(item, dict) and item.get("type") == "text" else "":
+            out.append(("text", _esc(text)))
+    return out
+
+
 def _content_text(content) -> str:
-    if isinstance(content, str):
-        return _esc(content)
-    if isinstance(content, list):
-        return "".join(
-            _esc(item) if isinstance(item, str)
-            else (_esc(item.get("text", "")) if item.get("type") == "text" else "[IMG]" if item.get("type") in ("image_url", "input_image", "image") else "")
-            for item in content if isinstance(item, (str, dict))
-        )
-    return ""
+    return "".join(t for _, t in _parts(content))
+
+
+def _merged(messages: list[dict]) -> list[dict]:
+    """Consecutive user messages as one, as mistral_common's normalizer: the text of two that meet joined by a blank
+    line; an image between them joins nothing."""
+    out: list[dict] = []
+    for msg in messages:
+        if msg.get("role") != "user":
+            out.append(msg)
+            continue
+        parts = _parts(msg.get("content"))
+        if out and out[-1].get("role") == "user" and "parts" in out[-1]:
+            prev = out[-1]["parts"]
+            if parts and prev and prev[-1][0] == parts[0][0] == "text":
+                parts[0] = ("text", "\n\n" + parts[0][1])
+            prev += parts
+        else:
+            out.append({"role": "user", "parts": parts})
+    return out
 
 
 class MistralChatTemplate:
@@ -267,19 +289,22 @@ class MistralChatTemplate:
 
     def render(self, messages: list[dict], *, add_generation_prompt: bool = True, enable_thinking: bool = False, tools: list | None = None, **kwargs) -> str:
         parts, idx = ["<s>"], 0
-        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-            parts.append(f"[SYSTEM_PROMPT]{_content_text(messages[0].get('content'))}[/SYSTEM_PROMPT]")
-            idx = 1
+        while idx < len(messages) and isinstance(messages[idx], dict) and messages[idx].get("role") == "system":
+            parts.append(f"[SYSTEM_PROMPT]{_content_text(messages[idx].get('content'))}[/SYSTEM_PROMPT]")
+            idx += 1
         if tools:
             parts.append(f"[AVAILABLE_TOOLS]{_esc(json.dumps(tools, ensure_ascii=False))}[/AVAILABLE_TOOLS]")
         if self.has_model_settings:
             parts.append(self._settings(enable_thinking, kwargs.get("reasoning_effort"), kwargs.get("json_schema")))
 
-        continue_final, rest = bool(kwargs.get("continue_final_message", False)), messages[idx:]
+        continue_final, rest = bool(kwargs.get("continue_final_message", False)), _merged(messages[idx:])
         for pos, msg in enumerate(rest):
             role = msg.get("role")
             if role == "user":
-                parts.append(f"[INST]{_content_text(msg.get('content'))}[/INST]")
+                p = msg["parts"]
+                if len(p) >= 2 and p[-1][0] == "image" and all(k == "text" for k, _ in p[:-1]):
+                    p = [p[-1], *p[:-1]]  # mistral_common puts a trailing image first when the rest is text
+                parts.append(f"[INST]{''.join(t for _, t in p)}[/INST]")
             elif role == "assistant":
                 reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
                 content = _content_text(msg.get("content"))

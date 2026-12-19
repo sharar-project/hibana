@@ -172,7 +172,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         `boundary` the token position where its last message starts: `SamplingParams.message_boundary`, 0 if unknown,
         and the prompt's images for the engine: api/media.py, which with `decode` also checks that new ones decode).
         The boundary costs one more render, of the conversation without its last message, and no second encode."""
-        folded = fold_system_messages(_tool_arguments_as_objects(messages))
+        folded = fold_system_messages(_tool_arguments_as_objects(messages), merge_leading=chat_format != "mistral")
         images = []
         if vision is not None:
             folded, images = await asyncio.to_thread(media.prepare, folded, vision, decode)
@@ -756,10 +756,11 @@ def _message_boundary(tok, rendered: str, head: str) -> tuple[list[int], int]:
     return ids, len(prefix) if 0 < len(prefix) < len(ids) and list(ids[:len(prefix)]) == prefix else 0
 
 
-def fold_system_messages(messages: list[dict]) -> list[dict]:
+def fold_system_messages(messages: list[dict], merge_leading: bool = True) -> list[dict]:
     """The template accepts one system message, first. Clients send more:
     several leading ones (OpenCode) and instructions later in the
-    conversation (Claude Code). Merge the leading run; render a later one in
+    conversation (Claude Code). Merge the leading run (unless `merge_leading`
+    is False: a template that writes each); render a later one in
     place as a user turn in <system-reminder> tags, which keeps the prefix
     before it (and its cache) unchanged. Developer messages have the same
     semantics as system messages."""
@@ -769,7 +770,7 @@ def fold_system_messages(messages: list[dict]) -> list[dict]:
     while lead < len(messages) and isinstance(messages[lead], dict) and messages[lead].get("role") == "system":
         lead += 1
     out = []
-    if lead > 1:
+    if lead > 1 and merge_leading:
         out.append({"role": "system", "content": "\n\n".join(t for t in (_text_of(m.get("content")) for m in messages[:lead]) if t)})
     else:
         out += messages[:lead]
