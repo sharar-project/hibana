@@ -56,8 +56,9 @@ __device__ __forceinline__ float subwarp8_reduce_sum(float v) {
 }
 
 __device__ __forceinline__ float ue8m0_pow2_scale(float amax) {
-  float scale = amax / FP8_MAX;
+  float scale = __fdiv_rn(amax, FP8_MAX);
   uint32_t bits = (__float_as_uint(scale) + 0x007FFFFFu) & 0x7F800000u;
+  if (bits > 0x7F000000u) bits = 0x7F000000u;
   return __uint_as_float(bits);
 }
 

@@ -30,9 +30,10 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 __device__ __forceinline__ float subwarp8_sum(float v) {
-  v += __shfl_xor_sync(0xffffffffu, v, 4);
-  v += __shfl_xor_sync(0xffffffffu, v, 2);
-  v += __shfl_xor_sync(0xffffffffu, v, 1);
+  const uint32_t mask = 0xffu << ((threadIdx.x & 31) & ~7);
+  v += __shfl_xor_sync(mask, v, 4);
+  v += __shfl_xor_sync(mask, v, 2);
+  v += __shfl_xor_sync(mask, v, 1);
   return v;
 }
 
@@ -215,7 +216,9 @@ __global__ void __launch_bounds__(128) gdp_decode_prep_kernel(const PrepParams p
   const int seqlen = p.steps;
   if (seqlen <= 0) return;
 
-  const bool fast_cs = (p.stride_cs2 == 1) && (p.stride_cs1 == 3) && (c0 + kPrepConvBlock <= p.D);
+  const bool fast_cs =
+      (p.stride_cs2 == 1) && (p.stride_cs1 == 3) && ((p.stride_cs0 & 1) == 0) &&
+      ((reinterpret_cast<uintptr_t>(p.conv_state) & 3u) == 0) && (c0 + kPrepConvBlock <= p.D);
   __nv_bfloat16 s0_b[4], s1_b[4], s2_b[4];
 
   if (fast_cs) {
@@ -293,7 +296,10 @@ __global__ void __launch_bounds__(128) gdp_decode_prep_kernel(const PrepParams p
     step_and_store(bos, fast_cs, p.conv_state + static_cast<int64_t>(slot) * p.stride_cs0,
                    p.stride_cs0, p.stride_cs1, p.stride_cs2);
   } else {
-    const bool fast_win = fast_cs && (p.stride_win3 == 1) && (p.stride_win2 == 3);
+    const bool fast_win =
+        fast_cs && (p.stride_win3 == 1) && (p.stride_win2 == 3) &&
+        ((p.stride_win0 & 1) == 0) && ((p.stride_win1 & 1) == 0) &&
+        ((reinterpret_cast<uintptr_t>(p.conv_windows) & 3u) == 0);
     for (int t = 0; t < seqlen; ++t) {
       step_and_store(bos + t, fast_win,
                      p.conv_windows + static_cast<int64_t>(b) * p.stride_win0 + static_cast<int64_t>(t) * p.stride_win1,
@@ -687,6 +693,7 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
   p.conv_state = reinterpret_cast<__nv_bfloat16*>(conv_state.data_ptr()); p.conv_w = bf16_ptr(conv_w);
   p.slots = slots.data_ptr<int32_t>();
   p.is_verify = conv_windows.has_value();
+  TORCH_CHECK(p.is_verify || steps == 1, "gdp_decode_prep: multi-step calls require conv_windows");
   if (p.is_verify) {
     TORCH_CHECK(conv_windows->dtype() == torch::kBFloat16 && conv_windows->size(2) == D && conv_windows->size(3) == 3);
     p.conv_windows = reinterpret_cast<__nv_bfloat16*>(conv_windows->data_ptr());

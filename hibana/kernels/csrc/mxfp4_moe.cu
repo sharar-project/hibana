@@ -504,8 +504,9 @@ __global__ void __launch_bounds__(128) tc_plan_and_quant_x_kernel(const TcMoePar
         vals[2 * i + 1] = f.y;
         mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
       }
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const uint32_t quad_mask = 0xfu << ((tid & 31) & ~3);
+      mx = fmaxf(mx, __shfl_xor_sync(quad_mask, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(quad_mask, mx, 2));
       float inv;
       const int e8m0 = tc_e8m0_from_amax(mx, inv);
 

@@ -19,7 +19,7 @@ W3_REPO = "shadowpa0327/NemoChonk-Nano-95B-A7B-W3-GPTQ"
 W3_REVISION = "04150d4b3e32aea675ce1ae85e7c25a083b72c81"  # GPTQ W3: 40 mixers + 28 MoE layers (14,336 experts) + LM head
 # The container carries no codebook per expert: the import guesses lloyd or zero8 from code histograms, and this pins
 # the guess at W3_REVISION (`nemochonk_w3_import.check_expert_codebooks`; empty: checked by nothing, with a warning).
-W3_EXPERT_CODEBOOKS_SHA256 = ""
+W3_EXPERT_CODEBOOKS_SHA256 = "ce83d646585b2cf4de1afec6b1793a52f805be2a8fd1112f377a07cdce7b018c"
 
 STOP_TOKEN_IDS = (2,)  # </s> in tekken.json
 TEXT_TOKENS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")  # special tokens decoded for MistralParser

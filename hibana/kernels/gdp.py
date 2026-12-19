@@ -229,6 +229,11 @@ def gdp_verify(
     if scale is None:
         scale = q.shape[-1] ** -0.5
     idx = _as_i32(initial_state_indices)
+    inter_idx = (
+        _as_i32(intermediate_state_indices)
+        if (intermediate_states_buffer is not None and intermediate_state_indices is not None)
+        else None
+    )
     ring_idx = (
         _as_i32(intermediate_state_indices if intermediate_state_indices is not None else torch.arange(idx.numel(), dtype=torch.int32, device=q.device))
         if cache_ring
@@ -238,7 +243,7 @@ def gdp_verify(
         q, k, v, decay, beta_logits, A_log, dt_bias, float(scale),
         initial_state_source, idx, False,
         intermediate_states_buffer,
-        intermediate_state_indices if intermediate_states_buffer is not None else None,
+        inter_idx,
         replayssm_rawk if cache_ring else None,
         replayssm_rawv if cache_ring else None,
         replayssm_g if cache_ring else None,

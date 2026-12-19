@@ -25,6 +25,17 @@ _V15_PATTERN = (
 _ESCAPE, UNESCAPE = {ord("["): "\ue001", ord("<"): "\ue002"}, {ord("\ue001"): "[", ord("\ue002"): "<"}
 
 
+class _RenderedPrompt(str):
+    """String returned by MistralChatTemplate.render(); preserves itself across media.Markers split/replace so raw
+    encode() / /v1/completions never mutates literal U+E001/U+E002 characters."""
+
+    def split(self, sep: str | None = None, maxsplit: int = -1) -> list[_RenderedPrompt]:
+        return [_RenderedPrompt(p) for p in super().split(sep, maxsplit)]
+
+    def replace(self, old: str, new: str, count: int = -1) -> _RenderedPrompt:
+        return _RenderedPrompt(super().replace(old, new, count))
+
+
 def _byte_pair_merge(piece: bytes, ranks: dict[bytes, int]) -> tuple[bytes, ...]:
     """Tiktoken-equivalent byte-pair merge over `piece` using `ranks`: the lowest-ranked pair first, the leftmost on
     ties. A heap of (rank, start) keeps a long chunk at O(n log n) where rescanning the pairs per merge is O(n^2)."""
@@ -190,8 +201,12 @@ class TekkenTokenizer:
         for m in self._pattern.finditer(text, pos):
             yield m.start(), m.group(0)
 
-    def _encode_plain(self, text: str, base_offset: int, ids: list[int], offsets: list[tuple[int, int]] | None) -> None:
-        shift, ranks, text = self.num_special_tokens, self._ranks, text.translate(UNESCAPE)
+    def _encode_plain(
+        self, text: str, base_offset: int, ids: list[int], offsets: list[tuple[int, int]] | None, *, unescape: bool = False
+    ) -> None:
+        shift, ranks = self.num_special_tokens, self._ranks
+        if unescape:
+            text = text.translate(UNESCAPE)
         for start, chunk in self._chunks(text):
             chunk_bytes = chunk.encode("utf-8")
             parts = self._bpe_parts(chunk_bytes)
@@ -215,20 +230,21 @@ class TekkenTokenizer:
         if not text:
             return []
         ids: list[int] = []
+        unescape = isinstance(text, _RenderedPrompt)
         if self._special_re is None:
-            self._encode_plain(text, 0, ids, offsets)
+            self._encode_plain(text, 0, ids, offsets, unescape=unescape)
             return ids
         pos = 0
         for m in self._special_re.finditer(text):
             start, end = m.span()
             if start > pos:
-                self._encode_plain(text[pos:start], pos, ids, offsets)
+                self._encode_plain(text[pos:start], pos, ids, offsets, unescape=unescape)
             ids.append(self._special_str_to_id[m.group(0)])
             if offsets is not None:
                 offsets.append((start, end))
             pos = end
         if pos < len(text):
-            self._encode_plain(text[pos:], pos, ids, offsets)
+            self._encode_plain(text[pos:], pos, ids, offsets, unescape=unescape)
         return ids
 
     def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
@@ -353,7 +369,7 @@ class MistralChatTemplate:
                     body.append(f"[TOOL_CALLS]{_esc(fn.get('name', ''))}[ARGS]{_esc(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))}")
                     call_ids.append(tc.get("id"))
                 parts.append("".join(body))
-                if not (pos == len(rest) - 1 and not add_generation_prompt and continue_final):
+                if not (pos == len(rest) - 1 and continue_final):
                     parts.append("</s>")
             elif role == "tool":
                 end = pos
@@ -368,4 +384,4 @@ class MistralChatTemplate:
                 call_ids, pos = [], end
                 continue
             pos += 1
-        return "".join(parts)
+        return _RenderedPrompt("".join(parts))

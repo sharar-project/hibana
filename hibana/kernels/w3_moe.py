@@ -244,8 +244,12 @@ def reference(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: t
             g, u = h1[:, inter:], h1[:, :inter]
             if capped:
                 h = GATE_CAP * torch.tanh(g / GATE_CAP) * torch.sigmoid(g) * UP_CAP * torch.tanh(u / UP_CAP)
+            elif gate:
+                h = F.silu(g) * u
             else:
-                h = F.silu(g) * u if gate else torch.relu(h1).square()
+                if experts.row2.shape[1] == 768 and inter == 4096:
+                    h1 = (16.0 * torch.tanh(h1 / 16.0)).to(torch.bfloat16).float()
+                h = torch.relu(h1).square()
             h = h.to(torch.bfloat16)
             out[r] += float(weights[r, k]) * (quant(h, "h") @ w2.T)[0]
     return out.to(torch.bfloat16)

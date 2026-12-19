@@ -233,10 +233,10 @@ def _mxfp8_bf16_small_m_dot_kernel(
     stride_x, stride_w, stride_ws, stride_y,
     M, N: tl.constexpr, K: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-    ACT_RELU2: tl.constexpr, CLAMP_SCALE: tl.constexpr,
+    ACT_RELU2: tl.constexpr, CLAMP_SCALE: tl.constexpr, OUT_FP32: tl.constexpr = False,
 ):
-    n0 = tl.program_id(0) * BN
-    m0 = tl.program_id(1) * BM
+    n0 = tl.program_id(0).to(tl.int64) * BN
+    m0 = tl.program_id(1).to(tl.int64) * BM
     rm = m0 + tl.arange(0, BM)
     rn = n0 + tl.arange(0, BN)
     mmask = rm < M
@@ -266,7 +266,11 @@ def _mxfp8_bf16_small_m_dot_kernel(
         clamped = (CLAMP_SCALE * libdevice.tanh(acc * (1.0 / CLAMP_SCALE))).to(tl.bfloat16).to(tl.float32)
         r = tl.maximum(0.0, clamped)
         acc = r * r
-    tl.store(Y + rm[:, None] * stride_y + rn[None, :], acc.to(tl.bfloat16), mask=mmask[:, None] & nmask[None, :])
+    tl.store(
+        Y + rm[:, None] * stride_y + rn[None, :],
+        acc if OUT_FP32 else acc.to(tl.bfloat16),
+        mask=mmask[:, None] & nmask[None, :],
+    )
 
 
 def _small_m_gemm(
@@ -286,7 +290,7 @@ def _small_m_gemm(
         return mxfp8_small_m_cuda(
             x, w, w_scale, act_relu2=act_relu2, clamp_scale=clamp_scale, out_dtype=out_dtype
         )
-    out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    out = torch.empty((m, n), dtype=out_dtype, device=x.device)
     bk = min(256, max(128, triton.next_power_of_2(k)))
     if n <= 1024 and n >= 16:
         bn = 16
@@ -297,9 +301,10 @@ def _small_m_gemm(
         x.stride(0), w.stride(0), w_scale.stride(0), out.stride(0),
         m, N=n, K=k, BM=16, BN=bn, BK=bk,
         ACT_RELU2=act_relu2, CLAMP_SCALE=float(clamp_scale),
+        OUT_FP32=(out_dtype == torch.float32),
         num_warps=4, num_stages=2, enable_fp_fusion=False,
     )
-    return out if out_dtype == torch.bfloat16 else out.to(out_dtype)
+    return out
 
 
 @dataclass
@@ -357,7 +362,12 @@ class Mxfp8Linear:
         else:
             scale_f32 = qscale_weight.float().contiguous()
             e8m0 = ((scale_f32.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
-        scaled = (weight.float().view(n, k // 32, 32) / scale_f32[..., None]).reshape(n, k)
+        safe_scale = torch.where(scale_f32 > 0, scale_f32, 1.0)
+        scaled = torch.where(
+            (scale_f32 > 0)[..., None],
+            weight.float().view(n, k // 32, 32) / safe_scale[..., None],
+            0.0,
+        ).reshape(n, k)
         qweight = scaled.clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
         return cls(weight=qweight, weight_scale=e8m0)
 
@@ -441,6 +451,8 @@ class Mxfp8Linear:
         if prequantized is not None:
             x_q, x_s = prequantized
             lead = x_q.shape[:-1]
+            if x_q.numel() == 0:
+                return torch.empty((*lead, self.out_features), dtype=out_dtype, device=x_q.device)
             return self.forward_quantized(
                 x_q.reshape(-1, x_q.shape[-1]), x_s, out_dtype=out_dtype
             ).view(*lead, self.out_features)
