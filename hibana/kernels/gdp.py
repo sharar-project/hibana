@@ -299,9 +299,8 @@ def rms_norm_gated(
     *,
     group_size: int = 64,
     eps: float = 1e-5,
-    norm_before_gate: bool = False,
 ) -> torch.Tensor:
-    """Grouped RMSNormGated: `norm(x * silu(z))` when `norm_before_gate=False`, else `norm(x) * silu(z)`."""
+    """Grouped RMSNormGated: `norm(x * silu(z))` per group of `group_size` channels."""
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])
     z2 = z.reshape(-1, shape[-1])
@@ -310,4 +309,4 @@ def rms_norm_gated(
     if z2.stride(-1) != 1:
         z2 = z2.contiguous()
     w = weight if weight.is_contiguous() else weight.contiguous()
-    return _module().rms_norm_gated(x2, z2, w, group_size, float(eps), norm_before_gate).reshape(shape)
+    return _module().rms_norm_gated(x2, z2, w, group_size, float(eps)).reshape(shape)

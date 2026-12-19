@@ -198,7 +198,7 @@ def main() -> None:
             nm = f"layers.{li}.mixer.out"
             if nm in want:
                 gated = rms_norm_gated(core.reshape(t_len, self_g.output_dim), z, self_g.o_norm_weight,
-                                       group_size=self_g.head_v_dim, eps=self_g.eps, norm_before_gate=False)
+                                       group_size=self_g.head_v_dim, eps=self_g.eps)
                 _add_cov(matrices, rows, probes, nm, gated, state["is_probe"])
                 return torch.nn.functional.linear(gated, self_g.out_weight)
         return orig_gdp_finish(self_g, core, z, t_len)

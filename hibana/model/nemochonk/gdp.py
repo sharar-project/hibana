@@ -132,7 +132,7 @@ class NemoChonkGdp(nn.Module):
         )
 
     def _finish(self, core: torch.Tensor, z: torch.Tensor, t: int) -> torch.Tensor:
-        gated = rms_norm_gated(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=self.head_v_dim, eps=self.eps, norm_before_gate=False)
+        gated = rms_norm_gated(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=self.head_v_dim, eps=self.eps)
         if self.out_w3 is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
             return w3.w3_linear(gated, self.out_w3)
         if self.out_fp8 is not None:

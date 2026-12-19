@@ -555,7 +555,6 @@ __global__ void __launch_bounds__(128) gdp_commit_kernel(const GdpCommitParams p
 // K5: Grouped RMSNormGated (group_size=64, norm_before_gate=False, SiLU)
 // ================================================================
 
-template <bool kNormBeforeGate>
 __global__ void __launch_bounds__(128) rms_norm_gated_64_vec_kernel(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ Z,
@@ -592,21 +591,12 @@ __global__ void __launch_bounds__(128) rms_norm_gated_64_vec_kernel(
       const float sz1 = zf.y / (1.0f + __expf(-zf.y));
       wvals[2 * i + 0] = wf.x;
       wvals[2 * i + 1] = wf.y;
-      if constexpr (kNormBeforeGate) {
-        vals[2 * i + 0] = xf.x;
-        vals[2 * i + 1] = xf.y;
-        wvals[2 * i + 0] *= sz0;
-        wvals[2 * i + 1] *= sz1;
-        ss = fmaf(xf.x, xf.x, ss);
-        ss = fmaf(xf.y, xf.y, ss);
-      } else {
-        const float g0 = xf.x * sz0;
-        const float g1 = xf.y * sz1;
-        vals[2 * i + 0] = g0;
-        vals[2 * i + 1] = g1;
-        ss = fmaf(g0, g0, ss);
-        ss = fmaf(g1, g1, ss);
-      }
+      const float g0 = xf.x * sz0;
+      const float g1 = xf.y * sz1;
+      vals[2 * i + 0] = g0;
+      vals[2 * i + 1] = g1;
+      ss = fmaf(g0, g0, ss);
+      ss = fmaf(g1, g1, ss);
     }
 
     const float rstd = rsqrtf(subwarp8_sum(ss) * (1.0f / 64.0f) + eps);
@@ -621,7 +611,6 @@ __global__ void __launch_bounds__(128) rms_norm_gated_64_vec_kernel(
   }
 }
 
-template <bool kNormBeforeGate>
 __global__ void __launch_bounds__(128) rms_norm_gated_general_kernel(
     const __nv_bfloat16* __restrict__ X,
     const __nv_bfloat16* __restrict__ Z,
@@ -639,13 +628,9 @@ __global__ void __launch_bounds__(128) rms_norm_gated_general_kernel(
   float ss = 0.0f;
   for (int i = lane; i < group_size; i += 32) {
     const float x = bf16_to_f32(X[row * stride_x + base_col + i]);
-    if constexpr (kNormBeforeGate) {
-      ss += x * x;
-    } else {
-      const float z = bf16_to_f32(Z[row * stride_z + base_col + i]);
-      const float g = x * (z / (1.0f + expf(-z)));
-      ss += g * g;
-    }
+    const float z = bf16_to_f32(Z[row * stride_z + base_col + i]);
+    const float g = x * (z / (1.0f + expf(-z)));
+    ss += g * g;
   }
   const float rstd = rsqrtf(warp_sum(ss) / static_cast<float>(group_size) + eps);
   for (int i = lane; i < group_size; i += 32) {
@@ -653,7 +638,7 @@ __global__ void __launch_bounds__(128) rms_norm_gated_general_kernel(
     const float z = bf16_to_f32(Z[row * stride_z + base_col + i]);
     const float w = bf16_to_f32(W[base_col + i]);
     const float sz = z / (1.0f + expf(-z));
-    const float y = kNormBeforeGate ? (x * rstd * w * sz) : ((x * sz) * rstd * w);
+    const float y = (x * sz) * rstd * w;
     Y[row * stride_y + base_col + i] = f32_to_bf16(y);
   }
 }
@@ -810,7 +795,7 @@ void gdp_commit(
 }
 
 torch::Tensor rms_norm_gated(
-    torch::Tensor x, torch::Tensor z, torch::Tensor weight, int64_t group_size, double eps, bool norm_before_gate) {
+    torch::Tensor x, torch::Tensor z, torch::Tensor weight, int64_t group_size, double eps) {
   const c10::cuda::CUDAGuard guard(x.device());
   const int M = static_cast<int>(x.size(0)), N = static_cast<int>(x.size(1));
   TORCH_CHECK(x.dtype() == torch::kBFloat16 && z.dtype() == torch::kBFloat16 && weight.dtype() == torch::kBFloat16);
@@ -825,12 +810,10 @@ torch::Tensor rms_norm_gated(
   auto* xp = bf16_ptr(x); auto* zp = bf16_ptr(z); auto* wp = bf16_ptr(weight);
   auto* op = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   if (vec_ok) {
-    auto k = norm_before_gate ? rms_norm_gated_64_vec_kernel<true> : rms_norm_gated_64_vec_kernel<false>;
-    k<<<std::min(384, (M * ngroups + 15) / 16), 128, 0, stream>>>(
+    rms_norm_gated_64_vec_kernel<<<std::min(384, (M * ngroups + 15) / 16), 128, 0, stream>>>(
         xp, zp, wp, op, x.stride(0), z.stride(0), out.stride(0), M, ngroups, static_cast<float>(eps));
   } else {
-    auto k = norm_before_gate ? rms_norm_gated_general_kernel<true> : rms_norm_gated_general_kernel<false>;
-    k<<<(M * ngroups + 3) / 4, 128, 0, stream>>>(
+    rms_norm_gated_general_kernel<<<(M * ngroups + 3) / 4, 128, 0, stream>>>(
         xp, zp, wp, op, x.stride(0), z.stride(0), out.stride(0), M, ngroups, static_cast<int>(group_size), static_cast<float>(eps));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();

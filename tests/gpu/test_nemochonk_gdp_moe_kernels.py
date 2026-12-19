@@ -182,8 +182,8 @@ def test_k3_gdp_decode_verify_and_bit_exact_commit(B, steps):
         for b in range(B):
             assert torch.equal(pool.ssm_all[lid, slots[b]], inter[lid, b, int(counts[b]) - 1])
     xg, zg, wg = torch.randn((16, 1536), dtype=torch.bfloat16, device=dev), torch.randn((16, 1536), dtype=torch.bfloat16, device=dev), torch.randn((1536,), dtype=torch.bfloat16, device=dev)
-    assert _cos(rms_norm_gated(xg, zg, wg, group_size=64, eps=1e-5, norm_before_gate=True),
-                ref_rms_norm(xg.view(16, 24, 64), wg.view(1, 24, 64)).reshape(16, 1536) * F.silu(zg.float())) > 0.9999
+    assert _cos(rms_norm_gated(xg, zg, wg, group_size=64, eps=1e-5),
+                ref_rms_norm((xg.float() * F.silu(zg.float())).view(16, 24, 64), wg.view(1, 24, 64)).reshape(16, 1536)) > 0.9999
 
 
 def test_k2_conv1d_rowmajor_edges_and_16k():
