@@ -9,7 +9,7 @@ import torch
 
 from hibana.engine.upload import upload
 from hibana.kernels.dsa_indexer import INDEX_TOPK
-from hibana.kernels.sparse_mqa import NUM_Q_HEADS, alloc_splitk_workspace, verify_splits
+from hibana.kernels.sparse_mqa import alloc_splitk_workspace, verify_splits
 
 
 @dataclass
@@ -35,8 +35,8 @@ class NemoChonkExtras:
     def __init__(self, model):
         t = model.target
         self.model, self.device = model, model.device
-        self.topk = int(getattr(t, "indexer_budget", 0) or INDEX_TOPK)
-        self.num_q_heads = int(getattr(t, "num_attention_heads", NUM_Q_HEADS))
+        self.topk = t.indexer_budget or INDEX_TOPK
+        self.num_q_heads = t.num_attention_heads
         self._scores_scratch: torch.Tensor | None = None
 
     def variant(self, seqs) -> str:

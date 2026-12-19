@@ -54,7 +54,7 @@ class NemoChonkDecoderBlock(nn.Module):
                 layer_id=block_idx, hidden_size=h, num_k_heads=target.linear_num_key_heads,
                 num_v_heads=target.linear_num_value_heads, head_k_dim=target.linear_key_head_dim,
                 head_v_dim=target.linear_value_head_dim, conv_kernel_size=target.linear_conv_kernel,
-                num_householder=getattr(target, "linear_num_householder", 3), eps=eps,
+                num_householder=target.linear_num_householder, eps=eps,
             )
         elif layer_type == "full_attention":
             assert attn_layer_id is not None
