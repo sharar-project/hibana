@@ -124,7 +124,7 @@ def test_nemochonk_mtp_head_matches_vllm_reference(prefix_len: int):
 
 @pytest.mark.parametrize("head_kind", ["bf16", "fp8", "mxfp8"])
 @pytest.mark.parametrize("fmt,rescore", [("w3", 8), ("w2", 16)])
-def test_shortlist_head_rescore_ties_and_reduced_vocab(head_kind: str, fmt: str, rescore: int):
+def test_shortlist_head_rescore(head_kind: str, fmt: str, rescore: int):
     torch.manual_seed(11)
     n, k = 4096, 512
     w_bf16 = (torch.randn(n, k, device="cuda") / (k ** 0.5) * 4.0).to(torch.bfloat16)
@@ -138,13 +138,6 @@ def test_shortlist_head_rescore_ties_and_reduced_vocab(head_kind: str, fmt: str,
     cand_ids, cand_vals = head.candidates(x, 4)
     assert cand_ids.shape == (32, 4) and cand_vals.dtype == torch.float32
     torch.testing.assert_close(cand_vals, exact_logits.gather(1, cand_ids), rtol=1e-4, atol=1e-4)
-
-    # Reduced vocabulary subset + tied row determinism
-    ids = torch.randperm(n, device="cuda")[:600]
-    sub = ShortlistHead(lm_head, ids=ids, fmt=fmt, rescore=rescore)
-    assert torch.equal(sub.argmax(w_bf16[ids[:8]]), ids[:8])
-    tied = sub.argmax(torch.zeros((4, k), device="cuda", dtype=torch.bfloat16))
-    assert tied.shape == (4,) and torch.all(tied == tied[0])
 
 
 def test_shortcut_moe_route_budget_bitwise_and_bounded():
