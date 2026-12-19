@@ -128,16 +128,8 @@ class MtpProposer:
         """The draft layer's KV (and any indexer `page_aux`), indexed by the target's page ids: stored with the target's
         KV blocks, so a restored prefix keeps the draft's attention history too."""
         kv = self.head.kv
-        pages = [
-            (f"draft.{j}.{t}", pool)
-            for j, lid in enumerate(kv.layer_ids)
-            for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))
-            if pool is not None
-        ]
-        for name, pool in kv.page_aux.items():
-            if pool is not None:
-                pages.append((f"draft.paux.{name}", pool))
-        return pages
+        return ([(f"draft.{j}.{t}", pool) for j, lid in enumerate(kv.layer_ids) for t, pool in (("k", kv.k[lid]), ("v", kv.v[lid]))]
+                + [(f"draft.paux.{name}", pool) for name, pool in kv.page_aux.items()])
 
     def _state(self, req) -> MtpState:
         if req.proposer_state is None:
@@ -327,10 +319,11 @@ class MtpProposer:
     # ---- device-resident acceptance (engine/accept_graphs.py, HIBANA_DEVICE_ACCEPT=1) ----
     def _feedback_buffers(self) -> dict:
         """Static rows a captured acceptance pass reads and writes: each request's pending hidden (staged
-        by accepted_prepare) and the row its accepted block ends on."""
+        by accepted_prepare), its verify rows and the row its accepted block ends on."""
         if self._fb is None:
             b, w, d = self.context.max_batch, self.head.hidden_width, self.context.device
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),
+                        "rows": torch.zeros((b, self.k + 1, w), dtype=torch.bfloat16, device=d),
                         "last": torch.zeros((b, w), dtype=torch.bfloat16, device=d)}
         return self._fb
 
@@ -368,6 +361,7 @@ class MtpProposer:
         dummy = spare[:b * steps].to(pages.dtype) if spare.numel() >= b * steps else torch.zeros_like(pages[:b * steps])
         write = torch.where(valid, pages[:b * steps], dummy)
         self.head.write_kv(tokens[:b * steps], hidden, positions, write)
+        fb["rows"][:b, :steps].copy_(rows)
         fb["last"][:b].copy_(rows[torch.arange(b, device=starts.device), (counts - 1).clamp(min=0)])
 
     def accepted_publish(self, requests, emitted):
