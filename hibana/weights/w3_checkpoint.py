@@ -205,6 +205,11 @@ def fetch(target, root: str | Path, log=print, switch: bool = False) -> Path:
             staged = dest.with_name(dest.name + ".packed")
             if staged.exists():
                 shutil.rmtree(staged)
+            # The packed copy is smaller than the container, and both are on disk until the rename.
+            need, free = sum(p.stat().st_size for p in partial.glob("w3-*.safetensors")), shutil.disk_usage(root).free
+            if free < need:
+                raise OSError(f"importing {target.w3_repo} needs about {need / 1e9:.0f} GB free in {root} beside the "
+                              f"download; {free / 1e9:.0f} GB are free")
             log(f"importing portable W3 container {target.w3_repo}@{target.w3_revision[:12]} into {dest}")
             import_container(
                 partial, staged, target_revision=target.model_revision,
