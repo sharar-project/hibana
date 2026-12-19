@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tekken v15 tokenizer (`tekken.json`) and Mistral v15 chat formatter without `transformers` or `mistral_common`."""
+
+from __future__ import annotations
+
+import base64
+import json
+from functools import lru_cache
+from pathlib import Path
+
+import regex
+
+_INF = 1 << 60
+
+
+def _byte_pair_merge(piece: bytes, ranks: dict[bytes, int]) -> tuple[bytes, ...]:
+    """Tiktoken-equivalent byte-pair merge over `piece` using `ranks`."""
+    if piece in ranks or len(piece) <= 1:
+        return (piece,) if piece else ()
+    if len(piece) == 2:
+        return (piece[:1], piece[1:])
+    parts = list(range(len(piece) + 1))
+    pair_ranks = [ranks.get(piece[i : i + 2], _INF) for i in range(len(piece) - 1)]
+    while pair_ranks:
+        min_rank = min(pair_ranks)
+        if min_rank == _INF:
+            break
+        i = pair_ranks.index(min_rank)
+        parts.pop(i + 1)
+        pair_ranks.pop(i)
+        if i > 0:
+            pair_ranks[i - 1] = ranks.get(piece[parts[i - 1] : parts[i + 1]], _INF)
+        if i < len(pair_ranks):
+            pair_ranks[i] = ranks.get(piece[parts[i] : parts[i + 2]], _INF)
+    return tuple(piece[parts[j] : parts[j + 1]] for j in range(len(parts) - 1))
+
+
+def _byte_to_char_spans(chunk: str, chunk_bytes: bytes) -> tuple[list[int], list[int]]:
+    n = len(chunk_bytes)
+    starts, ends, b = [0] * (n + 1), [0] * (n + 1), 0
+    for ci, ch in enumerate(chunk):
+        blen = len(ch.encode("utf-8"))
+        starts[b : b + blen] = [ci] * blen
+        ends[b : b + blen] = [ci + 1] * blen
+        b += blen
+    starts[b] = ends[b] = len(chunk)
+    return starts, ends
+
+
+class _TekkenAdapter:
+    """`tokenizers.Tokenizer`-compatible adapter consumed by `engine/grammar.py`."""
+
+    is_tekken = True
+
+    def __init__(self, tok: TekkenTokenizer):
+        self._owner, self.vocab_size, self.num_special_tokens = tok, tok.vocab_size, tok.num_special_tokens
+
+    def token_to_id(self, token: str) -> int | None:
+        return self._owner.token_to_id(token)
+
+    def get_vocab(self, with_added_tokens: bool = True) -> dict[str, int]:
+        return self._owner.get_vocab(with_added_tokens=with_added_tokens)
+
+    def raw_vocab(self, include_tokens: tuple[str, ...] = ()) -> list[bytes | str]:
+        """Vocab table of length `vocab_size` for `xgrammar.TokenizerInfo(VocabType.RAW)`."""
+        vocab: list[bytes | str] = [""] * self.vocab_size
+        if include_tokens:
+            keep = set(include_tokens)
+            for tid, s in self._owner._special_id_to_str.items():
+                if s in keep and tid < self.vocab_size:
+                    vocab[tid] = s
+        offset = self.num_special_tokens
+        for rank, raw in enumerate(self._owner._id_to_bytes):
+            if (tid := offset + rank) < self.vocab_size:
+                vocab[tid] = raw
+        return vocab
+
+
+class TekkenTokenizer:
+    """Direct reader and BPE encoder/decoder for Mistral `tekken.json`."""
+
+    def __init__(self, snap: Path, text_tokens: tuple[str, ...] = ()):
+        data = json.loads((snap / "tekken.json" if snap.is_dir() else snap).read_text(encoding="utf-8"))
+        cfg = data["config"]
+        self.version = str(cfg.get("version", "v15"))
+        self.num_special_tokens = int(cfg["default_num_special_tokens"])
+        self.vocab_size = int(cfg["num_vocab_tokens"])
+        self._pattern = regex.compile(cfg["pattern"])
+
+        self._special_id_to_str: dict[int, str] = {}
+        self._special_str_to_id: dict[str, int] = {}
+        for entry in data.get("special_tokens", ()):
+            rank, token_str = int(entry["rank"]), entry["token_str"]
+            self._special_id_to_str[rank] = token_str
+            self._special_str_to_id.setdefault(token_str, rank)
+        # Added special tokens (e.g. [THINK], [TOOL_CALLS]) decoded as text even when `skip_special_tokens=True`,
+        # matching `SnapshotTokenizer.text_tokens`, so real EOS (id 2) is dropped by token ID while parser tags survive.
+        self._text_token_ids: frozenset[int] = frozenset(
+            self._special_str_to_id[t] for t in text_tokens if t in self._special_str_to_id
+        )
+
+        bpe_entries = sorted(data["vocab"], key=lambda e: int(e["rank"]))
+        self._id_to_bytes = [base64.b64decode(e["token_bytes"]) for e in bpe_entries]
+        self._ranks = {raw: rank for rank, raw in enumerate(self._id_to_bytes)}
+        self._token_strs = [e.get("token_str") or raw.decode("utf-8", errors="replace") for e, raw in zip(bpe_entries, self._id_to_bytes)]
+
+        @lru_cache(maxsize=16384)
+        def _bpe_cached(piece: bytes) -> tuple[bytes, ...]:
+            return _byte_pair_merge(piece, self._ranks)
+
+        self._bpe_cached = _bpe_cached
+        self._disabled_specials: frozenset[int] = frozenset()
+        self._special_re = self._compile_special_re(self._disabled_specials)
+        self._tok = _TekkenAdapter(self)
+        self.bos_token_id = self._special_str_to_id.get("<s>")
+        self.eos_token_id = self._special_str_to_id.get("</s>")
+
+    def _compile_special_re(self, disabled: frozenset[int]) -> regex.Pattern | None:
+        active = sorted((s for tid, s in self._special_id_to_str.items() if tid not in disabled and s), key=len, reverse=True)
+        return regex.compile("|".join(regex.escape(s) for s in active)) if active else None
+
+    def _bpe_parts(self, piece: bytes) -> tuple[bytes, ...]:
+        if piece in self._ranks:
+            return (piece,)
+        return self._bpe_cached(piece) if len(piece) <= 128 else _byte_pair_merge(piece, self._ranks)
+
+    def token_to_id(self, token: str) -> int | None:
+        if token in self._special_str_to_id:
+            return self._special_str_to_id[token]
+        rank = self._ranks.get(token.encode("utf-8"))
+        return None if rank is None else self.num_special_tokens + rank
+
+    def get_vocab(self, with_added_tokens: bool = True) -> dict[str, int]:
+        offset = self.num_special_tokens
+        vocab = {}
+        for rank, s in enumerate(self._token_strs):
+            vocab.setdefault(s, offset + rank)
+        if with_added_tokens:
+            vocab.update({s: tid for tid, s in self._special_id_to_str.items()})
+        return vocab
+
+    def without_specials(self, ids: set[int | None]) -> TekkenTokenizer:
+        """Return a view of this tokenizer whose `ids` match as ordinary text in `encode`."""
+        disabled = self._disabled_specials | frozenset(i for i in ids if i is not None)
+        out = TekkenTokenizer.__new__(TekkenTokenizer)
+        out.__dict__.update(self.__dict__)
+        out._disabled_specials = disabled
+        out._special_re = out._compile_special_re(disabled)
+        return out
+
+    def _encode_plain(self, text: str, base_offset: int, ids: list[int], offsets: list[tuple[int, int]] | None) -> None:
+        shift, ranks = self.num_special_tokens, self._ranks
+        for m in self._pattern.finditer(text):
+            chunk = m.group(0)
+            chunk_bytes = chunk.encode("utf-8")
+            parts = self._bpe_parts(chunk_bytes)
+            if offsets is None:
+                ids.extend(shift + ranks[p] for p in parts)
+                continue
+            c_start, b = base_offset + m.start(), 0
+            if len(chunk_bytes) == len(chunk):
+                for p in parts:
+                    ids.append(shift + ranks[p])
+                    offsets.append((c_start + b, c_start + b + (blen := len(p))))
+                    b += blen
+            else:
+                b_starts, b_ends = _byte_to_char_spans(chunk, chunk_bytes)
+                for p in parts:
+                    ids.append(shift + ranks[p])
+                    offsets.append((c_start + b_starts[b], c_start + b_ends[b + (blen := len(p)) - 1]))
+                    b += blen
+
+    def _encode_segments(self, text: str, offsets: list[tuple[int, int]] | None) -> list[int]:
+        if not text:
+            return []
+        ids: list[int] = []
+        if self._special_re is None:
+            self._encode_plain(text, 0, ids, offsets)
+            return ids
+        pos = 0
+        for m in self._special_re.finditer(text):
+            start, end = m.span()
+            if start > pos:
+                self._encode_plain(text[pos:start], pos, ids, offsets)
+            ids.append(self._special_str_to_id[m.group(0)])
+            if offsets is not None:
+                offsets.append((start, end))
+            pos = end
+        if pos < len(text):
+            self._encode_plain(text[pos:], pos, ids, offsets)
+        return ids
+
+    def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
+        offsets: list[tuple[int, int]] = []
+        return self._encode_segments(text, offsets), offsets
+
+    def encode(self, text: str) -> list[int]:
+        return self._encode_segments(text, None)
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        out, buf, n_spec, id_to_bytes, special_map = [], bytearray(), self.num_special_tokens, self._id_to_bytes, self._special_id_to_str
+        text_ids = self._text_token_ids
+        for tid in ids:
+            if tid < n_spec:
+                if not skip_special_tokens or tid in text_ids:
+                    if buf:
+                        out.append(bytes(buf).decode("utf-8", errors="replace"))
+                        buf.clear()
+                    out.append(special_map.get(tid, ""))
+            elif 0 <= (idx := tid - n_spec) < len(id_to_bytes):
+                buf.extend(id_to_bytes[idx])
+        if buf:
+            out.append(bytes(buf).decode("utf-8", errors="replace"))
+        return "".join(out)
+
+
+def _content_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            item if isinstance(item, str)
+            else (item.get("text", "") if item.get("type") == "text" else "[IMG]" if item.get("type") in ("image_url", "input_image", "image") else "")
+            for item in content if isinstance(item, (str, dict))
+        )
+    return ""
+
+
+class MistralChatTemplate:
+    """Mistral v15 chat formatter (`[SYSTEM_PROMPT]`, `[INST]`, `[/INST]`, `[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]`)."""
+
+    def __init__(self, snap: Path, efforts: tuple[tuple[str, str], ...] = ()):
+        path = snap / "tekken.json" if snap.is_dir() else snap
+        self.chat_format, self.efforts = "mistral", dict(efforts) or None
+        self.has_model_settings = bool(json.loads(path.read_text(encoding="utf-8")).get("model_settings_builder")) if path.is_file() else False
+
+    def render(self, messages: list[dict], *, add_generation_prompt: bool = True, enable_thinking: bool = False, tools: list | None = None, **kwargs) -> str:
+        parts, idx = ["<s>"], 0
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            parts.append(f"[SYSTEM_PROMPT]{_content_text(messages[0].get('content'))}[/SYSTEM_PROMPT]")
+            idx = 1
+        if tools:
+            parts.append(f"[AVAILABLE_TOOLS]{json.dumps(tools, ensure_ascii=False)}[/AVAILABLE_TOOLS]")
+        if self.has_model_settings:
+            effort = kwargs.get("reasoning_effort")
+            if not enable_thinking:
+                parts.append('[MODEL_SETTINGS]{"reasoning_effort": "none"}[/MODEL_SETTINGS]')
+            elif isinstance(effort, str) and effort in ("low", "high", "max"):
+                parts.append(f'[MODEL_SETTINGS]{json.dumps({"reasoning_effort": effort})}[/MODEL_SETTINGS]')
+
+        continue_final, rest = bool(kwargs.get("continue_final_message", False)), messages[idx:]
+        for pos, msg in enumerate(rest):
+            role = msg.get("role")
+            if role == "user":
+                parts.append(f"[INST]{_content_text(msg.get('content'))}[/INST]")
+            elif role == "assistant":
+                reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                content = _content_text(msg.get("content"))
+                body = ([f"[THINK]{reasoning}[/THINK]"] if reasoning else []) + ([content] if content else [])
+                for tc in (msg.get("tool_calls") or []):
+                    fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else tc
+                    args = fn.get("arguments", {})
+                    body.append(f"[TOOL_CALLS]{fn.get('name', '')}[ARGS]{args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}")
+                parts.append("".join(body))
+                if not (pos == len(rest) - 1 and not add_generation_prompt and continue_final):
+                    parts.append("</s>")
+            elif role in ("tool", "tool_results"):
+                parts.append(f"[TOOL_RESULTS]{_content_text(msg.get('content'))}[/TOOL_RESULTS]")
+        return "".join(parts)
