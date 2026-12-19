@@ -12,6 +12,9 @@ from pathlib import Path
 import regex
 
 THINKING_OFF_EFFORT = "low"  # the model has no off level (low, high, max); thinking off asks for the cheapest one
+# Every Tekken special token starts with "[" or "<". The template writes request text with them swapped for private-use
+# characters, so no control token matches inside it (mistral_common encodes it as plain text); one char for one.
+_ESCAPE, UNESCAPE = {ord("["): "\ue001", ord("<"): "\ue002"}, {ord("\ue001"): "[", ord("\ue002"): "<"}
 
 
 def _byte_pair_merge(piece: bytes, ranks: dict[bytes, int]) -> tuple[bytes, ...]:
@@ -158,7 +161,7 @@ class TekkenTokenizer:
         return out
 
     def _encode_plain(self, text: str, base_offset: int, ids: list[int], offsets: list[tuple[int, int]] | None) -> None:
-        shift, ranks = self.num_special_tokens, self._ranks
+        shift, ranks, text = self.num_special_tokens, self._ranks, text.translate(UNESCAPE)
         for m in self._pattern.finditer(text):
             chunk = m.group(0)
             chunk_bytes = chunk.encode("utf-8")
@@ -223,13 +226,17 @@ class TekkenTokenizer:
         return "".join(out)
 
 
+def _esc(text: str) -> str:
+    return text.translate(_ESCAPE)
+
+
 def _content_text(content) -> str:
     if isinstance(content, str):
-        return content
+        return _esc(content)
     if isinstance(content, list):
         return "".join(
-            item if isinstance(item, str)
-            else (item.get("text", "") if item.get("type") == "text" else "[IMG]" if item.get("type") in ("image_url", "input_image", "image") else "")
+            _esc(item) if isinstance(item, str)
+            else (_esc(item.get("text", "")) if item.get("type") == "text" else "[IMG]" if item.get("type") in ("image_url", "input_image", "image") else "")
             for item in content if isinstance(item, (str, dict))
         )
     return ""
@@ -256,7 +263,7 @@ class MistralChatTemplate:
                                             effort if effort in self.effort_values else self.effort_default)
         if not settings:
             return ""
-        return f"[MODEL_SETTINGS]{json.dumps(settings, ensure_ascii=False)}[/MODEL_SETTINGS]"
+        return f"[MODEL_SETTINGS]{_esc(json.dumps(settings, ensure_ascii=False))}[/MODEL_SETTINGS]"
 
     def render(self, messages: list[dict], *, add_generation_prompt: bool = True, enable_thinking: bool = False, tools: list | None = None, **kwargs) -> str:
         parts, idx = ["<s>"], 0
@@ -264,7 +271,7 @@ class MistralChatTemplate:
             parts.append(f"[SYSTEM_PROMPT]{_content_text(messages[0].get('content'))}[/SYSTEM_PROMPT]")
             idx = 1
         if tools:
-            parts.append(f"[AVAILABLE_TOOLS]{json.dumps(tools, ensure_ascii=False)}[/AVAILABLE_TOOLS]")
+            parts.append(f"[AVAILABLE_TOOLS]{_esc(json.dumps(tools, ensure_ascii=False))}[/AVAILABLE_TOOLS]")
         if self.has_model_settings:
             parts.append(self._settings(enable_thinking, kwargs.get("reasoning_effort"), kwargs.get("json_schema")))
 
@@ -276,11 +283,11 @@ class MistralChatTemplate:
             elif role == "assistant":
                 reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
                 content = _content_text(msg.get("content"))
-                body = ([f"[THINK]{reasoning}[/THINK]"] if reasoning else []) + ([content] if content else [])
+                body = ([f"[THINK]{_esc(reasoning)}[/THINK]"] if reasoning else []) + ([content] if content else [])
                 for tc in (msg.get("tool_calls") or []):
                     fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else tc
                     args = fn.get("arguments", {})
-                    body.append(f"[TOOL_CALLS]{fn.get('name', '')}[ARGS]{args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)}")
+                    body.append(f"[TOOL_CALLS]{_esc(fn.get('name', ''))}[ARGS]{_esc(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False))}")
                 parts.append("".join(body))
                 if not (pos == len(rest) - 1 and not add_generation_prompt and continue_final):
                     parts.append("</s>")
