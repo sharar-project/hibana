@@ -657,6 +657,11 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
   TORCH_CHECK(x.dtype() == torch::kBFloat16 && x.stride(1) == 1 && D % 4 == 0, "gdp_decode_prep requires BF16 contiguous last dim with D % 4 == 0");
   TORCH_CHECK(conv_state.dtype() == torch::kBFloat16 && conv_state.size(1) == D && conv_state.size(2) >= 3);
   TORCH_CHECK(conv_w.dtype() == torch::kBFloat16 && conv_w.is_contiguous() && conv_w.size(0) == D && conv_w.size(1) == 4);
+  // the conv reads and writes 4 channels per thread (8-byte x/out rows, 16-byte weight rows) and skips a partial tail
+  auto aligned = [](const torch::Tensor& t, uintptr_t bytes) { return (reinterpret_cast<uintptr_t>(t.data_ptr()) & (bytes - 1)) == 0; };
+  auto rows = [T](const torch::Tensor& t, int64_t elems) { return T <= 1 || t.stride(0) % elems == 0; };
+  TORCH_CHECK(rows(x, 4) && aligned(x, 8) && aligned(conv_w, 16),
+              "gdp_decode_prep: x needs 8-byte aligned rows, conv_w 16-byte alignment");
 
   torch::Tensor x_out = inplace_conv ? x : torch::empty_like(x, torch::MemoryFormat::Contiguous);
   const bool has_db_in = db_in.has_value();
@@ -671,6 +676,8 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
     TORCH_CHECK(hidden->dtype() == torch::kBFloat16 && hidden->stride(1) == 1 && hidden->size(0) >= T);
     TORCH_CHECK(w_db->dtype() == torch::kBFloat16 && w_db->stride(1) == 1 && w_db->size(1) == hidden->size(1));
     TORCH_CHECK(hidden->size(1) % 8 == 0, "gdp_decode_prep: H_in must be a multiple of 8");
+    TORCH_CHECK(rows(*hidden, 8) && w_db->stride(0) % 8 == 0 && aligned(*hidden, 16) && aligned(*w_db, 16),
+                "gdp_decode_prep: hidden and w_decay_beta need 16-byte aligned rows");
     db_out = torch::empty({T, w_db->size(0)}, hidden->options());
   }
   if (T == 0) return {x_out, db_out};
