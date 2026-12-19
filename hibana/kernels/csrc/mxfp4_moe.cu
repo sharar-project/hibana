@@ -1,6 +1,6 @@
 // Native MXFP4 routed experts for NemoChonk decode, verify & prefill on GB10 (SM120/SM121):
 //   w1 [E, I, K/2] uint8 (E2M1, low nibble first) + s1 [E, I, K/32] uint8 (UE8M0, linear or 128x4 swizzled)
-//   clamped_relu2(clamp_scale=16.0): relu(bf16(16 * tanh(x / 16)))^2
+//   clamped_relu2(clamp_scale=16.0): relu(bf16(16 * tanh(bf16(x) / 16)))^2
 //   w2 [E, K, I/2] uint8 + s2 [E, K, I/32] uint8
 //   Deterministic weighted sum in selection order over [M, topk] pairs.
 //
@@ -8,7 +8,7 @@
 //   - SM120/SM121 Tensor Core W4A8 path (K % 128 == 0 && I % 128 == 0):
 //       Uses mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0
 //       with compact GPU-built expert plan + MXFP8 x quant + fused clamped_relu2->MXFP8 epilogue + PDL.
-//   - BF16-act / scalar fallback path (M <= 8 or non-128-aligned dims):
+//   - BF16-act / scalar fallback path (M <= 8, !allow_w4a8 or non-128-aligned dims):
 //       Dequantizes E2M1 + E8M0 (linear or 128x4 swizzled) in registers.
 //
 // Large-M prefill (M > 64):
