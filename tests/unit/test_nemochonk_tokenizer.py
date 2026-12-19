@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -282,7 +283,10 @@ def test_xgrammar_and_server_mistral_chat(synth_dir, stream):
         engine = SimpleNamespace(submit=AsyncMock(return_value=SimpleNamespace(queue=queue, req=SimpleNamespace(prefix_len=0))), cancel=Mock())
         app = create_app(engine, tok, tmpl, {"target": "nemochonk", "model_path": nc_cfg.MODEL_ID, "context_length": 4096})
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
-            resp = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Weather?"}], "tools": tools, "stream": stream})
+            resp = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Weather?"}], "tools": tools, "stream": stream,
+                                                                   "tool_choice": "required" if stream else "auto"})
+            served = engine.submit.call_args[0][1].constraint
+            assert (served.armed, served.think_start) == (False, 34) if stream else served is None  # the model may write [THINK] first
             for fmt, written in (({"type": "json_schema", "json_schema": {"name": "w", "schema": {"type": "object", "required": ["b", "a"]}}},
                                   '{"type": "object", "required": ["b", "a"]}'),
                                  ({"type": "json_object"}, '{"anyOf": [{"type": "object"}, {"type": "array"}]}')):
@@ -317,6 +321,11 @@ def test_real_cached_xgrammar_if_present(real_tok: TekkenTokenizer):
     for tid in real_tok.encode('{"lang": "ja", "items": [1, 2, 3]}'): assert state.accept(tid)
     state.fill(mask, 0)
     assert {i for i in range(real_tok.vocab_size) if (int(mask[0, i // 32]) >> (i % 32)) & 1} == {real_tok.eos_token_id} and state.accept(real_tok.eos_token_id)
+    open_start = GrammarState(dataclasses.replace(g.json_schema(schema, armed=True), armed=False, think_start=g.think_start))
+    open_start.fill(mask, 0)
+    text_id, brace_id = real_tok.encode("Hello")[0], real_tok.token_to_id("{")
+    assert {i for i in (34, text_id, brace_id) if (int(mask[0, i // 32]) >> (i % 32)) & 1} == {34, brace_id}
+    assert all(open_start.accept(t) for t in think_ids + real_tok.encode('{"lang": "ja", "items": []}') + [real_tok.eos_token_id])
     tools = [{"type": "function", "function": {"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}},
              {"type": "function", "function": {"name": "sum_nums", "parameters": {"type": "object", "properties": {"vals": {"type": "array", "items": {"type": "integer"}}}, "required": ["vals"]}}}]
     tc_auto = GrammarState(g.tool_call(tools, None, armed=True))

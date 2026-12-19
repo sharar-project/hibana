@@ -12,7 +12,9 @@ supplies the allowed-token mask wherever a token is chosen:
   verify graphs are unchanged.
 
 Reasoning is free: when the output starts inside a thinking block, the grammar applies from the first token after
-`</think>`. The grammar allows leading whitespace and, once complete, only the stop tokens.
+`</think>`. A template whose model opens the block itself (Mistral's `[THINK]`) gives an open start instead: the first
+token may be `think_start`, else the grammar applies from it. The grammar allows leading whitespace and, once
+complete, only the stop tokens.
 """
 
 from __future__ import annotations
@@ -39,9 +41,10 @@ class Constraint:
     armed: bool = True  # False: the output starts inside a thinking block; the grammar starts after `think_end`
     think_end: int | None = None
     ebnf: str = ""
+    think_start: int | None = None  # with armed False: the first token may open the block, else the grammar starts
 
     def __reduce__(self):
-        return Constraint, (None, self.kind, self.armed, self.think_end, self.ebnf)
+        return Constraint, (None, self.kind, self.armed, self.think_end, self.ebnf, self.think_start)
 
 
 class GrammarState:
@@ -51,9 +54,18 @@ class GrammarState:
         self.matcher = xgr.GrammarMatcher(constraint.compiled, max_rollback_tokens=ROLLBACK)
         self.armed = constraint.armed
         self.think_end = constraint.think_end
+        self.think_start = None if constraint.armed else constraint.think_start  # set until the first token
+
+    def _opens(self, token: int) -> bool:
+        """The first token of an open start: True if it opens the thinking block, else the grammar applies from it."""
+        opens, self.think_start = token == self.think_start, None
+        self.armed = not opens
+        return opens
 
     def accept(self, token: int) -> bool:
         """Advance by one emitted token; False if the grammar forbids it (the request is then finished)."""
+        if self.think_start is not None and self._opens(token):
+            return True
         if not self.armed:
             if token == self.think_end:
                 self.armed = True
@@ -66,7 +78,12 @@ class GrammarState:
 
     def fill(self, bitmask: torch.Tensor, row: int) -> None:
         """The allowed next tokens into bitmask[row] (int32 words, bit i of word w is token 32w + i)."""
-        if self.armed and not self.matcher.is_terminated():
+        if self.think_start is not None:  # the grammar's first tokens or think_start
+            self.matcher.fill_next_token_bitmask(bitmask, row)
+            word, bit = divmod(self.think_start, 32)
+            value = (int(bitmask[row, word]) & 0xFFFFFFFF) | (1 << bit)
+            bitmask[row, word] = value - (1 << 32) if value >= 1 << 31 else value
+        elif self.armed and not self.matcher.is_terminated():
             self.matcher.fill_next_token_bitmask(bitmask, row)
         else:  # thinking, or the grammar already took its stop token (the request ends with it)
             bitmask[row].fill_(-1)
@@ -75,12 +92,14 @@ class GrammarState:
         """Masks for a verify block: row + j gets the state after drafted[:j], for j = 0 .. len(drafted). Rows after
         the first drafted token the grammar forbids allow everything (acceptance never reaches them). The state is
         restored afterwards."""
-        armed, taken = self.armed, 0
+        armed, think_start, taken = self.armed, self.think_start, 0
         for j in range(len(drafted) + 1):
             self.fill(bitmask, row + j)
             if j == len(drafted):
                 break
             token = drafted[j]
+            if self.think_start is not None and self._opens(token):
+                continue
             if not self.armed:
                 if token == self.think_end:
                     self.armed = True
@@ -94,7 +113,7 @@ class GrammarState:
                 break
         if taken:
             self.matcher.rollback(taken)
-        self.armed = armed
+        self.armed, self.think_start = armed, think_start
 
 
 def host_bitmask(rows: int, vocab: int) -> torch.Tensor:
@@ -157,9 +176,11 @@ class Grammars:
     MAX_WS = 24  # one JSON whitespace run: a newline and deep indentation
 
     def __init__(self, vocab: list[str] | list[bytes | str], vocab_size: int, stop_ids, think_end: int | None,
-                 byte_level: bool = True, tool_vocab: list[bytes | str] | None = None):
-        """vocab: token strings by id, byte-level BPE encoded (Qwen) or raw bytes/plain text (byte_level=False)."""
+                 byte_level: bool = True, tool_vocab: list[bytes | str] | None = None, think_start: int | None = None):
+        """vocab: token strings by id, byte-level BPE encoded (Qwen) or raw bytes/plain text (byte_level=False).
+        think_start: the token that opens a thinking block, for an open start (Constraint.think_start)."""
         self._vocab, self.vocab_size, self.stop_ids, self.think_end = vocab, vocab_size, list(stop_ids), think_end
+        self.think_start = think_start
         self.byte_level = byte_level
         self._tool_vocab = tool_vocab
         self._compiler = None
@@ -173,7 +194,7 @@ class Grammars:
         vocab = adapter.raw_vocab()
         tool_vocab = adapter.raw_vocab(("[TOOL_CALLS]", "[ARGS]"))
         return cls(vocab, vocab_size, stop_ids, adapter.token_to_id("[/THINK]"),
-                   byte_level=False, tool_vocab=tool_vocab)
+                   byte_level=False, tool_vocab=tool_vocab, think_start=adapter.token_to_id("[THINK]"))
 
     @classmethod
     def from_tokenizer(cls, tokenizer, vocab_size: int, stop_ids) -> "Grammars":

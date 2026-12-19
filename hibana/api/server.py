@@ -123,6 +123,8 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
                           g.json_object(armed) if kind == "json_object" else g.json_schema(arg, armed))
         except ValueError as exc:
             raise InvalidRequest(str(exc))
+        if chat_format == "mistral" and armed and g.think_start is not None:  # the model opens [THINK] itself
+            constraint = dataclasses.replace(constraint, armed=False, think_start=g.think_start)
         constrained_stats[kind] += 1
         return constraint
 
