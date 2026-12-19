@@ -144,7 +144,7 @@ def check(prompt_ids: list[int], media: tuple[Image, ...]) -> list[int]:
             out[image.start:image.end] = [0] * len(image.ids)
         else:
             rows, cols = image.grid
-            if rows * cols > len(image.ids):
+            if rows * cols != len(image.ids):
                 raise ValueError("image placeholders do not match the prompt")
             for r in range(rows):
                 row_start = image.start + r * (cols + 1)
@@ -153,12 +153,6 @@ def check(prompt_ids: list[int], media: tuple[Image, ...]) -> list[int]:
                 out[row_start:row_start + cols] = [0] * cols
                 if r < rows - 1 and out[row_start + cols] != image.image_break:
                     raise ValueError("image placeholders do not match the prompt")
-            tail = len(image.ids) - rows * cols
-            if tail:
-                tail_start = image.start + rows * (cols + 1) - 1
-                if out[tail_start:tail_start + tail] != list(image.ids[rows * cols:]):
-                    raise ValueError("image placeholders do not match the prompt")
-                out[tail_start:tail_start + tail] = [0] * tail
         covered = image.end
     return out
 
@@ -226,13 +220,6 @@ class Encoder:
                     if ra < rb:
                         out_rows += range(offset + ra - start, offset + rb - start)
                         pieces.append(image.embeds[r * cols + (ra - p0):r * cols + (rb - p0)])
-                if rows * cols < len(image.ids):
-                    p0 = image.start + rows * (cols + 1) - 1
-                    p1 = image.end
-                    ra, rb = max(p0, a), min(p1, b)
-                    if ra < rb:
-                        out_rows += range(offset + ra - start, offset + rb - start)
-                        pieces.append(image.embeds[rows * cols + (ra - p0):rows * cols + (rb - p0)])
             if b == image.end:
                 image.embeds = None
         return out_rows, pieces

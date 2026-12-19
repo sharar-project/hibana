@@ -136,12 +136,8 @@ class Markers:
     def __init__(self, tok, vision):
         self.image_token = vision.image_token
         self.marker = vision.marker
-        specials = {vision.image_token, vision.image_end}
-        for attr in ("image_start", "image_break"):
-            tok_id = getattr(vision, attr, None)
-            if tok_id is not None:
-                specials.add(tok_id)
-        self.text = tok.without_specials(specials)
+        self.text = tok.without_specials({vision.image_token, vision.image_start, vision.image_end,
+                                          getattr(vision, "image_break", None)} - {None})
 
     def encode_with_offsets(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         ids, offsets, at = [], [], 0
@@ -168,8 +164,7 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tup
     marks = [i for i, t in enumerate(ids) if t == vision.image_token]
     if len(marks) != len(images):
         raise InvalidRequest(f"the template placed {len(marks)} of the request's {len(images)} images")
-    image_start = getattr(vision, "image_start", None)
-    image_break = getattr(vision, "image_break", None)
+    image_start, image_break = vision.image_start, getattr(vision, "image_break", None)
     out: list[int] = []
     engine_images: list[media.Image] = []
     moved, last = boundary, 0
@@ -177,23 +172,16 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tup
         out += ids[last:mark]
         if image_start is not None:
             out.append(image_start)
-        pids = media.placeholder_ids(image.digest, image.tokens)
-        start = len(out)
-        has_breaks = image_break is not None and image.grid is not None and image.grid[0] > 1 and image.grid[1] > 0
-        engine_images.append(media.Image(
-            start=start, ids=pids, data=image.data, grid=image.grid,
-            image_break=image_break if has_breaks else None,
-        ))
-        breaks = 0
-        if has_breaks:
+        engine_images.append(media.Image(start=len(out), ids=media.placeholder_ids(image.digest, image.tokens), data=image.data,
+                                         grid=image.grid, image_break=image_break))
+        pids, breaks = engine_images[-1].ids, 0
+        if engine_images[-1]._has_breaks:
             rows, cols = image.grid
             for r in range(rows):
                 if r:
                     out.append(image_break)
                     breaks += 1
                 out += pids[r * cols:(r + 1) * cols]
-            if rows * cols < len(pids):
-                out += pids[rows * cols:]
         else:
             out += pids
         out.append(vision.image_end)
