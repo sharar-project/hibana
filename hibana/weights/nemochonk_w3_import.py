@@ -283,11 +283,10 @@ def import_container(
         if log:
             log(f"  [head] output ({cb_lm}) {time.perf_counter() - th:.1f}s")
 
-    manifest["import_seconds"] = round(time.perf_counter() - t0, 1)
     (output / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     tot_gb = sum((output / e["file"]).stat().st_size for e in manifest["weights"].values()) / (1024**3)
     if log:
-        log(f"imported {len(manifest['weights'])} matrices ({tot_gb:.2f} GiB) in {manifest['import_seconds']}s -> {output}")
+        log(f"imported {len(manifest['weights'])} matrices ({tot_gb:.2f} GiB) in {time.perf_counter() - t0:.1f}s -> {output}")
     return output
 
 
