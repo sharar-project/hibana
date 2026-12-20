@@ -128,7 +128,7 @@ class NemoChonkDecoderBlock(nn.Module):
 
     def _linear_scales(self, streams: torch.Tensor) -> bool:
         t = streams.shape[0]
-        return streams.is_cuda and 1 <= t <= 64 and sm121_enabled() and self.attention_norm.numel() >= 128 and (self.attention_norm.numel() & 127) == 0
+        return streams.is_cuda and 1 <= t <= 64 and sm121_enabled(streams.device) and self.attention_norm.numel() >= 128 and (self.attention_norm.numel() & 127) == 0
 
     def read_entry(self, streams: torch.Tensor, eps: float):
         """Read this block's mixer (and optional shortcut MoE) inputs directly from `streams`."""

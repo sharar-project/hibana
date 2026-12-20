@@ -1241,9 +1241,13 @@ inline void dispatch_wb(const torch::Tensor& t, FN&& fn) {
 }
 
 inline void unpack_page_aux(const torch::Tensor& pa, int64_t& page_size, int64_t& aux_s0, int64_t& aux_s1) {
+  TORCH_CHECK(pa.dim() == 2 || pa.dim() == 3, "dsa_indexer: page_aux must be 2D or 3D");
   page_size = (pa.dim() == 3) ? pa.size(1) : 1;
   aux_s0 = pa.stride(0);
   aux_s1 = (pa.dim() == 3) ? pa.stride(1) : 0;
+  TORCH_CHECK(((reinterpret_cast<uintptr_t>(pa.data_ptr()) & 3) == 0) &&
+                  ((aux_s0 & 3) == 0) && ((aux_s1 & 3) == 0),
+              "dsa_indexer: page_aux rows must be 4-byte aligned");
 }
 
 template <typename FN>
@@ -1347,6 +1351,7 @@ void score_mqa_warp(
     torch::Tensor row_seq, torch::Tensor positions,
     torch::Tensor scores, int64_t row_offset, int64_t chunk_rows, int64_t max_len,
     bool write_masked_inf = true) {
+  TORCH_CHECK(max_len >= 0 && chunk_rows >= 0, "score_mqa_warp: max_len and chunk_rows must be non-negative");
   if (chunk_rows == 0 || max_len == 0) return;
   const c10::cuda::CUDAGuard guard(q_fp8.device());
   int64_t page_size, aux_s0, aux_s1;
@@ -1383,6 +1388,7 @@ void score_mqa_verify(
     torch::Tensor row_seq, torch::Tensor positions,
     torch::Tensor scores, int64_t row_offset, int64_t chunk_rows, int64_t max_len,
     int64_t verify_steps, bool write_masked_inf = true) {
+  TORCH_CHECK(max_len >= 0 && chunk_rows >= 0, "score_mqa_verify: max_len and chunk_rows must be non-negative");
   if (chunk_rows == 0 || max_len == 0) return;
   TORCH_CHECK(verify_steps >= 2 && verify_steps <= 8 && (chunk_rows % verify_steps == 0),
               "score_mqa_verify: verify_steps must be in [2, 8] and divide chunk_rows");
@@ -1400,6 +1406,7 @@ void score_mqa_verify(
                   w_scaled.stride(1) == 1,
               "score_mqa_verify: w_scaled must be [>=T, 4] fp32 CUDA tensor");
   TORCH_CHECK(page_aux.is_cuda() && page_aux.device() == dev && page_aux.dtype() == torch::kUInt8 &&
+                  (page_aux.dim() == 2 || page_aux.dim() == 3) &&
                   page_aux.stride(-1) == 1 && page_aux.size(-1) == AUX_ROW_BYTES,
               "score_mqa_verify: page_aux layout mismatch");
   TORCH_CHECK(kv_indices.is_cuda() && kv_indices.device() == dev && kv_indices.dtype() == torch::kInt32 && kv_indices.is_contiguous() &&
@@ -1458,6 +1465,7 @@ void score_mqa_mma(
     torch::Tensor row_seq, torch::Tensor positions,
     torch::Tensor scores, torch::Tensor tiles, torch::Tensor num_tiles_buf,
     int64_t row_offset, int64_t chunk_rows, int64_t max_len, bool write_masked_inf) {
+  TORCH_CHECK(max_len >= 0 && chunk_rows >= 0, "score_mqa_mma: max_len and chunk_rows must be non-negative");
   if (chunk_rows == 0 || max_len == 0) return;
   const c10::cuda::CUDAGuard guard(q_fp8.device());
   const int dev_idx = q_fp8.device().index();

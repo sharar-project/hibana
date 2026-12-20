@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -112,16 +113,28 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(
 
 inline int device_cc_major() {
   int dev = 0;
-  cudaGetDevice(&dev);
-  static std::atomic<int> cache[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-  if (dev >= 0 && dev < 16) {
-    int cached = cache[dev].load(std::memory_order_relaxed);
-    if (cached >= 0) return cached;
+  C10_CUDA_CHECK(cudaGetDevice(&dev));
+  static std::atomic<int> cache[64] = {};
+  if (dev >= 0 && dev < 64) {
+    const int cached = cache[dev].load(std::memory_order_relaxed);
+    if (cached > 0) return cached;
   }
   int major = 0;
-  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-  if (dev >= 0 && dev < 16) cache[dev].store(major, std::memory_order_relaxed);
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  if (dev >= 0 && dev < 64 && major > 0) cache[dev].store(major, std::memory_order_relaxed);
   return major;
+}
+
+template <typename KernelT>
+inline void ensure_max_dynamic_smem(KernelT kernel, int smem_bytes) {
+  int dev = 0;
+  C10_CUDA_CHECK(cudaGetDevice(&dev));
+  static std::atomic<uint64_t> configured_mask{0};
+  const uint64_t bit = (dev >= 0 && dev < 64) ? (1ull << dev) : 0ull;
+  if (!bit || (configured_mask.load(std::memory_order_relaxed) & bit) == 0) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
+    if (bit) configured_mask.fetch_or(bit, std::memory_order_relaxed);
+  }
 }
 
 template <typename... Params, typename... Args>
@@ -261,7 +274,15 @@ __global__ void __launch_bounds__(kNumWarps * 32) mxfp8_small_tc_kernel(
 
   for (int k0 = 0; k0 < K; k0 += kTcTileK) {
     const int tile_k = min(kTcTileK, K - k0);
-    mxfp8_load_x_tile<kNumWarps * 32, kTcSmemStrideA>(x, stride_x, &sx[0][0], M, k0, tile_k, tid);
+  const int total_rows = kMTiles * 16;
+  const int vecs_x = tile_k >> 3;
+  for (int idx = tid; idx < total_rows * vecs_x; idx += kNumWarps * 32) {
+    const int m = idx / vecs_x, v = idx - m * vecs_x;
+    *reinterpret_cast<uint4*>(&sx[m][v << 3]) = (m < M)
+        ? *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * stride_x + k0 + (v << 3))
+        : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
 
     if (warp_row0 < N) {
       const int k_sub_start = split_id * kTcSubK, k_sub_step = kSplitK * kTcSubK;
@@ -375,7 +396,7 @@ void dispatch_tc(
     bool act_relu2, float cs, bool out_fp32, cudaStream_t stream) {
   constexpr int rows_per_block = (kNumWarps / kSplitK) * kWarpNTiles * 8;
   const int blocks = (N + rows_per_block - 1) / rows_per_block;
-  const float inv_cs = 1.0f / cs;
+  const float inv_cs = act_relu2 ? (1.0f / cs) : 0.0f;
   auto launch = [&](auto act, auto fp32) {
     mxfp8_small_tc_kernel<kNumWarps, kWarpNTiles, kMTiles, kSplitK, decltype(act)::value, decltype(fp32)::value>
         <<<blocks, kNumWarps * 32, 0, stream>>>(x, w, ws, out, M, N, K, sx, sw, sws, cs, inv_cs);
@@ -463,7 +484,7 @@ void dispatch_m(
     bool act_relu2, float cs, bool out_fp32, cudaStream_t stream) {
   const int blocks = (N + kNumWarps * kRows - 1) / (kNumWarps * kRows);
   const size_t smem_bytes = static_cast<size_t>(M) * kTileK * sizeof(__nv_bfloat16);
-  const float inv_cs = 1.0f / cs;
+  const float inv_cs = act_relu2 ? (1.0f / cs) : 0.0f;
   auto go = [&](auto km) {
     constexpr int kM = decltype(km)::value;
     auto launch = [&](auto act, auto fp32) {
@@ -526,20 +547,33 @@ mxfp8_bf16_staged_kernel(
   constexpr int kARows = kThreads / 16;
   const int a_r0 = tid >> 4, a_k16 = tid & 15;
 
+  const bool full_n = (n_blk0 + BN) <= N;
   auto load_w = [&](int c, int stage) {
     const uint32_t b_dst0 = sbase + stage * kStage + kABytes + w_off0;
     const int k0 = c * kStagedBK + (w_k16 << 4);
     if constexpr (BN < kWRows) {
-      if (w_r0 < BN && n_blk0 + w_r0 < N) {
-        cp_async16_w256(b_dst0, w + static_cast<int64_t>(n_blk0 + w_r0) * stride_w + k0);
+      if (w_r0 < BN) {
+        const int row = n_blk0 + w_r0;
+        if (full_n) {
+          cp_async16_w256(b_dst0, w + static_cast<int64_t>(row) * stride_w + k0);
+        } else {
+          const bool ok = row < N;
+          cp_async16_pred(b_dst0, w + static_cast<int64_t>(ok ? row : 0) * stride_w + k0, ok);
+        }
+      }
+    } else if (full_n) {
+#pragma unroll
+      for (int i = 0; i < BN / kWRows; ++i) {
+        const int row = n_blk0 + w_r0 + i * kWRows;
+        cp_async16_w256(b_dst0 + i * (kWRows * kStagedBK), w + static_cast<int64_t>(row) * stride_w + k0);
       }
     } else {
 #pragma unroll
       for (int i = 0; i < BN / kWRows; ++i) {
         const int row = n_blk0 + w_r0 + i * kWRows;
-        if (row < N) {
-          cp_async16_w256(b_dst0 + i * (kWRows * kStagedBK), w + static_cast<int64_t>(row) * stride_w + k0);
-        }
+        const bool ok = row < N;
+        cp_async16_pred(b_dst0 + i * (kWRows * kStagedBK),
+                        w + static_cast<int64_t>(ok ? row : 0) * stride_w + k0, ok);
       }
     }
   };
@@ -634,9 +668,6 @@ mxfp8_bf16_staged_kernel(
     }
   }
   cp_wait<0>();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 
   const int n_warp0 = n_blk0 + wn * NT * 8, m_warp0 = wm * MT * 16;
 #pragma unroll
@@ -677,14 +708,10 @@ void dispatch_bf16_staged(
   constexpr int BM = WM * MT * 16, BN = WN * NT * 8;
   constexpr int smem = STAGES * bf16_stage_bytes<BM, BN>();
   const int blocks = (N + BN - 1) / BN;
-  const float inv_cs = 1.0f / cs;
+  const float inv_cs = act_relu2 ? (1.0f / cs) : 0.0f;
   auto launch = [&](auto act, auto fp32) {
     auto k = mxfp8_bf16_staged_kernel<MT, WM, NT, WN, STAGES, decltype(act)::value, decltype(fp32)::value>;
-    static const bool sized = [&] {
-      C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-      return true;
-    }();
-    (void)sized;
+    ensure_max_dynamic_smem(k, smem);
     k<<<blocks, WM * WN * 32, smem, stream>>>(out, x, w, ws, M, N, K, sx, sw, sws, cs, inv_cs);
   };
   if (act_relu2) { out_fp32 ? launch(std::true_type{}, std::true_type{}) : launch(std::true_type{}, std::false_type{}); }
@@ -703,14 +730,15 @@ __global__ void __launch_bounds__(128) quant_mxfp8_linear_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif
-  const int G = K >> 5;
-  const int grp_global = blockIdx.x * 32 + (threadIdx.x >> 2);
-  if (grp_global < M * G) {
-    const int row = grp_global / G;
-    const int grp = grp_global - row * G;
+  const int64_t G = K >> 5;
+  const int64_t total_grps = static_cast<int64_t>(M) * G;
+  const int64_t grp_global = static_cast<int64_t>(blockIdx.x) * 32 + (threadIdx.x >> 2);
+  if (grp_global < total_grps) {
+    const int64_t row = grp_global / G;
+    const int64_t grp = grp_global - row * G;
     const int sub = threadIdx.x & 3;
-    const int col = grp * 32 + sub * 8;
-    const uint4 ld = *reinterpret_cast<const uint4*>(x + static_cast<int64_t>(row) * stride_x + col);
+    const int64_t col = grp * 32 + sub * 8;
+    const uint4 ld = *reinterpret_cast<const uint4*>(x + row * stride_x + col);
     const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&ld);
     float vals[8];
     float mx = 0.0f;
@@ -737,8 +765,8 @@ __global__ void __launch_bounds__(128) quant_mxfp8_linear_kernel(
     uint2 st;
     st.x = static_cast<uint32_t>(fp8x2[0]) | (static_cast<uint32_t>(fp8x2[1]) << 16);
     st.y = static_cast<uint32_t>(fp8x2[2]) | (static_cast<uint32_t>(fp8x2[3]) << 16);
-    *reinterpret_cast<uint2*>(xq + static_cast<int64_t>(row) * K + col) = st;
-    if (sub == 0) xs[static_cast<int64_t>(row) * G + grp] = static_cast<uint8_t>(e8m0);
+    *reinterpret_cast<uint2*>(xq + row * K + col) = st;
+    if (sub == 0) xs[row * G + grp] = static_cast<uint8_t>(e8m0);
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
@@ -848,7 +876,8 @@ mxfp8_sm121_staged_kernel(
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
       const int mr = sa_row_off + mt * 16;
-      sa_w[mt] = (mr < M) ? __ldg(reinterpret_cast<const uint32_t*>(xs + static_cast<int64_t>(mr) * stride_xs + c * 4)) : 0x7f7f7f7fu;
+      // Coherent load on activation scales xs (produced by preceding PDL kernel at static CUDA-graph addresses).
+      sa_w[mt] = (mr < M) ? *reinterpret_cast<const uint32_t*>(xs + static_cast<int64_t>(mr) * stride_xs + c * 4) : 0x7f7f7f7fu;
     }
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) {
@@ -894,9 +923,6 @@ mxfp8_sm121_staged_kernel(
     }
   }
   cp_wait<0>();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 
   const int n_warp0 = n_blk0 + wn * NT * 8, m_warp0 = wm * MT * 16;
   if constexpr (OUT_MODE == 3) {
@@ -963,16 +989,14 @@ void launch_sm121(
     int64_t sxq, int64_t sxs, int64_t sw, int64_t sws,
     float cs, cudaStream_t stream) {
   constexpr int BM = WM * MT * 16, BN = WN * NT * 8;
+  static_assert(BN == 16 || BN == 32, "BN must divide 32 (enforced by N % 32 == 0)");
   constexpr int smem = STAGES * sm121_stage_bytes<BM, BN>();
   auto k = mxfp8_sm121_staged_kernel<MT, WM, NT, WN, STAGES, OUT_MODE>;
-  static const bool sized = [&] {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    return true;
-  }();
-  (void)sized;
+  ensure_max_dynamic_smem(k, smem);
+  const float inv_cs = (OUT_MODE >= 2) ? (1.0f / cs) : 0.0f;
   C10_CUDA_CHECK(launch_pdl(
       k, dim3(N / BN), dim3(WM * WN * 32), smem, stream,
-      out_ptr, out_s, xq, xs, w, ws, M, N, K, sxq, sxs, sw, sws, cs, cs != 0.0f ? (1.0f / cs) : 0.0f));
+      out_ptr, out_s, xq, xs, w, ws, M, N, K, sxq, sxs, sw, sws, cs, inv_cs));
 }
 
 template <int MT, int WM, int NT, int WN, int STAGES>
@@ -993,13 +1017,19 @@ void dispatch_sm121_mode(
 torch::Tensor mxfp8_small_m(
     torch::Tensor x, torch::Tensor w, torch::Tensor ws, bool act_relu2, double clamp_scale, bool out_fp32) {
   const c10::cuda::CUDAGuard guard(x.device());
-  TORCH_CHECK(x.is_cuda() && w.is_cuda() && ws.is_cuda());
+  TORCH_CHECK(x.is_cuda() && w.is_cuda() && ws.is_cuda() &&
+              w.device() == x.device() && ws.device() == x.device());
   TORCH_CHECK(x.dtype() == torch::kBFloat16 && w.dtype() == torch::kFloat8_e4m3fn && ws.dtype() == torch::kUInt8);
   TORCH_CHECK(x.dim() == 2 && w.dim() == 2 && ws.dim() == 2 && x.stride(1) == 1 && w.stride(1) == 1 && ws.stride(1) == 1);
   const int M = static_cast<int>(x.size(0)), K = static_cast<int>(x.size(1)), N = static_cast<int>(w.size(0));
   TORCH_CHECK(w.size(1) == K && ws.size(0) == N && ws.size(1) == K / 32 && K % 32 == 0 && M >= 0 && M <= kMaxM);
+  TORCH_CHECK(!act_relu2 || clamp_scale > 0.0, "mxfp8_small_m: clamp_scale must be positive when act_relu2 is enabled");
   auto out = torch::empty({M, N}, x.options().dtype(out_fp32 ? torch::kFloat32 : torch::kBFloat16));
   if (M == 0 || N == 0) return out;
+  if (K == 0) {
+    out.zero_();
+    return out;
+  }
 
   TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 && (x.stride(0) & 7) == 0);
   TORCH_CHECK((reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) == 0 && (w.stride(0) & 15) == 0);
@@ -1013,7 +1043,8 @@ torch::Tensor mxfp8_small_m(
   cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
 
   const bool can_bf16_staged =
-      ((K & 127) == 0) && ((sws & 3) == 0) && ((reinterpret_cast<uintptr_t>(ws_ptr) & 3) == 0);
+      device_cc_major() >= 8 && ((K & 127) == 0) && ((sws & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(ws_ptr) & 3) == 0);
 
   if (can_bf16_staged && M >= 5) {
     if (M <= 16) {
@@ -1051,16 +1082,18 @@ std::vector<torch::Tensor> quant_mxfp8_linear(torch::Tensor x) {
   const c10::cuda::CUDAGuard guard(x.device());
   TORCH_CHECK(x.is_cuda() && x.dtype() == torch::kBFloat16 && x.dim() == 2 && x.stride(1) == 1);
   const int M = static_cast<int>(x.size(0)), K = static_cast<int>(x.size(1));
-  TORCH_CHECK(K % 32 == 0 && (reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 && (x.stride(0) & 7) == 0);
+  TORCH_CHECK(K % 32 == 0);
   auto xq = torch::empty({M, K}, x.options().dtype(torch::kFloat8_e4m3fn));
   auto xs = torch::empty({M, K / 32}, x.options().dtype(torch::kUInt8));
-  if (M > 0 && K > 0) {
-    const int total_grps = M * (K / 32);
-    C10_CUDA_CHECK(launch_pdl(
-        quant_mxfp8_linear_kernel, dim3((total_grps + 31) / 32), dim3(128), 0, c10::cuda::getCurrentCUDAStream(),
-        reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
-        static_cast<uint8_t*>(xq.data_ptr()), static_cast<uint8_t*>(xs.data_ptr()), M, K, x.stride(0)));
-  }
+  if (M == 0 || K == 0) return {xq, xs};
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 && (x.stride(0) & 7) == 0);
+  const int64_t total_grps = static_cast<int64_t>(M) * (K / 32);
+  const int64_t blocks = (total_grps + 31) / 32;
+  TORCH_CHECK(blocks <= std::numeric_limits<unsigned int>::max(), "quant_mxfp8_linear: grid overflow");
+  C10_CUDA_CHECK(launch_pdl(
+      quant_mxfp8_linear_kernel, dim3(static_cast<unsigned int>(blocks)), dim3(128), 0, c10::cuda::getCurrentCUDAStream(),
+      reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
+      static_cast<uint8_t*>(xq.data_ptr()), static_cast<uint8_t*>(xs.data_ptr()), M, K, x.stride(0)));
   return {xq, xs};
 }
 
@@ -1068,7 +1101,9 @@ std::vector<torch::Tensor> mxfp8_sm121_gemm(
     torch::Tensor xq, torch::Tensor xs, torch::Tensor w, torch::Tensor ws,
     int64_t out_mode, double clamp_scale) {
   const c10::cuda::CUDAGuard guard(xq.device());
-  TORCH_CHECK(xq.is_cuda() && xs.is_cuda() && w.is_cuda() && ws.is_cuda());
+  TORCH_CHECK(device_cc_major() >= 12, "mxfp8_sm121_gemm requires SM120/SM121");
+  TORCH_CHECK(xq.is_cuda() && xs.is_cuda() && w.is_cuda() && ws.is_cuda() &&
+              xs.device() == xq.device() && w.device() == xq.device() && ws.device() == xq.device());
   TORCH_CHECK(xq.dtype() == torch::kFloat8_e4m3fn && xs.dtype() == torch::kUInt8 &&
               w.dtype() == torch::kFloat8_e4m3fn && ws.dtype() == torch::kUInt8);
   TORCH_CHECK(xq.dim() == 2 && xs.dim() == 2 && w.dim() == 2 && ws.dim() == 2);
@@ -1076,11 +1111,8 @@ std::vector<torch::Tensor> mxfp8_sm121_gemm(
   const int M = static_cast<int>(xq.size(0)), K = static_cast<int>(xq.size(1)), N = static_cast<int>(w.size(0));
   TORCH_CHECK(M >= 0 && M <= 64 && K > 0 && (K & 127) == 0 && (N & 31) == 0 && w.size(1) == K);
   TORCH_CHECK(xs.size(0) == M && xs.size(1) == K / 32 && ws.size(0) == N && ws.size(1) == K / 32);
-  TORCH_CHECK((reinterpret_cast<uintptr_t>(xq.data_ptr()) & 15) == 0 && (xq.stride(0) & 15) == 0);
-  TORCH_CHECK((reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) == 0 && (w.stride(0) & 15) == 0);
-  TORCH_CHECK((reinterpret_cast<uintptr_t>(xs.data_ptr()) & 3) == 0 && (xs.stride(0) & 3) == 0);
-  TORCH_CHECK((reinterpret_cast<uintptr_t>(ws.data_ptr()) & 3) == 0 && (ws.stride(0) & 3) == 0);
   TORCH_CHECK(out_mode >= 0 && out_mode <= 3);
+  TORCH_CHECK(out_mode < 2 || clamp_scale > 0.0, "mxfp8_sm121_gemm: clamp_scale must be positive when clamped_relu2 is enabled");
 
   torch::Tensor out, out_s;
   if (out_mode == 3) {
@@ -1091,6 +1123,11 @@ std::vector<torch::Tensor> mxfp8_sm121_gemm(
     out_s = torch::empty({0}, xq.options().dtype(torch::kUInt8));
   }
   if (M == 0 || N == 0) return {out, out_s};
+
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(xq.data_ptr()) & 15) == 0 && (xq.stride(0) & 15) == 0);
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) == 0 && (w.stride(0) & 15) == 0);
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(xs.data_ptr()) & 3) == 0 && (xs.stride(0) & 3) == 0);
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(ws.data_ptr()) & 3) == 0 && (ws.stride(0) & 3) == 0);
 
   void* op = out.data_ptr();
   uint8_t* os = out_s.numel() ? static_cast<uint8_t*>(out_s.data_ptr()) : nullptr;

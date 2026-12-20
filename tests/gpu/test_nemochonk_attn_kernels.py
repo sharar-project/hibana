@@ -338,3 +338,10 @@ def test_k6_score_mqa_verify_bitwise_and_graph(page_size, steps):
         select_topk(q_fp8, w_sc, page_aux, kv_indices, kv_indptr, row_seq, positions, max_len=cap, scores_scratch=scratch, out=out_cg, verify_steps=steps)
     g.replay()
     assert torch.equal(out_cg, tk_ref)
+
+    if page_size == 1 and steps == 2:
+        with pytest.raises(ValueError, match="max_len"):
+            score_mqa(*args, -1, out=ref, verify_steps=steps)
+        bad_aux = torch.zeros((page_aux.shape[0], 133), dtype=torch.uint8, device="cuda")[:, 1:]
+        with pytest.raises(RuntimeError, match="4-byte aligned"):
+            score_mqa(q_fp8, w_sc, bad_aux, kv_indices, kv_indptr, row_seq, positions, cap, verify_steps=steps)

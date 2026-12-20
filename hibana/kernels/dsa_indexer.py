@@ -153,8 +153,8 @@ def score_mqa(
     the group's KV pages. Leave `verify_steps=1` for variable-length groups.
     """
     rows = q_fp8.shape[0] - row_offset if chunk_rows is None else chunk_rows
-    if row_offset < 0 or rows < 0 or row_offset + rows > q_fp8.shape[0]:
-        raise ValueError("score_mqa: row range out of bounds")
+    if row_offset < 0 or rows < 0 or max_len < 0 or row_offset + rows > q_fp8.shape[0]:
+        raise ValueError("score_mqa: row range or max_len out of bounds")
     if out is None:
         out = torch.empty((rows, max_len), dtype=torch.float32, device=q_fp8.device)
     if rows == 0 or max_len == 0:

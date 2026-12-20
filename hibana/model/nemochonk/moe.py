@@ -65,8 +65,8 @@ class NemoChonkDenseFfn(nn.Module):
             if (
                 pq[0].is_cuda
                 and pq[1].ndim == 2
-                and can_sm121_mxfp8(t, self.w1.out_features, self.w1.in_features)
-                and can_sm121_mxfp8(t, self.w2.out_features, self.w2.in_features)
+                and can_sm121_mxfp8(t, self.w1.out_features, self.w1.in_features, pq[0].device)
+                and can_sm121_mxfp8(t, self.w2.out_features, self.w2.in_features, pq[0].device)
             ):
                 hq, hs = self.w1.forward_quantized_relu2_mxfp8(*pq, clamp_scale=self.clamp_scale)
                 return self.w2.forward_quantized(hq, hs)
@@ -178,7 +178,7 @@ class NemoChonkShortcutMoe(nn.Module):
             return False
         if self.routed_down_w3 is not None and t <= w3.NARROW_ROWS and w3.enabled():
             return False
-        return can_sm121_mxfp8(t, self.routed_down_fp8.out_features, self.routed_down_fp8.in_features)
+        return can_sm121_mxfp8(t, self.routed_down_fp8.out_features, self.routed_down_fp8.in_features, self.routed_down_fp8.weight.device)
 
     def _linear_proj(
         self, x: torch.Tensor, fp8_lin: Mxfp8Linear | None,
