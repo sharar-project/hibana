@@ -10,7 +10,7 @@ from hibana.engine import graph_set
 from hibana.engine.context import ForwardContext
 import dataclasses
 
-from hibana.engine.graphs import capture_sizes, check_context_capacity, graph_variants
+from hibana.engine.graphs import PinnedIndptrRing, capture_sizes, check_context_capacity, graph_variants
 
 if TYPE_CHECKING:
     import flashinfer
@@ -53,6 +53,11 @@ class VerifyGraphs:
         # FlashInfer's split-KV scratch grows with the verified rows: 388 MB at 128 requests x 5 rows
         self._ws = (torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
                     if spec.ex.attention.geometry.use_flashinfer else None)
+        self._indptr_ring = (
+            PinnedIndptrRing(max(self.sizes) + 1)
+            if (not spec.ex.attention.geometry.use_flashinfer and self.device.type == "cuda" and self.sizes)
+            else None
+        )
         self.variants = graph_variants(spec.ex)
         self._st: dict[int, dict] = {}
         self._graphs: dict[tuple[int, str], torch.cuda.CUDAGraph] = {}
@@ -94,15 +99,20 @@ class VerifyGraphs:
         return st
 
     def _plan(self, st: dict, kv_all: list[torch.Tensor]) -> None:
-        check_context_capacity([p.shape[0] for p in kv_all], self.max_context)
+        counts = [p.shape[0] for p in kv_all]
+        check_context_capacity(counts, self.max_context)
         b, s = len(kv_all), self.s_len
-        # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
-        indptr = torch.tensor([0] + list(torch.tensor([p.shape[0] for p in kv_all]).cumsum(0).tolist()), dtype=torch.int32)
         if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
-            indices = torch.cat(kv_all)
-            st["kv_indptr"].copy_(indptr, non_blocking=True)
+            indices = kv_all[0] if b == 1 else torch.cat(kv_all)
+            if self._indptr_ring is not None:
+                self._indptr_ring.copy_counts(st["kv_indptr"], counts)
+            else:
+                indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
+                st["kv_indptr"].copy_(indptr, non_blocking=True)
             st["kv_indices"][:indices.shape[0]].copy_(indices)
             return
+        # Host index pointers: plan() reads them on the CPU (a device tensor would sync).
+        indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
         self.ex.attention.paged_prefill(st["wrapper"], torch.arange(0, b * s + 1, s, dtype=torch.int32), indptr, torch.cat(kv_all),
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 

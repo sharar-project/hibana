@@ -401,7 +401,7 @@ class SpecDecoder:
         # The verified block starts with the last emitted token, which is the
         # pending token uploaded above.
         tokens_v = torch.cat([toks_t.unsqueeze(1), y], dim=1).reshape(-1)
-        positions = torch.cat([torch.arange(r.context_len - 1, r.context_len - 1 + s_len, device=d) for r in reqs])
+        positions = (poss_t.unsqueeze(1) + torch.arange(s_len, dtype=poss_t.dtype, device=d)).reshape(-1)
         kv_indptr = [0]
         kv_all = []
         for i, r in enumerate(reqs):
