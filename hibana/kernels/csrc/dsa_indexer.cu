@@ -397,15 +397,22 @@ __global__ void __launch_bounds__(128) dsa_score_verify_kernel(
   const int32_t base = kv_indptr[seq];
   const int32_t seq_cap = kv_indptr[seq + 1] - base;
 
-  int valid_len[kSteps];
-  int max_valid = 0;
-#pragma unroll
-  for (int s = 0; s < kSteps; ++s) {
-    const int64_t pos = static_cast<int64_t>(positions[global_row0 + s]);
+  __shared__ int valid_len[kSteps];
+  __shared__ int s_max_valid;
+  if (tid < kSteps) {
+    const int64_t pos = static_cast<int64_t>(positions[global_row0 + tid]);
     const int cl = pos < 0 ? 0 : static_cast<int>(min(pos + 1, static_cast<int64_t>(seq_cap)));
-    valid_len[s] = min(cl, max_len);
-    max_valid = max(max_valid, valid_len[s]);
+    valid_len[tid] = min(cl, max_len);
   }
+  __syncthreads();
+  if (tid == 0) {
+    int mv = 0;
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) mv = max(mv, valid_len[s]);
+    s_max_valid = mv;
+  }
+  __syncthreads();
+  const int max_valid = s_max_valid;
 
   const int g_block = blockIdx.y * 256;
   if (g_block >= max_valid) {
@@ -520,7 +527,9 @@ __device__ __forceinline__ void dsa_cp_wait() {
 
 // Native FP8 Tensor-Core (mma.m16n8k32.e4m3) ReLU MQA scorer for decode (kSteps=1) and verify (kSteps=2..8).
 // Zero Q SMEM, zero fp8->fp32 conversion; bit-identical across kSteps=1 and kSteps=2..8.
-template <bool kPageOne, bool kWriteMaskedInf, int kSteps, typename ROW_T, typename POS_T>
+// When kCoal128=true (large context/batch), each warp streams 8 keys via 32x4B coalesced 128B bursts
+// into 2-stage warp-local SMEM using cp.async.ca (4-byte aligned for 132B page_aux rows).
+template <bool kPageOne, bool kWriteMaskedInf, int kSteps, typename ROW_T, typename POS_T, bool kCoal128 = false>
 __global__ void __launch_bounds__(128) dsa_score_verify_tc_kernel(
     const uint8_t* __restrict__ q_fp8, int64_t qf_s0, int64_t qf_s1,
     const float* __restrict__ w_scaled, int64_t w_s0,
@@ -543,15 +552,22 @@ __global__ void __launch_bounds__(128) dsa_score_verify_tc_kernel(
   const int32_t base = kv_indptr[seq];
   const int32_t seq_cap = kv_indptr[seq + 1] - base;
 
-  int valid_len[kSteps];
-  int max_valid = 0;
-#pragma unroll
-  for (int s = 0; s < kSteps; ++s) {
-    const int64_t pos = static_cast<int64_t>(positions[global_row0 + s]);
+  __shared__ int valid_len[kSteps];
+  __shared__ int s_max_valid;
+  if (tid < kSteps) {
+    const int64_t pos = static_cast<int64_t>(positions[global_row0 + tid]);
     const int cl = pos < 0 ? 0 : static_cast<int>(min(pos + 1, static_cast<int64_t>(seq_cap)));
-    valid_len[s] = min(cl, max_len);
-    max_valid = max(max_valid, valid_len[s]);
+    valid_len[tid] = min(cl, max_len);
   }
+  __syncthreads();
+  if (tid == 0) {
+    int mv = 0;
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) mv = max(mv, valid_len[s]);
+    s_max_valid = mv;
+  }
+  __syncthreads();
+  const int max_valid = s_max_valid;
 
   const int g_block = static_cast<int>(blockIdx.y) * 256;
   if (g_block >= max_valid) {
@@ -592,6 +608,39 @@ __global__ void __launch_bounds__(128) dsa_score_verify_tc_kernel(
   const uint32_t ps32 = static_cast<uint32_t>(page_size);
   const int warp_k0 = g_block + warp * 64;
 
+  __shared__ __align__(16) uint8_t k_smem[kCoal128 ? 2 : 1][kCoal128 ? 4 : 1][kCoal128 ? 8 : 1][kCoal128 ? 128 : 4];
+  __shared__ float k_sc_smem[kCoal128 ? 2 : 1][kCoal128 ? 4 : 1][kCoal128 ? 8 : 1];
+
+  auto prefetch_keys = [&](int stage, int kb) {
+    if constexpr (kCoal128) {
+      int32_t my_slot = -1;
+      if (lane < 8 && kb + lane < max_valid) {
+        my_slot = __ldg(kv_indices + base + kb + lane);
+      }
+#pragma unroll
+      for (int ki = 0; ki < 8; ++ki) {
+        const int32_t slot_s = __shfl_sync(0xffffffffu, my_slot, ki);
+        const uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&k_smem[stage][warp][ki][lane * 4]));
+        if (slot_s >= 0) {
+          const uint32_t slot = static_cast<uint32_t>(slot_s);
+          const uint8_t* aux_row = kPageOne
+              ? (page_aux + static_cast<int64_t>(slot) * aux_s0)
+              : (page_aux + static_cast<int64_t>(slot / ps32) * aux_s0 + static_cast<int64_t>(slot % ps32) * aux_s1);
+          asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sm_addr), "l"(aux_row + lane * 4) : "memory");
+          if (lane == 0) k_sc_smem[stage][warp][ki] = __ldcs(reinterpret_cast<const float*>(aux_row + IDX_DIM));
+        } else {
+          *reinterpret_cast<uint32_t*>(&k_smem[stage][warp][ki][lane * 4]) = 0u;
+          if (lane == 0) k_sc_smem[stage][warp][ki] = 0.0f;
+        }
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    }
+  };
+
+  if constexpr (kCoal128) {
+    if (warp_k0 < max_valid) prefetch_keys(0, warp_k0);
+  }
+
   for (int st = 0; st < 8; ++st) {
     const int k_base = warp_k0 + st * 8;
     if (k_base >= max_valid) {
@@ -608,25 +657,46 @@ __global__ void __launch_bounds__(128) dsa_score_verify_tc_kernel(
       }
     }
 
-    const int k_g = k_base + g_id;
-    const bool k_ok = (k_g < max_valid);
     float k_sc_g = 0.0f;
     uint32_t b[4][2];
-    if (k_ok) {
-      const uint32_t slot = static_cast<uint32_t>(__ldg(kv_indices + base + k_g));
-      const uint8_t* aux_row = kPageOne
-          ? (page_aux + static_cast<int64_t>(slot) * aux_s0)
-          : (page_aux + static_cast<int64_t>(slot / ps32) * aux_s0 + static_cast<int64_t>(slot % ps32) * aux_s1);
-      k_sc_g = __ldcs(reinterpret_cast<const float*>(aux_row + IDX_DIM));
+    if constexpr (kCoal128) {
+      const int cur_s = st & 1;
+      const bool has_nxt = (st + 1 < 8) && (k_base + 8 < max_valid);
+      if (has_nxt) {
+        prefetch_keys(cur_s ^ 1, k_base + 8);
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+      } else {
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+      }
+      __syncwarp();
+      k_sc_g = k_sc_smem[cur_s][warp][g_id];
+      const uint8_t* ks_row = k_smem[cur_s][warp][g_id];
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         const int k0 = ks * 32;
-        b[ks][0] = __ldcs(reinterpret_cast<const uint32_t*>(aux_row + k0 + t_id * 4));
-        b[ks][1] = __ldcs(reinterpret_cast<const uint32_t*>(aux_row + k0 + 16 + t_id * 4));
+        b[ks][0] = *reinterpret_cast<const uint32_t*>(ks_row + k0 + t_id * 4);
+        b[ks][1] = *reinterpret_cast<const uint32_t*>(ks_row + k0 + 16 + t_id * 4);
       }
+      __syncwarp();  // Finish reading cur_s before next iteration's prefetch overwrites it.
     } else {
+      const int k_g = k_base + g_id;
+      const bool k_ok = (k_g < max_valid);
+      if (k_ok) {
+        const uint32_t slot = static_cast<uint32_t>(__ldg(kv_indices + base + k_g));
+        const uint8_t* aux_row = kPageOne
+            ? (page_aux + static_cast<int64_t>(slot) * aux_s0)
+            : (page_aux + static_cast<int64_t>(slot / ps32) * aux_s0 + static_cast<int64_t>(slot % ps32) * aux_s1);
+        k_sc_g = __ldcs(reinterpret_cast<const float*>(aux_row + IDX_DIM));
 #pragma unroll
-      for (int ks = 0; ks < 4; ++ks) { b[ks][0] = 0u; b[ks][1] = 0u; }
+        for (int ks = 0; ks < 4; ++ks) {
+          const int k0 = ks * 32;
+          b[ks][0] = __ldcs(reinterpret_cast<const uint32_t*>(aux_row + k0 + t_id * 4));
+          b[ks][1] = __ldcs(reinterpret_cast<const uint32_t*>(aux_row + k0 + 16 + t_id * 4));
+        }
+      } else {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) { b[ks][0] = 0u; b[ks][1] = 0u; }
+      }
     }
 
     const float sc_even = __shfl_sync(0xffffffffu, k_sc_g, (2 * t_id) * 4);
@@ -1606,10 +1676,10 @@ void score_mqa_verify(
   dispatch_row_pos(row_seq, positions, [&](auto row_dummy, auto pos_dummy) {
     using ROW_T = decltype(row_dummy);
     using POS_T = decltype(pos_dummy);
-    auto dispatch_steps = [&](auto page_tag, auto wi_tag) {
+    auto dispatch_steps = [&](auto page_tag, auto wi_tag, auto coal_tag) {
       auto launch = [&](auto steps_tag) {
         auto kernel = dsa_score_verify_tc_kernel<decltype(page_tag)::value, decltype(wi_tag)::value,
-                                                 decltype(steps_tag)::value, ROW_T, POS_T>;
+                                                 decltype(steps_tag)::value, ROW_T, POS_T, decltype(coal_tag)::value>;
         kernel<<<grid, 128, 0, stream>>>(
             reinterpret_cast<const uint8_t*>(q_fp8.data_ptr()), q_fp8.stride(0), q_fp8.stride(1),
             w_scaled.data_ptr<float>(), w_scaled.stride(0), page_aux.data_ptr<uint8_t>(), page_size, aux_s0, aux_s1,
@@ -1627,12 +1697,14 @@ void score_mqa_verify(
         case 8: launch(std::integral_constant<int, 8>{}); break;
       }
     };
+    const bool use_coal128 = (page_size == 1) && !write_masked_inf && (num_seqs * max_len >= 65536);
     if (page_size == 1) {
-      if (write_masked_inf) dispatch_steps(std::true_type{}, std::true_type{});
-      else dispatch_steps(std::true_type{}, std::false_type{});
+      if (write_masked_inf) dispatch_steps(std::true_type{}, std::true_type{}, std::false_type{});
+      else if (use_coal128) dispatch_steps(std::true_type{}, std::false_type{}, std::true_type{});
+      else dispatch_steps(std::true_type{}, std::false_type{}, std::false_type{});
     } else {
-      if (write_masked_inf) dispatch_steps(std::false_type{}, std::true_type{});
-      else dispatch_steps(std::false_type{}, std::false_type{});
+      if (write_masked_inf) dispatch_steps(std::false_type{}, std::true_type{}, std::false_type{});
+      else dispatch_steps(std::false_type{}, std::false_type{}, std::false_type{});
     }
   });
   C10_CUDA_KERNEL_LAUNCH_CHECK();

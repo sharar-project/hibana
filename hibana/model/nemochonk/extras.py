@@ -106,8 +106,8 @@ class NemoChonkExtras:
         if capacity > self.topk:
             shared = self._scores_scratch
             if shared is None or shared.shape[1] < capacity:
-                # Share one <=16 MiB scratch across all decode/verify graph buckets (replays never overlap).
-                cap_rows = max(1, (16 << 20) // (4 * max(1, capacity)))
+                # Share one <=32 MiB scratch across all decode/verify graph buckets (replays never overlap).
+                cap_rows = max(1, (32 << 20) // (4 * max(1, capacity)))
                 shared = self._scores_scratch = torch.empty((cap_rows, capacity), dtype=torch.float32, device=self.device)
             scratch = side.scores_scratch = shared
         return dataclasses.replace(side, kv_indices=kv_indices, kv_indptr=kv_indptr, row_seq=row_seq, max_len=capacity, selecting=True, scores_scratch=scratch)

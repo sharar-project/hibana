@@ -254,6 +254,53 @@ def gdp_verify(
     )
 
 
+def gdp_recurrence_w3(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    z: torch.Tensor,
+    o_norm_weight: torch.Tensor,
+    decay: torch.Tensor,
+    beta_logits: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    inplace_update: bool,
+    scale: float | None = None,
+    eps: float = 1e-5,
+    intermediate_state_indices: torch.Tensor | None = None,
+    cache_ring: bool = False,
+    replayssm_rawk: torch.Tensor | None = None,
+    replayssm_rawv: torch.Tensor | None = None,
+    replayssm_g: torch.Tensor | None = None,
+    replayssm_beta: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused GDP decode/verify recurrence + `rms_norm_gated_w3` (`group_size=64`) -> `(q_e4m3, fp32_scale)`."""
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
+    idx = _as_i32(state_indices)
+    z2 = z.reshape(-1, z.shape[-1])
+    if z2.stride(-1) != 1 or z2.stride(0) % 8 != 0 or (z2.data_ptr() & 15) != 0:
+        z2 = z2.contiguous()
+    w = o_norm_weight if (o_norm_weight.is_contiguous() and (o_norm_weight.data_ptr() & 15) == 0) else o_norm_weight.contiguous()
+    ring_idx = (
+        _as_i32(intermediate_state_indices if intermediate_state_indices is not None else torch.arange(idx.numel(), dtype=torch.int32, device=q.device))
+        if cache_ring
+        else None
+    )
+    return _module().gdp_recurrence_w3(
+        q, k, v, z2, w, decay, beta_logits, A_log, dt_bias, float(scale), float(eps),
+        state, idx, bool(inplace_update),
+        replayssm_rawk if cache_ring else None,
+        replayssm_rawv if cache_ring else None,
+        replayssm_g if cache_ring else None,
+        replayssm_beta if cache_ring else None,
+        ring_idx,
+    )
+
+
 def gdp_commit(
     state: torch.Tensor,
     raw_k: torch.Tensor,

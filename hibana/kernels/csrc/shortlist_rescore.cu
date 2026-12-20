@@ -19,6 +19,14 @@ __device__ __forceinline__ uint16_t bf16_to_ord(uint16_t bits) {
   return (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits ^ 0x8000u);
 }
 
+// Order-preserving uint32 key for IEEE FP32 (-inf -> 0x00000000, +inf -> 0xFF800000, NaN -> 0xFFFFFFFF).
+__device__ __forceinline__ uint32_t f32_to_ord(float v) {
+  if (isnan(v)) return 0xFFFFFFFFu;
+  uint32_t u = __float_as_uint(v);
+  if (u == 0x80000000u) u = 0u;  // canonicalize -0.0 to +0.0
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
 // Pack (ord16, ~idx) so higher value wins and smaller index breaks ties deterministically.
 __device__ __forceinline__ uint64_t pack_cand(uint16_t ord, uint32_t idx) {
   return (static_cast<uint64_t>(ord) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - idx);
@@ -228,6 +236,7 @@ __global__ void __launch_bounds__(256) topk_rescore_stage2_kernel(
     int64_t* __restrict__ cand_out, float* __restrict__ exact_out) {
   __shared__ uint64_t smem_merge[512];
   __shared__ int64_t cand_s[R];
+  __shared__ float exact_s[R];
   extern __shared__ __align__(16) float x_smem[];  // K floats
 
   const int row = static_cast<int>(blockIdx.x);
@@ -256,7 +265,6 @@ __global__ void __launch_bounds__(256) topk_rescore_stage2_kernel(
     const uint32_t local_id = 0xFFFFFFFFu - static_cast<uint32_t>(smem_merge[tid] & 0xFFFFFFFFull);
     const int64_t gid = row_map ? row_map[local_id] : static_cast<int64_t>(local_id);
     cand_s[tid] = gid;
-    cand_out[static_cast<int64_t>(row) * R + tid] = gid;
   }
   __syncthreads();
 
@@ -319,7 +327,21 @@ __global__ void __launch_bounds__(256) topk_rescore_stage2_kernel(
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-    if (lane == 0) exact_out[static_cast<int64_t>(row) * R + j] = acc;
+    if (lane == 0) exact_s[j] = acc;
+  }
+  __syncthreads();
+
+  // Sort the R rescored candidates descending by exact score (tie-break smaller shortlist rank j).
+  if (tid < R) {
+    smem_merge[tid] = (static_cast<uint64_t>(f32_to_ord(exact_s[tid])) << 32) |
+                      static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(tid));
+  }
+  __syncthreads();
+  bitonic_sort_desc<R>(smem_merge, tid, 256);
+  if (tid < R) {
+    const uint32_t j = 0xFFFFFFFFu - static_cast<uint32_t>(smem_merge[tid] & 0xFFFFFFFFull);
+    cand_out[static_cast<int64_t>(row) * R + tid] = cand_s[j];
+    exact_out[static_cast<int64_t>(row) * R + tid] = exact_s[j];
   }
 }
 

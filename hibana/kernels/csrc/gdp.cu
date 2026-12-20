@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
@@ -697,6 +698,234 @@ __global__ void __launch_bounds__(256) gdp_run_kernel(const GdpParams p) {
   }
 }
 
+__device__ __forceinline__ void gdp_grid_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void gdp_grid_launch() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+struct GdpW3Params {
+  const __nv_bfloat16 *q, *k, *v, *z, *o_norm_w;
+  const void *decay, *beta_logits, *dt_bias;
+  bool decay_f32, beta_f32, dt_bias_f32;
+  const float* A_log;
+  float* h0;
+  const int32_t* h0_indices;
+  uint8_t* q_out;   // [B*T, HV*64] E4M3
+  float* s_out;     // [B*T, HV*2] FP32
+  __nv_bfloat16 *ring_k, *ring_v;
+  float *ring_g, *ring_beta;
+  const int32_t* ring_indices;
+  int64_t stride_q, stride_k, stride_v, stride_z, stride_d, stride_b, h0_stride;
+  int64_t ring_k_slot, ring_v_slot, ring_g_slot, ring_beta_slot;
+  int T, H, HV, ring_len;
+  float scale, eps;
+  bool inplace_update;
+};
+
+constexpr int kTBW3 = 4;
+
+// Fused 64-row GDP recurrence + rms_norm_gated_w3 epilogue (512 threads = 16 warps own all 64 value rows of one
+// (sequence, hv) pair; 4 warp-groups normalize up to 4 tokens in parallel, PDL overlaps cold h0 load with prep).
+__global__ void __launch_bounds__(512) gdp_run_v64_w3_kernel(const GdpW3Params p) {
+  __shared__ __align__(16) float sq[kTBW3][kK];
+  __shared__ __align__(16) float sk[kTBW3][kU][kK];
+  __shared__ __align__(16) __nv_bfloat16 sv[kTBW3][kU][kV];
+  __shared__ __align__(16) __nv_bfloat16 so[kTBW3][kV];
+  __shared__ float sg[kTBW3], sbeta[kTBW3][kU];
+
+  const int n = blockIdx.x;
+  const int hv = blockIdx.y;
+  const int head = hv / (p.HV / p.H);
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int wgrp = warp >> 2;
+  const int wrole = warp & 3;
+  const int row_in_warp = lane >> 3;
+  const int sub_lane = lane & 7;
+  const int row = warp * 4 + row_in_warp;
+
+  const int bos = n * p.T;
+  const int T = p.T;
+  const int64_t slot = p.h0_indices[n];
+  const int64_t ring_slot = p.ring_k ? p.ring_indices[n] : -1;
+  const float neg_a = -__expf(p.A_log[hv]);
+  const float dtb = load_val(p.dt_bias, hv, p.dt_bias_f32);
+  const bool ring_k_writer = (hv % (p.HV / p.H) == 0);
+  const bool v_vec_ok = ((reinterpret_cast<uintptr_t>(p.v) & 15u) == 0u) && ((p.stride_v & 7) == 0);
+  const bool rv_vec_ok = (p.ring_v != nullptr) && ((reinterpret_cast<uintptr_t>(p.ring_v) & 15u) == 0u) && ((p.ring_v_slot & 7) == 0);
+
+  float h[16];
+  if (slot >= 0) {
+    load_row16(h, p.h0 + slot * p.h0_stride + (static_cast<int64_t>(hv) * kV + row) * kK, sub_lane);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) h[i] = 0.0f;
+  }
+
+  gdp_grid_wait();
+
+  for (int t0 = 0; t0 < T; t0 += kTBW3) {
+    const int tn = min(kTBW3, T - t0);
+    if (wgrp < tn) {
+      const int j = wgrp;
+      const int t = t0 + j;
+      const int64_t tok = bos + t;
+      if (wrole == 0) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(p.q + tok * p.stride_q + static_cast<int64_t>(head) * kK + 4 * lane);
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
+        l2norm4(x);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] *= p.scale;
+        *reinterpret_cast<float4*>(sq[j] + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
+      } else {
+        const int u = wrole - 1;
+        const uint2 raw = *reinterpret_cast<const uint2*>(p.k + tok * p.stride_k + (static_cast<int64_t>(head) * kU + u) * kK + 4 * lane);
+        if (ring_slot >= 0 && t < p.ring_len && ring_k_writer) {
+          __stcs(reinterpret_cast<uint2*>(p.ring_k + ring_slot * p.ring_k_slot +
+                                          ((static_cast<int64_t>(head) * p.ring_len + t) * kU + u) * kK + 4 * lane),
+                 raw);
+        }
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        float x[4] = {__low2float(r2[0]), __high2float(r2[0]), __low2float(r2[1]), __high2float(r2[1])};
+        l2norm4(x);
+        *reinterpret_cast<float4*>(sk[j][u] + 4 * lane) = make_float4(x[0], x[1], x[2], x[3]);
+      }
+    }
+    if (warp == 0 && lane < tn) {
+      const int t = t0 + lane;
+      const int64_t tok = bos + t;
+      const float x = load_val(p.decay, tok * p.stride_d + hv, p.decay_f32) + dtb;
+      const float sp = x <= 20.0f ? log1pf(__expf(x)) : x;
+      const float g = neg_a * sp;
+      sg[lane] = g;
+      if (ring_slot >= 0 && t < p.ring_len) {
+        p.ring_g[ring_slot * p.ring_g_slot + static_cast<int64_t>(hv) * p.ring_len + t] = g;
+      }
+#pragma unroll
+      for (int u = 0; u < kU; ++u) {
+        const float bl = load_val(p.beta_logits, tok * p.stride_b + static_cast<int64_t>(hv) * kU + u, p.beta_f32);
+        const float beta = 1.0f / (1.0f + __expf(-bl));
+        sbeta[lane][u] = beta;
+        if (ring_slot >= 0 && t < p.ring_len) {
+          p.ring_beta[ring_slot * p.ring_beta_slot + (static_cast<int64_t>(hv) * p.ring_len + t) * kU + u] = beta;
+        }
+      }
+    }
+    if (v_vec_ok) {
+      const int total_v_vec = tn * 24;
+      if (tid < total_v_vec) {
+        const int j = tid / 24, rem = tid - j * 24, u = rem >> 3, v8 = (rem & 7) << 3;
+        const int t = t0 + j;
+        const int64_t tok = bos + t;
+        const uint4 vv = *reinterpret_cast<const uint4*>(p.v + tok * p.stride_v + (static_cast<int64_t>(hv) * kU + u) * kV + v8);
+        *reinterpret_cast<uint4*>(&sv[j][u][v8]) = vv;
+        if (ring_slot >= 0 && t < p.ring_len) {
+          __nv_bfloat16* dst = p.ring_v + ring_slot * p.ring_v_slot + ((static_cast<int64_t>(hv) * p.ring_len + t) * kU + u) * kV + v8;
+          if (rv_vec_ok) __stcs(reinterpret_cast<uint4*>(dst), vv);
+          else {
+            const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(&vv);
+#pragma unroll
+            for (int c = 0; c < 8; ++c) dst[c] = src[c];
+          }
+        }
+      }
+    } else {
+      const int total_v = tn * (kU * kV);
+      for (int idx = tid; idx < total_v; idx += 512) {
+        const int j = idx / (kU * kV), rem = idx - j * (kU * kV), u = rem / kV, vv_idx = rem - u * kV;
+        const int t = t0 + j;
+        const int64_t tok = bos + t;
+        const __nv_bfloat16 val = p.v[tok * p.stride_v + (static_cast<int64_t>(hv) * kU + u) * kV + vv_idx];
+        sv[j][u][vv_idx] = val;
+        if (ring_slot >= 0 && t < p.ring_len) {
+          p.ring_v[ring_slot * p.ring_v_slot + ((static_cast<int64_t>(hv) * p.ring_len + t) * kU + u) * kV + vv_idx] = val;
+        }
+      }
+    }
+    __syncthreads();
+
+#pragma unroll 1
+    for (int j = 0; j < tn; ++j) {
+      step16<true>(h, sk[j][0], __expf(sg[j]), __bfloat162float(sv[j][0][row]), sbeta[j][0], sub_lane);
+      step16<false>(h, sk[j][1], 1.f, __bfloat162float(sv[j][1][row]), sbeta[j][1], sub_lane);
+      step16<false>(h, sk[j][2], 1.f, __bfloat162float(sv[j][2][row]), sbeta[j][2], sub_lane);
+      const float o_val = dot_k16(h, sq[j], sub_lane);
+      if (sub_lane == 0) so[j][row] = f32_to_bf16(o_val);
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      const int j = lane >> 3;
+      const int sl = lane & 7;
+      if (j < tn) {
+        const int64_t tok = bos + t0 + j;
+        const int col = hv * 64 + sl * 8;
+        const uint4 xv = *reinterpret_cast<const uint4*>(&so[j][sl * 8]);
+        const uint4 zv = __ldcs(reinterpret_cast<const uint4*>(p.z + tok * p.stride_z + col));
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(p.o_norm_w + col));
+        const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* zb = reinterpret_cast<const __nv_bfloat162*>(&zv);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float vals[8], wvals[8], ss = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 xf = __bfloat1622float2(xb[i]);
+          const float2 zf = __bfloat1622float2(zb[i]);
+          const float2 wf = __bfloat1622float2(wb[i]);
+          const float g0 = xf.x * (zf.x / (1.0f + __expf(-zf.x)));
+          const float g1 = xf.y * (zf.y / (1.0f + __expf(-zf.y)));
+          wvals[2 * i] = wf.x; wvals[2 * i + 1] = wf.y;
+          vals[2 * i] = g0; vals[2 * i + 1] = g1;
+          ss = fmaf(g0, g0, ss);
+          ss = fmaf(g1, g1, ss);
+        }
+        const float rstd = rsqrtf(subwarp8_sum(ss) * (1.0f / 64.0f) + p.eps);
+        float ybf[8], local_max = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const __nv_bfloat162 y2 = __floats2bfloat162_rn(
+              vals[2 * i] * rstd * wvals[2 * i],
+              vals[2 * i + 1] * rstd * wvals[2 * i + 1]);
+          const float2 f = __bfloat1622float2(y2);
+          ybf[2 * i] = f.x; ybf[2 * i + 1] = f.y;
+          local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+        const float amax = quad_max(local_max);
+        const float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f), inv = 1.0f / sc;
+        if ((sl & 3) == 0) {
+          p.s_out[tok * (p.HV * 2) + hv * 2 + (sl >> 2)] = sc;
+        }
+        uint2 packed;
+        uint8_t* pb = reinterpret_cast<uint8_t*>(&packed);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const __nv_fp8x2_storage_t two = __nv_cvt_float2_to_fp8x2(
+              make_float2(ybf[2 * i] * inv, ybf[2 * i + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+          pb[2 * i] = two & 0xFF;
+          pb[2 * i + 1] = two >> 8;
+        }
+        *reinterpret_cast<uint2*>(p.q_out + tok * (p.HV * 64) + col) = packed;
+      }
+    }
+    if (t0 + kTBW3 < T) __syncthreads();
+  }
+
+  if (p.inplace_update && slot >= 0) {
+    store_row16(p.h0 + slot * p.h0_stride + (static_cast<int64_t>(hv) * kV + row) * kK, h, sub_lane);
+  }
+  gdp_grid_launch();
+}
+
 struct GdpCommitParams {
   float* state;  // [layers, slots, HV, 64, 128]
   int64_t state_layer, state_slot;
@@ -1174,6 +1403,74 @@ std::tuple<torch::Tensor, torch::Tensor> rms_norm_gated_w3(
   return {q, s};
 }
 
+std::tuple<torch::Tensor, torch::Tensor> gdp_recurrence_w3(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor z, torch::Tensor o_norm_w,
+    torch::Tensor decay, torch::Tensor beta_logits, torch::Tensor A_log, torch::Tensor dt_bias,
+    double scale, double eps, torch::Tensor h0, torch::Tensor h0_indices, bool inplace_update,
+    c10::optional<torch::Tensor> ring_k, c10::optional<torch::Tensor> ring_v,
+    c10::optional<torch::Tensor> ring_g, c10::optional<torch::Tensor> ring_beta,
+    c10::optional<torch::Tensor> ring_indices) {
+  const c10::cuda::CUDAGuard guard(q.device());
+  const int64_t tokens = q.size(0);
+  const int H = static_cast<int>(q.size(1)), HV = static_cast<int>(v.size(1));
+  const int64_t n_seqs = h0_indices.numel();
+  TORCH_CHECK(q.dtype() == torch::kBFloat16 && k.dtype() == torch::kBFloat16 && v.dtype() == torch::kBFloat16);
+  TORCH_CHECK(z.dtype() == torch::kBFloat16 && o_norm_w.dtype() == torch::kBFloat16);
+  TORCH_CHECK(q.size(2) == kK && k.size(2) == kU && k.size(3) == kK && v.size(2) == kU && v.size(3) == kV);
+  TORCH_CHECK(q.stride(2) == 1 && q.stride(1) == kK && k.stride(3) == 1 && k.stride(2) == kK && k.stride(1) == kU * kK);
+  TORCH_CHECK(v.stride(3) == 1 && v.stride(2) == kV && v.stride(1) == kU * kV);
+  TORCH_CHECK(z.dim() == 2 && z.size(0) == tokens && z.size(1) == HV * kV && z.stride(1) == 1 && (z.stride(0) & 7) == 0);
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(z.data_ptr()) & 15u) == 0u &&
+              (reinterpret_cast<uintptr_t>(o_norm_w.data_ptr()) & 15u) == 0u &&
+              o_norm_w.is_contiguous() && o_norm_w.numel() == HV * kV);
+  TORCH_CHECK(h0.dtype() == torch::kFloat && h0.size(1) == HV && h0.size(2) == kV && h0.size(3) == kK);
+  TORCH_CHECK(h0.stride(3) == 1 && h0.stride(2) == kK && h0.stride(1) == kV * kK);
+  TORCH_CHECK(n_seqs > 0 && tokens % n_seqs == 0 && HV % H == 0);
+  TORCH_CHECK(decay.stride(1) == 1 && beta_logits.stride(2) == 1 && beta_logits.stride(1) == kU);
+  auto q_out = torch::empty({tokens, HV * kV}, q.options().dtype(torch::kFloat8_e4m3fn));
+  auto s_out = torch::empty({tokens, HV * 2}, q.options().dtype(torch::kFloat32));
+  if (tokens == 0) return {q_out, s_out};
+
+  GdpW3Params p{};
+  p.q = bf16_ptr(q); p.k = bf16_ptr(k); p.v = bf16_ptr(v);
+  p.z = bf16_ptr(z); p.o_norm_w = bf16_ptr(o_norm_w);
+  p.stride_q = q.stride(0); p.stride_k = k.stride(0); p.stride_v = v.stride(0); p.stride_z = z.stride(0);
+  p.decay = decay.data_ptr(); p.decay_f32 = decay.dtype() == torch::kFloat; p.stride_d = decay.stride(0);
+  p.beta_logits = beta_logits.data_ptr(); p.beta_f32 = beta_logits.dtype() == torch::kFloat; p.stride_b = beta_logits.stride(0);
+  p.A_log = A_log.data_ptr<float>(); p.dt_bias = dt_bias.data_ptr(); p.dt_bias_f32 = dt_bias.dtype() == torch::kFloat;
+  p.h0 = h0.data_ptr<float>(); p.h0_stride = h0.stride(0); p.h0_indices = h0_indices.data_ptr<int32_t>();
+  p.q_out = reinterpret_cast<uint8_t*>(q_out.data_ptr()); p.s_out = s_out.data_ptr<float>();
+  p.T = static_cast<int>(tokens / n_seqs); p.H = H; p.HV = HV;
+  p.scale = static_cast<float>(scale); p.eps = static_cast<float>(eps);
+  p.inplace_update = inplace_update;
+  if (ring_k) {
+    p.ring_k = reinterpret_cast<__nv_bfloat16*>(ring_k->data_ptr());
+    p.ring_v = reinterpret_cast<__nv_bfloat16*>(ring_v->data_ptr());
+    p.ring_g = ring_g->data_ptr<float>(); p.ring_beta = ring_beta->data_ptr<float>();
+    p.ring_k_slot = ring_k->stride(0); p.ring_v_slot = ring_v->stride(0);
+    p.ring_g_slot = ring_g->stride(0); p.ring_beta_slot = ring_beta->stride(0);
+    p.ring_len = static_cast<int>(ring_v->size(2)); p.ring_indices = ring_indices->data_ptr<int32_t>();
+  }
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const auto* props = at::cuda::getCurrentDeviceProperties();
+  if (props != nullptr && props->major >= 9) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3(static_cast<unsigned>(n_seqs), static_cast<unsigned>(HV));
+    cfg.blockDim = dim3(512);
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, gdp_run_v64_w3_kernel, p));
+  } else {
+    gdp_run_v64_w3_kernel<<<dim3(static_cast<unsigned>(n_seqs), static_cast<unsigned>(HV)), 512, 0, stream>>>(p);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return {q_out, s_out};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gdp_decode_prep", &gdp_decode_prep,
         "Fused causal conv1d (width=4, SiLU) + w_decay_beta GEMV for GDP decode/verify",
@@ -1182,6 +1479,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("inplace_conv"), py::arg("db_in"), py::arg("compact_raw") = false);
   m.def("gdp_recurrence", &gdp_recurrence,
         "Native U=3 Householder GDP decode/verify recurrence over FP32 [slots, HV, 64, 128] state");
+  m.def("gdp_recurrence_w3", &gdp_recurrence_w3,
+        "Fused U=3 Householder GDP decode/verify recurrence + rms_norm_gated_w3 epilogue");
   m.def("gdp_commit", &gdp_commit,
         "Bit-exact replay of gdp_verify ring over committed FP32 states");
   m.def("gdp_commit_conv_raw", &gdp_commit_conv_raw,

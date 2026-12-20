@@ -9,7 +9,15 @@ import torch.nn.functional as F
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import nf12, w3
-from hibana.kernels.gdp import causal_conv1d_rowmajor_split, gdp_decode, gdp_decode_prep, gdp_verify, rms_norm_gated, rms_norm_gated_w3
+from hibana.kernels.gdp import (
+    causal_conv1d_rowmajor_split,
+    gdp_decode,
+    gdp_decode_prep,
+    gdp_recurrence_w3,
+    gdp_verify,
+    rms_norm_gated,
+    rms_norm_gated_w3,
+)
 from hibana.kernels.gdp_prefill import gdp_g_beta_fused, gdp_prefill
 from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
@@ -251,11 +259,28 @@ class NemoChonkGdp(nn.Module):
             core = res
         return self._finish(core, z, t)
 
+    def _can_fuse_recurrence_w3(self, t: int, z: torch.Tensor) -> bool:
+        return (
+            self.out_w3 is not None
+            and 1 <= t <= w3.NARROW_ROWS
+            and w3.enabled()
+            and self.head_v_dim == 64
+            and z.is_cuda
+            and self.o_norm_weight.is_cuda
+            and self.output_dim % 64 == 0
+        )
+
     def decode(self, x: torch.Tensor, ctx: ForwardContext, *, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         t = x.shape[0]
         conv_states, ssm_states = ctx.state_pool.conv[self.layer_id], ctx.state_pool.ssm[self.layer_id]
         qkv_conv, z, decay, beta_logits = self._prep_qkvdb(x, conv_states, ctx.slots, prequantized=prequantized)
         q, k, v = self._split_qkv(qkv_conv, t)
+        if self._can_fuse_recurrence_w3(t, z):
+            xq, xs = gdp_recurrence_w3(
+                q, k, v, z, self.o_norm_weight, decay, beta_logits, self.A_log, self.dt_bias,
+                ssm_states, ctx.slots, inplace_update=True, eps=self.eps,
+            )
+            return w3.w3_linear(xq, self.out_w3, x_scale=xs)
         core = gdp_decode(q, k, v, decay, beta_logits, self.A_log, self.dt_bias, ssm_states, ctx.slots)
         return self._finish(core, z, t)
 
@@ -275,9 +300,17 @@ class NemoChonkGdp(nn.Module):
             conv_windows=conv_win, steps=ctx.verify_steps, compact_raw=compact_conv,
         )
         q, k, v = self._split_qkv(qkv_conv, t)
+        inter_buf = ctx.inter_ssm.get(self.layer_id)
+        if inter_buf is None and self._can_fuse_recurrence_w3(t, z):
+            xq, xs = gdp_recurrence_w3(
+                q, k, v, z, self.o_norm_weight, decay, beta_logits, self.A_log, self.dt_bias,
+                ssm_states, ctx.seq_slots, inplace_update=False, eps=self.eps,
+                intermediate_state_indices=ctx.verify_scratch, **replay_kw,
+            )
+            return w3.w3_linear(xq, self.out_w3, x_scale=xs)
         core = gdp_verify(
             q, k, v, decay, beta_logits, self.A_log, self.dt_bias, ssm_states, ctx.seq_slots,
-            intermediate_states_buffer=ctx.inter_ssm.get(self.layer_id),
+            intermediate_states_buffer=inter_buf,
             intermediate_state_indices=ctx.verify_scratch, **replay_kw,
         )
         return self._finish(core, z, t)

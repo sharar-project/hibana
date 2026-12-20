@@ -182,8 +182,8 @@ __global__ void __launch_bounds__(kQkvThreads) qkv_kernel(const uint16_t* __rest
         if (base + own < end) {
           const uint8_t* chunk = w + (static_cast<int64_t>(base + own) * k + kb) / 2 * 3;  // 384 bytes per 256-value chunk
           const uint8_t* p = chunk + 128 + 128 * j + 16 * j8;
-          asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-          asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(u.x), "=r"(u.y) : "l"(chunk + 64 * j + 8 * j8));
+          asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+          asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(u.x), "=r"(u.y) : "l"(chunk + 64 * j + 8 * j8));
         }
         wr[j] = v;
         wm[j] = u;
