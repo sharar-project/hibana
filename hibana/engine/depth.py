@@ -91,9 +91,11 @@ class AcceptanceDepth:
     rank of a tensor-parallel pair makes the same one."""
 
     ADAPTIVE_BATCH = 4
-    POS_KEEP = 0.995
-    POS_PRIOR_WEIGHT = 4.0
     OVERHEAD_ALPHA = 0.15
+    DELTA_WARM_ALPHA = 0.30
+    DELTA_ALPHA = 0.08
+    DELTA_MIN_FRAC = -0.20
+    DELTA_MAX_FRAC = 0.25
 
     def __init__(self, base, step_cost: float, alpha: float = 0.1, prior: float = 0.8, adaptive_batch: int | None = None):
         if step_cost <= 0:
@@ -103,12 +105,10 @@ class AcceptanceDepth:
         self.base, self.step_cost, self.alpha, self.prior = base, step_cost, alpha, prior
         self.adaptive_batch = self.ADAPTIVE_BATCH if adaptive_batch is None else adaptive_batch
         self.sizes: tuple[int, ...] = tuple(getattr(base, "sizes", ()))
-        max_d = max(self.verify_depths, default=max(1, base.depth))
-        self.costs: dict[tuple[int, int], float] = {}  # (bucket, depth) -> measured draft+verify ms
-        self.overhead: dict[tuple[int, bool], float] = {}  # (bucket, sampled) -> online EMA ms beyond startup cost
-        self.pos_survival: dict[bool, tuple[list[float], list[float]]] = {
-            s: ([prior * self.POS_PRIOR_WEIGHT] * max_d, [self.POS_PRIOR_WEIGHT] * max_d) for s in (False, True)
-        }
+        self.costs: dict[tuple[int, int], float] = {}  # (bucket, depth) -> measured startup draft+verify ms
+        self.overhead: dict[tuple[int, bool], float] = {}  # (bucket, sampled) -> shared online EMA shift vs startup
+        self.depth_delta: dict[tuple[int, int, bool], float] = {}  # (bucket, depth, sampled) -> zero-mean residual ms
+        self._obs: Counter = Counter()  # (bucket, depth, sampled) -> online observation count
         self.chosen: Counter = Counter()
 
     @property
@@ -125,20 +125,15 @@ class AcceptanceDepth:
         return max(range(1, cap + 1), key=lambda d: (1 - q ** (d + 1)) / (1 - q) / (1 + self.step_cost * (d - 1)))
 
     def _round_cost(self, bucket: int, depth: int, sampled: bool) -> float:
-        return self.costs[bucket, depth] + self.overhead.get((bucket, sampled), 0.0)
+        base = self.costs[bucket, depth]
+        est = base + self.overhead.get((bucket, sampled), 0.0) + self.depth_delta.get((bucket, depth, sampled), 0.0)
+        return max(0.5 * base, est)
 
-    def _expected_tokens(self, request, depth: int, sampled: bool) -> float:
-        """Expected emitted tokens for `request` at `depth`: per-request rate shaped by empirical position decay."""
+    def _expected_tokens(self, request, depth: int) -> float:
+        """Unbiased right-censored geometric MLE expected emitted tokens for `request` at `depth`."""
         accepted, tested = getattr(request, "spec_rate", None) or (self.prior, 1.0)
-        q_req = min(max(accepted / tested, 0.01), 0.999)
-        pos_acc, pos_tst = self.pos_survival[sampled]
-        p0 = max(pos_acc[0] / pos_tst[0], 0.05) if pos_tst else 1.0
-        tokens, survive = 1.0, 1.0
-        for j in range(depth):
-            decay = min(1.0, (pos_acc[j] / pos_tst[j]) / p0) if j < len(pos_tst) else 1.0
-            survive *= min(0.999, q_req * decay)
-            tokens += survive
-        return tokens
+        q = min(max(accepted / tested, 0.01), 0.999)
+        return (1.0 - q ** (depth + 1)) / (1.0 - q)
 
     def choose(self, requests) -> int:
         """Pure, idempotent depth choice (called by both executor and SpecDecoder.prepare)."""
@@ -151,7 +146,7 @@ class AcceptanceDepth:
                 sampled = any(not getattr(getattr(r, "params", None), "greedy", True) for r in requests)
                 return max(
                     range(1, cap + 1),
-                    key=lambda d: sum(self._expected_tokens(r, d, sampled) for r in requests) / self._round_cost(bucket, d, sampled),
+                    key=lambda d: sum(self._expected_tokens(r, d) for r in requests) / self._round_cost(bucket, d, sampled),
                 )
         return max(self.wanted(r, cap) for r in requests)
 
@@ -160,18 +155,9 @@ class AcceptanceDepth:
         a, t = getattr(request, "spec_rate", None) or (self.prior, 1.0)
         tested = accepted + (accepted < depth)
         request.spec_rate = ((1 - self.alpha) * a + self.alpha * accepted, (1 - self.alpha) * t + self.alpha * tested)
-        sampled = not getattr(getattr(request, "params", None), "greedy", True)
-        pos_acc, pos_tst = self.pos_survival[sampled]
-        for j in range(len(pos_tst)):
-            pos_acc[j] *= self.POS_KEEP
-            pos_tst[j] *= self.POS_KEEP
-        for j in range(min(accepted + 1, depth, len(pos_tst))):
-            pos_tst[j] += 1.0
-            if accepted > j:
-                pos_acc[j] += 1.0
 
     def observe_round(self, b: int, rows: int, ms: float, tokens: int, *, sampled: bool = False) -> None:
-        """Online GPU round-time feedback: track extra ms beyond startup cost (context growth, accept/sample overhead)."""
+        """Hierarchical online GPU round-time feedback: shared bucket overhead + zero-mean per-depth residual."""
         del tokens
         if not self.costs or not self.sizes or ms <= 0:
             return
@@ -181,10 +167,26 @@ class AcceptanceDepth:
         if base is None:
             return
         self.chosen[bucket, depth] += 1
-        extra = max(0.0, ms - base)
         key = (bucket, sampled)
-        prev = self.overhead.get(key)
-        self.overhead[key] = extra if prev is None else (1.0 - self.OVERHEAD_ALPHA) * prev + self.OVERHEAD_ALPHA * extra
+        dkey = (bucket, depth, sampled)
+        self._obs[dkey] += 1
+        if key not in self.overhead:
+            self.overhead[key] = max(-0.5 * base, ms - base)
+            self.depth_delta.setdefault(dkey, 0.0)
+            return
+        pred = base + self.overhead[key] + self.depth_delta.get(dkey, 0.0)
+        err = max(-0.25 * base, min(0.35 * base, ms - pred))
+        self.overhead[key] += self.OVERHEAD_ALPHA * err
+        rem = max(-0.25 * base, min(0.35 * base, ms - (base + self.overhead[key])))
+        a_d = self.DELTA_WARM_ALPHA if self._obs[dkey] <= 3 else self.DELTA_ALPHA
+        d_new = (1.0 - a_d) * self.depth_delta.get(dkey, 0.0) + a_d * rem
+        self.depth_delta[dkey] = max(self.DELTA_MIN_FRAC * base, min(self.DELTA_MAX_FRAC * base, d_new))
+        vis = [k for k in self.depth_delta if k[0] == bucket and k[2] == sampled]
+        if len(vis) >= 2:
+            mean_d = sum(self.depth_delta[k] for k in vis) / len(vis)
+            self.overhead[key] += mean_d
+            for k in vis:
+                self.depth_delta[k] -= mean_d
 
     def stats(self) -> dict:
         per_bucket = lambda counts: {
@@ -194,8 +196,7 @@ class AcceptanceDepth:
         return {
             "costs_ms": {f"{b}:{d}": round(v, 2) for (b, d), v in sorted(self.costs.items())},
             "overhead_ms": {f"{b}{':sampled' if s else ''}": round(v, 2) for (b, s), v in sorted(self.overhead.items())},
-            "pos_acceptance": [round(a / t, 3) for a, t in zip(*self.pos_survival[False])],
-            "sampled_pos_acceptance": [round(a / t, 3) for a, t in zip(*self.pos_survival[True])],
+            "depth_delta_ms": {f"{b}:{d}{':sampled' if s else ''}": round(v, 2) for (b, d, s), v in sorted(self.depth_delta.items())},
             "depths": per_bucket(self.chosen),
         }
 

@@ -132,6 +132,94 @@ def test_acceptance_depth_follows_each_requests_rate_under_the_cap():
         AcceptanceDepth(FixedDepth(4), 0.1, adaptive_batch=0)
 
 
+def test_acceptance_depth_cost_aware_unbiased_and_self_correcting():
+    from types import SimpleNamespace
+
+    from hibana.engine.depth import AcceptanceDepth, BatchDepth
+
+    base = BatchDepth({1: 6, 2: 5, 4: 4, 8: 4, 16: 3}, 6)
+    policy = AcceptanceDepth(base, step_cost=0.10, adaptive_batch=16)
+    policy.sizes = (1, 2, 4, 8, 16)
+    # Realistic startup costs, with deliberate -7.5ms underestimation bias on (8, 1) to test self-correction.
+    policy.costs.update({
+        (1, 1): 24.0, (1, 2): 26.2, (1, 3): 28.2, (1, 4): 30.2, (1, 5): 32.2, (1, 6): 34.2,
+        (8, 1): 39.0, (8, 2): 53.5, (8, 3): 59.0, (8, 4): 64.5,
+        (16, 1): 66.0, (16, 2): 75.0, (16, 3): 84.0,
+    })
+
+    # 1. Zero starvation after 2,000 shallow rounds at C=8 (d=3): C=1 high-acceptance still chooses d=6!
+    shallow_req = SimpleNamespace(spec_rate=None, params=SimpleNamespace(greedy=False))
+    for _ in range(2000):
+        policy.observe(shallow_req, 3, 2)
+    easy = SimpleNamespace(spec_rate=(0.82, 1.0), params=SimpleNamespace(greedy=False))
+    assert policy.choose([easy]) == 6
+    # Pure & idempotent: repeated calls return identical depth without mutating state.
+    assert policy.choose([easy]) == 6
+
+    # 2. C=16 adaptive: high-entropy goes shallow (d=1), low-entropy stays at cap (d=3).
+    hard_batch = [SimpleNamespace(spec_rate=(0.25, 1.0), params=SimpleNamespace(greedy=True)) for _ in range(16)]
+    easy_batch = [SimpleNamespace(spec_rate=(0.80, 1.0), params=SimpleNamespace(greedy=True)) for _ in range(16)]
+    assert policy.choose(hard_batch) == 1 and policy.choose(easy_batch) == 3
+
+    # 3. Biased (8, 1) startup cost (39.0 vs true 46.5ms): online feedback self-corrects depth_delta!
+    med_batch = [SimpleNamespace(spec_rate=(0.65, 1.0), params=SimpleNamespace(greedy=True)) for _ in range(8)]
+    # Prime overhead at true d=3 cost (59.0ms) and observe true d=1 cost (46.5ms) -> delta shifts d=1 up, d=3 down.
+    policy.observe_round(8, 8 * 4, 59.0, 20, sampled=False)
+    for _ in range(4):
+        policy.observe_round(8, 8 * 2, 46.5, 13, sampled=False)
+        policy.observe_round(8, 8 * 4, 59.0, 20, sampled=False)
+    assert policy.depth_delta[(8, 1, False)] > 1.5 and policy.depth_delta[(8, 3, False)] < -1.5
+    assert policy.choose(med_batch) >= 3  # no longer trapped at d=1 by startup bias
+
+    # 4. Context shock (32k -> 8k): shared overhead tracks shift down cleanly for all depths.
+    for _ in range(15):
+        policy.observe_round(8, 8 * 4, 72.0, 20, sampled=False)  # 32k
+    oh_32k = policy.overhead[(8, False)]
+    for _ in range(15):
+        policy.observe_round(8, 8 * 2, 46.5, 13, sampled=False)  # back to 8k
+    assert policy.overhead[(8, False)] < oh_32k - 5.0
+    st = policy.stats()
+    assert "costs_ms" in st and "overhead_ms" in st and "depth_delta_ms" in st and "pos_acceptance" not in st
+
+
+def test_learn_round_local_fifo_captures_delayed_events():
+    from hibana.engine.spec import SpecDecoder
+
+    class _FakeEvent:
+        def __init__(self, ready: bool, ms: float = 0.0):
+            self.ready, self.ms = ready, ms
+
+        def query(self) -> bool:
+            return self.ready
+
+        def elapsed_time(self, end) -> float:
+            return end.ms
+
+    dec = object.__new__(SpecDecoder)
+    dec._round_timings = []
+    seen = []
+    learn = lambda b, rows, ms, tokens, sampled=False: seen.append((b, rows, ms, tokens, sampled))  # noqa: E731
+
+    # Round 1 still running on GPU when Round 2 starts -> kept in FIFO instead of dropped!
+    e1_end = _FakeEvent(False, 42.5)
+    dec._round_timings.append((8, 32, _FakeEvent(True), e1_end, 18, False))
+    dec._learn_round(learn)
+    assert seen == [] and len(dec._round_timings) == 1
+
+    # Round 1 completes by Round 3 while Round 2 is still in flight -> drains Round 1, keeps Round 2!
+    e1_end.ready = True
+    e2_end = _FakeEvent(False, 44.0)
+    dec._round_timings.append((8, 32, _FakeEvent(True), e2_end, 20, True))
+    dec._learn_round(learn)
+    assert seen == [(8, 32, 42.5, 18, False)] and len(dec._round_timings) == 1
+
+    # Queue is bounded at LOCAL_LEARN_MAX if events stay unready.
+    for i in range(10):
+        dec._round_timings.append((8, 32, _FakeEvent(True), _FakeEvent(False, 50.0 + i), 16, False))
+    dec._learn_round(learn)
+    assert len(dec._round_timings) == SpecDecoder.LOCAL_LEARN_MAX
+
+
 # Adaptive verification for a scoring drafter (DFlash2): engine/depth.RowBudget
 
 

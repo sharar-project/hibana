@@ -203,22 +203,32 @@ class VerifyGraphs:
 
     @torch.inference_mode()
     def time_replay(self, b: int, context: int, rounds: int = 7) -> float:
-        """Median ms of the (b, variant) verify graph, each sequence attending `context` cached tokens (page 0)."""
+        """Median ms of the (b, variant) verify graph, each sequence attending `context` cached tokens."""
         st = self._st[b]
         s = self.s_len
         n = b * s
         kv_len = min(self.max_context, context + s)
         variant = "selecting" if ("selecting" in self.variants and kv_len > getattr(self.ex.extras, "topk", kv_len)) else "dense"
-        st["tokens"].copy_(torch.randint(0, self.ex.target.vocab_size, (n,), device=self.device,
-                                         generator=torch.Generator(device=self.device).manual_seed(b * 100 + s)))
+        vocab = self.ex.target.vocab_size
+        low = min(1000, vocab // 4)
+        gen = torch.Generator(device=self.device).manual_seed(b * 100 + s)
+        st["tokens"].copy_(torch.randint(low, vocab, (n,), device=self.device, generator=gen))
         st["positions"].copy_(torch.arange(kv_len - s, kv_len, dtype=torch.int64, device=self.device).repeat(b))
         if st["rope_positions"] is not None:
             st["rope_positions"].copy_(st["positions"])
         st["pages"].copy_(self.ex.kv_pool.pad_pages(n))
-        # Use live slot > 0 when available so budgeted/masked routers route real experts (verify never mutates state_pool).
-        live_slot = 1 if (self.ex.state_pool is not None and self.ex.state_pool.num_slots > 1) else 0
-        st["slots"].fill_(live_slot)
-        self._plan(st, [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(b)])
+        # Distinct live slots & read-only KV pages give realistic MoE diversity and DRAM traffic (verify never mutates state_pool).
+        if self.ex.state_pool is not None and self.ex.state_pool.num_slots > 1:
+            st["slots"].copy_((torch.arange(b, dtype=torch.int32, device=self.device) % (self.ex.state_pool.num_slots - 1)) + 1)
+        else:
+            st["slots"].zero_()
+        num_pages = self.ex.kv_pool.num_pages
+        if num_pages > 1:
+            avail = num_pages - 1
+            kv_all = [((i * kv_len + torch.arange(kv_len, dtype=torch.int32, device=self.device)) % avail) + 1 for i in range(b)]
+        else:
+            kv_all = [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(b)]
+        self._plan(st, kv_all)
         try:
             return graph_set.time_replay(self._graphs[b, variant], rounds)
         finally:

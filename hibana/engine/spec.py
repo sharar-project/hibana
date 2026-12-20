@@ -395,17 +395,24 @@ class SpecDecoder:
             self._round_timings.append((len(reqs), rows, start, end, self.emitted - emitted, batch.sampled))
 
     TP_LEARN_EVERY = 8  # tensor-parallel rounds whose times the ranks exchange at once
+    LOCAL_LEARN_MAX = 4  # bounded non-blocking FIFO for async device-accept pipelines on TP=1
 
     def _learn_round(self, learn) -> None:
-        """Finished rounds' GPU times to the depth policy. One Spark: the previous round's, once the GPU finished it
-        (never waits). Tensor-parallel ranks must decide alike, so they learn the same times at the same round: every
-        TP_LEARN_EVERY rounds, the slowest rank's times of the rounds before the last (one small all-reduce)."""
+        """Finished rounds' GPU times to the depth policy. One Spark: drain completed rounds in FIFO order without
+        blocking (captures async device-accept pipelines one round later). Tensor-parallel ranks must decide alike,
+        so they learn the same times at the same round: every TP_LEARN_EVERY rounds, the slowest rank's times of
+        the rounds before the last (one small all-reduce)."""
         pending = self._round_timings
         if get_tp_info().size == 1:
-            if pending and pending[-1][3].query():
-                b, rows, start, end, tokens, sampled = pending[-1]
+            done = 0
+            while done < len(pending) and pending[done][3].query():
+                b, rows, start, end, tokens, sampled = pending[done]
                 learn(b, rows, start.elapsed_time(end), tokens, sampled=sampled)
-            pending.clear()
+                done += 1
+            if done:
+                del pending[:done]
+            if len(pending) > self.LOCAL_LEARN_MAX:
+                del pending[:-self.LOCAL_LEARN_MAX]
             return
         if len(pending) <= self.TP_LEARN_EVERY:
             return

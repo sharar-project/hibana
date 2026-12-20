@@ -466,31 +466,41 @@ class DraftGraphs:
     def time_round(self, b: int, depth: int, context: int, rounds: int = 7) -> float:
         """Median ms of drafting `depth` steps for batch bucket `b` at `context` cached tokens."""
         kv_len = min(self.max_context, max(depth + 1, context + depth))
+        vocab = self.target.vocab_size
+        low = min(1000, vocab // 4)
+        num_pages = self.mtp.kv.num_pages
+        def _kv_pages(count: int) -> list[torch.Tensor]:
+            if num_pages > 1:
+                avail = num_pages - 1
+                return [((i * kv_len + torch.arange(kv_len, dtype=torch.int32, device=self.device)) % avail) + 1 for i in range(count)]
+            return [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(count)]
+
+        gen = torch.Generator(device=self.device).manual_seed(b * 97 + depth)
         if self.round_depths is not None and depth in self.round_depths and b in self._st:
             variant = "selecting" if ("selecting" in self.variants and kv_len > self.mtp.index_topk) else "dense"
             graph = self._round_graphs.get((b, depth, variant))
             if graph is not None:
                 st = self._st[b]
-                st["tokens"].copy_(torch.randint(0, self.target.vocab_size, (b,), device=self.device,
-                                                 generator=torch.Generator(device=self.device).manual_seed(b * 97 + depth)))
-                st["hidden"].normal_(0.0, 0.1)
+                st["tokens"].copy_(torch.randint(low, vocab, (b,), device=self.device, generator=gen))
+                st["hidden"].normal_(0.0, 0.1, generator=gen)
                 st["base_pos"].fill_(kv_len - depth)
                 st["slot_mask"].fill_(True)
                 st["slots"].fill_(1)
                 st["step_pages"][:depth].fill_(-1)
                 st["round_rows"] = b
-                self._plan(st, [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(b)])
+                self._plan(st, _kv_pages(b))
                 return graph_set.time_replay(graph, rounds)
         size = self.pick(b)
         st = self._st[size]
-        st["tokens"].zero_()
+        st["tokens"].copy_(torch.randint(low, vocab, (size,), device=self.device, generator=gen))
+        st["hidden"].normal_(0.0, 0.1, generator=gen)
         st["positions"].fill_(kv_len - 1)
         st["pages"].copy_(self.mtp.kv.pad_pages(size))
         if self.sparse_mqa:
             st["slots"].fill_(1)
             st["slot_rows"] = size
             variant = "selecting" if ("selecting" in self.variants and kv_len > self.mtp.index_topk) else "dense"
-            self._plan(st, [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(size)], 0)
+            self._plan(st, _kv_pages(size), 0)
             return depth * graph_set.time_replay(self._graphs[(size, variant)], rounds)
-        self._plan(st, [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(size)], 0)
+        self._plan(st, _kv_pages(size), 0)
         return depth * graph_set.time_replay(self._graphs[size], rounds)
