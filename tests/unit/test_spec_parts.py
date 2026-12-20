@@ -222,6 +222,15 @@ def test_acceptance_depth_guards_and_reset_online():
     assert policy.overhead == {} and policy.depth_delta == {} and policy.chosen == {}
     assert policy.costs[(1, 6)] == 32.0
 
+    # Single-stream convex d=1 floor prevents cliff-diving straight from d=3 to d=1 on moderate acceptance (q=0.45),
+    # while still dropping to d=1 on genuinely hard requests (q=0.20) and leaving batched buckets untouched.
+    from types import SimpleNamespace
+    policy.costs.update({(1, 1): 21.0, (1, 2): 25.0, (1, 3): 27.0, (1, 4): 28.8, (1, 5): 30.6, (1, 6): 32.3})
+    moderate = SimpleNamespace(spec_rate=(0.45, 1.0), params=SimpleNamespace(greedy=True))
+    hard = SimpleNamespace(spec_rate=(0.20, 1.0), params=SimpleNamespace(greedy=True))
+    assert policy.choose([moderate]) >= 2
+    assert policy.choose([hard]) == 1
+
 
 def test_pinned_indptr_ring_cpu_fallback_and_resize():
     from hibana.engine.graphs import PinnedIndptrRing

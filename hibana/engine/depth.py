@@ -137,6 +137,20 @@ class AcceptanceDepth:
         est = base + self.overhead.get((bucket, sampled), 0.0) + self.depth_delta.get((bucket, depth, sampled), 0.0)
         return max(0.5 * base, est, 1e-6)
 
+    def _effective_cost(self, bucket: int, depth: int, cap: int, sampled: bool) -> float:
+        """Round cost for depth selection, enforcing a convex d=1 floor on single-stream buckets.
+
+        At batch=1, uncorrelated random tokens during startup timing make d=1 artificially cheaper than the
+        true marginal d=2->d=3 slope, which causes single-stream bursts to cliff-dive straight from d=3 to d=1
+        (skipping d=2 and slowing EMA recovery). Bounding cost(1) >= 2*cost(2) - cost(3) restores smooth adaptation.
+        """
+        c = self._round_cost(bucket, depth, sampled)
+        if bucket == 1 and depth == 1 and cap >= 3:
+            c2 = self._round_cost(bucket, 2, sampled)
+            c3 = self._round_cost(bucket, 3, sampled)
+            c = max(c, c2 - max(0.0, c3 - c2))
+        return c
+
     def _expected_tokens(self, request, depth: int) -> float:
         """Unbiased right-censored geometric MLE expected emitted tokens for `request` at `depth`."""
         accepted, tested = getattr(request, "spec_rate", None) or (self.prior, 1.0)
@@ -154,7 +168,7 @@ class AcceptanceDepth:
                 sampled = any(not getattr(getattr(r, "params", None), "greedy", True) for r in requests)
                 return max(
                     range(1, cap + 1),
-                    key=lambda d: sum(self._expected_tokens(r, d) for r in requests) / self._round_cost(bucket, d, sampled),
+                    key=lambda d: sum(self._expected_tokens(r, d) for r in requests) / self._effective_cost(bucket, d, cap, sampled),
                 )
         return max(self.wanted(r, cap) for r in requests)
 
