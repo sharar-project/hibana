@@ -113,7 +113,9 @@ class NemoChonkDecoderBlock(nn.Module):
             else:
                 raise ValueError(f"unsupported ffn_type {ffn_type!r}")
 
-    def _mixer_can_quantize(self, t: int) -> bool:
+    def _mixer_can_quantize(self, t: int) -> bool | str:
+        if self.mixer.uses_w3(t) and self.attention_norm.is_cuda:
+            return "w3"
         if t <= 16 or self.mixer.uses_w3(t):
             return False
         return self.mixer.can_prequantize_input()

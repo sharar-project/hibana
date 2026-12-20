@@ -740,14 +740,45 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
     return;
   }
   __shared__ int count[kE], slot[kE], start[kE + 1];
-  __shared__ int ids[kOrderInKernel];
+  __shared__ int16_t ids[kOrderInKernel];
+  __shared__ uint16_t chunk_val[kE][17];
+  __shared__ uint8_t local_rank[kOrderInKernel];
   const int tid = threadIdx.x, lane = tid & 31, P = p.M * p.topk;
-  count[tid] = 0;  // 512 threads, one expert each
-  __syncthreads();
-  for (int i = tid; i < P; i += 512) {
-    const int e = local_expert(p, p.ids[i]);
-    if (p.sort) ids[i] = e;
-    if (e >= 0) atomicAdd(count + e, 1);  // integer counts: the result does not depend on the order
+  const bool parallel_sort = p.sort && P > 128;
+  const int cs = (P + 15) >> 4;
+  if (parallel_sort) {
+#pragma unroll
+    for (int c = 0; c < 16; ++c) chunk_val[tid][c] = 0;
+    for (int i = tid; i < P; i += 512) ids[i] = static_cast<int16_t>(local_expert(p, p.ids[i]));
+    __syncthreads();
+    if (tid < 16) {
+      const int lo = tid * cs, hi = min(lo + cs, P);
+      for (int i = lo; i < hi; ++i) {
+        const int e = ids[i];
+        if (e >= 0) {
+          const uint16_t r = chunk_val[e][tid];
+          local_rank[i] = static_cast<uint8_t>(r);
+          chunk_val[e][tid] = r + 1;
+        }
+      }
+    }
+    __syncthreads();
+    uint16_t sum = 0;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const uint16_t v = chunk_val[tid][c];
+      chunk_val[tid][c] = sum;
+      sum += v;
+    }
+    count[tid] = sum;
+  } else {
+    count[tid] = 0;  // 512 threads, one expert each
+    __syncthreads();
+    for (int i = tid; i < P; i += 512) {
+      const int e = local_expert(p, p.ids[i]);
+      if (p.sort) ids[i] = static_cast<int16_t>(e);
+      if (e >= 0) atomicAdd(count + e, 1);  // integer counts: the result does not depend on the order
+    }
   }
   __syncthreads();
   if (tid < 32) {  // distinct experts in ascending id, and their exclusive starts
@@ -799,7 +830,12 @@ __global__ void __launch_bounds__(512) prep_kernel(const Params p) {
     }
   }
   __syncthreads();
-  if (p.sort && count[tid] > 0) {  // the expert's pairs in pair order
+  if (parallel_sort) {
+    for (int i = tid; i < P; i += 512) {
+      const int e = ids[i];
+      if (e >= 0) p.order[start[slot[e]] + chunk_val[e][i / cs] + local_rank[i]] = i;
+    }
+  } else if (p.sort && count[tid] > 0) {  // the expert's pairs in pair order
     int pos = start[slot[tid]];
     for (int i = 0; i < P; ++i)
       if (ids[i] == tid) p.order[pos++] = i;
@@ -1092,17 +1128,22 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
       for (int half = 0; half < 2; ++half) {
         const int m = mt * 16 + g + 8 * half;
         float h[4][2], amax = 0.f;
+        if (m < rows) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt)
+          for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
-          for (int i = 0; i < 2; ++i) {
-            float u = acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i];
-            if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * tanhf(u * (1.f / S::CLAMP)));
-            else u = bf16r(u);
-            u = fmaxf(u, 0.f);
-            h[nt][i] = bf16r(u * u);
-            amax = fmaxf(amax, h[nt][i]);
-          }
+            for (int i = 0; i < 2; ++i) {
+              float u = acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i];
+              if (u > 0.f) {
+                if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * tanhf(u * (1.f / S::CLAMP)));
+                else u = bf16r(u);
+                h[nt][i] = bf16r(u * u);
+                amax = fmaxf(amax, h[nt][i]);
+              } else {
+                h[nt][i] = 0.f;
+              }
+            }
+        }
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
         if (m < rows) {

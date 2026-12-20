@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import nf12, w3
-from hibana.kernels.gdp import causal_conv1d_rowmajor_split, gdp_decode, gdp_decode_prep, gdp_verify, rms_norm_gated
+from hibana.kernels.gdp import causal_conv1d_rowmajor_split, gdp_decode, gdp_decode_prep, gdp_verify, rms_norm_gated, rms_norm_gated_w3
 from hibana.kernels.gdp_prefill import gdp_g_beta_fused, gdp_prefill
 from hibana.kernels.mxfp8 import Mxfp8Linear, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
@@ -132,9 +132,13 @@ class NemoChonkGdp(nn.Module):
         )
 
     def _finish(self, core: torch.Tensor, z: torch.Tensor, t: int) -> torch.Tensor:
-        gated = rms_norm_gated(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=self.head_v_dim, eps=self.eps)
         if self.out_w3 is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
+            if self.head_v_dim == 64 and core.is_cuda and z.is_cuda and self.o_norm_weight.is_cuda and self.output_dim % 64 == 0:
+                xq, xs = rms_norm_gated_w3(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=64, eps=self.eps)
+                return w3.w3_linear(xq, self.out_w3, x_scale=xs)
+            gated = rms_norm_gated(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=self.head_v_dim, eps=self.eps)
             return w3.w3_linear(gated, self.out_w3)
+        gated = rms_norm_gated(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=self.head_v_dim, eps=self.eps)
         if self.out_fp8 is not None:
             return self.out_fp8(gated)
         if self.out_nf12 is not None and 1 <= t <= nf12.MAX_ROWS:
@@ -158,11 +162,15 @@ class NemoChonkGdp(nn.Module):
         prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         conv_windows=None,
         steps: int = 1,
+        compact_raw: bool = False,
     ):
         t = x.shape[0]
         db_in = hidden = w_db = None
         if self.qkvz_w3 is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
-            proj = w3.w3_linear(x, self.qkvz_w3)
+            if prequantized is not None and prequantized[1].dtype == torch.float32:
+                proj = w3.w3_linear(prequantized[0], self.qkvz_w3, x_scale=prequantized[1])
+            else:
+                proj = w3.w3_linear(x, self.qkvz_w3)
             mixed_qkv, z = proj[:, :self.conv_dim], proj[:, self.conv_dim :]
             hidden, w_db = x, self.w_decay_beta
         elif self.qkvz_nf12 is not None and 1 <= t <= nf12.MAX_ROWS:
@@ -170,7 +178,7 @@ class NemoChonkGdp(nn.Module):
             mixed_qkv, z = proj[:, :self.conv_dim], proj[:, self.conv_dim :]
             hidden, w_db = x, self.w_decay_beta
         elif self.qkvz_fp8 is not None:
-            pq = prequantized if (prequantized is not None and self.can_prequantize_input()) else None
+            pq = prequantized if (prequantized is not None and prequantized[1].dtype == torch.uint8 and self.can_prequantize_input()) else None
             proj = self.qkvz_fp8(x, prequantized=pq)
             mixed_qkv, z = proj[:, :self.conv_dim], proj[:, self.conv_dim :]
             hidden, w_db = x, self.w_decay_beta
@@ -185,6 +193,7 @@ class NemoChonkGdp(nn.Module):
             mixed_qkv, conv_states, self.conv_weight, slots, hidden, w_db,
             num_heads=self.num_v_heads, num_householder=self.num_householder,
             conv_windows=conv_windows, steps=steps, inplace_conv=True, db_in=db_in,
+            compact_raw=compact_raw,
         )
         return qkv_conv, z, decay, beta_logits
 
@@ -196,7 +205,7 @@ class NemoChonkGdp(nn.Module):
         plan = prepare_gdn_prefill(ctx, t, device)
 
         if self.qkvz_fp8 is not None:
-            pq = prequantized if (prequantized is not None and self.can_prequantize_input()) else None
+            pq = prequantized if (prequantized is not None and prequantized[1].dtype == torch.uint8 and self.can_prequantize_input()) else None
             proj = self.qkvz_fp8(x, prequantized=pq)
             mixed_qkv, z, db = proj[:, :self.conv_dim], proj[:, self.conv_dim :], F.linear(x, self.w_decay_beta)
         elif self.qkvzdb_weight is not None:
@@ -253,15 +262,23 @@ class NemoChonkGdp(nn.Module):
     def verify(self, x: torch.Tensor, ctx: ForwardContext, *, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         t = x.shape[0]
         conv_states, ssm_states = ctx.state_pool.conv[self.layer_id], ctx.state_pool.ssm[self.layer_id]
+        replay_kw = ctx.verify_replay.get(self.layer_id, {})
+        compact_conv = bool(getattr(ctx.verify_replay, "compact_conv", False))
+        conv_win = ctx.verify_conv_windows[self.layer_id]
+        if compact_conv and conv_win.is_cuda and conv_win.is_contiguous() and conv_win.ndim == 4 and conv_win.shape[3] == 3:
+            b_w, s_w, d_w, _ = conv_win.shape
+            conv_win = conv_win.reshape(-1)[: b_w * s_w * d_w].view(b_w, s_w, d_w)
+        else:
+            compact_conv = False
         qkv_conv, z, decay, beta_logits = self._prep_qkvdb(
             x, conv_states, ctx.seq_slots, prequantized=prequantized,
-            conv_windows=ctx.verify_conv_windows[self.layer_id], steps=ctx.verify_steps,
+            conv_windows=conv_win, steps=ctx.verify_steps, compact_raw=compact_conv,
         )
         q, k, v = self._split_qkv(qkv_conv, t)
         core = gdp_verify(
             q, k, v, decay, beta_logits, self.A_log, self.dt_bias, ssm_states, ctx.seq_slots,
             intermediate_states_buffer=ctx.inter_ssm.get(self.layer_id),
-            intermediate_state_indices=ctx.verify_scratch, **ctx.verify_replay.get(self.layer_id, {}),
+            intermediate_state_indices=ctx.verify_scratch, **replay_kw,
         )
         return self._finish(core, z, t)
 
