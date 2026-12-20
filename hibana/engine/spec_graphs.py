@@ -41,15 +41,17 @@ def _verify_attention(ex, st: dict, b: int, rows: int):
 
 
 class VerifyGraphs:
-    def __init__(self, spec, depth=None, sizes=None):
+    def __init__(self, spec, depth=None, sizes=None, *, pool=None, shared_kv_indices=None, kv_capacity: int | None = None):
         self.spec = spec
         self.ex = spec.ex
         self.device = spec.device
         depth = spec.k if depth is None else depth
         self.s_len = depth + 1
         self.max_context = spec.ex.max_context + depth
+        self.kv_capacity = max(self.max_context, kv_capacity or self.max_context)
         self.sizes = capture_sizes(spec.ex.max_batch) if sizes is None else tuple(sizes)  # a depth per batch bucket captures its buckets only
-        self._pool = torch.cuda.graph_pool_handle()
+        self._pool = pool if pool is not None else torch.cuda.graph_pool_handle()
+        self._shared_kv_indices = shared_kv_indices
         # FlashInfer's split-KV scratch grows with the verified rows: 388 MB at 128 requests x 5 rows
         self._ws = (torch.empty(256 * 1024 * 1024 * max(1, -(-spec.ex.max_batch // 64)), dtype=torch.uint8, device=self.device)
                     if spec.ex.attention.geometry.use_flashinfer else None)
@@ -72,7 +74,11 @@ class VerifyGraphs:
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "qo_indptr": torch.arange(0, b * s + 1, s, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "kv_indices": torch.zeros(b * self.max_context, dtype=torch.int32, device=d),
+            "kv_indices": (
+                self._shared_kv_indices.setdefault(b, torch.zeros(b * self.kv_capacity, dtype=torch.int32, device=d))
+                if self._shared_kv_indices is not None
+                else torch.zeros(b * self.max_context, dtype=torch.int32, device=d)
+            ),
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "side": self.ex.extras.buffers(b * s) if self.ex.extras is not None else None,  # the model's static side inputs
         }
@@ -117,7 +123,7 @@ class VerifyGraphs:
                                         torch.ones(b, dtype=torch.int32), causal=True, guard=False, page_size=1)  # graph-bound buffers
 
     def capture(self, log=None) -> None:
-        for b in self.sizes:
+        for b in reversed(self.sizes):  # largest first: smaller graphs reuse memory in shared self._pool
             st = self._static(b)
             self._st[b] = st
             # dummy plan: each row attends to page 0 plus its own rows (pages 0)
@@ -194,6 +200,29 @@ class VerifyGraphs:
         if layers is not None and variant == "selecting" and st.get("selecting_queries") is not None:
             layers["queries"] = st["selecting_queries"][:n]
         return st["norm"][:n], st["logits" if sampled else "argmax"][:n], st["ctx"], layers, st["logits"][:n]
+
+    @torch.inference_mode()
+    def time_replay(self, b: int, context: int, rounds: int = 7) -> float:
+        """Median ms of the (b, variant) verify graph, each sequence attending `context` cached tokens (page 0)."""
+        st = self._st[b]
+        s = self.s_len
+        n = b * s
+        kv_len = min(self.max_context, context + s)
+        variant = "selecting" if ("selecting" in self.variants and kv_len > getattr(self.ex.extras, "topk", kv_len)) else "dense"
+        st["tokens"].copy_(torch.randint(0, self.ex.target.vocab_size, (n,), device=self.device,
+                                         generator=torch.Generator(device=self.device).manual_seed(b * 100 + s)))
+        st["positions"].copy_(torch.arange(kv_len - s, kv_len, dtype=torch.int64, device=self.device).repeat(b))
+        if st["rope_positions"] is not None:
+            st["rope_positions"].copy_(st["positions"])
+        st["pages"].copy_(self.ex.kv_pool.pad_pages(n))
+        # Use live slot > 0 when available so budgeted/masked routers route real experts (verify never mutates state_pool).
+        live_slot = 1 if (self.ex.state_pool is not None and self.ex.state_pool.num_slots > 1) else 0
+        st["slots"].fill_(live_slot)
+        self._plan(st, [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(b)])
+        try:
+            return graph_set.time_replay(self._graphs[b, variant], rounds)
+        finally:
+            st["slots"].zero_()
 
 
 class RaggedVerifyGraphs:

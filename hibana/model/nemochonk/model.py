@@ -71,6 +71,7 @@ class NemoChonkDecoderBlock(nn.Module):
     def __init__(self, block_idx: int, layer_type: str, ffn_type: str, target: Target, attn_layer_id: int | None):
         super().__init__()
         self.block_idx, self.layer_type, self.ffn_type = block_idx, layer_type, ffn_type
+        self.exact = exact_arithmetic(current())
         h, eps = target.hidden_size, target.rms_norm_eps
 
         self.attention_connection = WideResidualConnection(NUM_RESIDUAL_STREAMS, WIDE_RESIDUAL_MAX_FORGET)
@@ -116,12 +117,12 @@ class NemoChonkDecoderBlock(nn.Module):
     def _mixer_can_quantize(self, t: int) -> bool | str:
         if self.mixer.uses_w3(t) and self.attention_norm.is_cuda:
             return "w3"
-        if t <= 16 or self.mixer.uses_w3(t):
+        if (self.exact and t <= 64) or t <= 16 or self.mixer.uses_w3(t):
             return False
         return self.mixer.can_prequantize_input()
 
     def _ffn_can_quantize(self, t: int) -> bool:
-        if t <= 16:
+        if (self.exact and t <= 64) or t <= 16:
             return False
         ffn = self.dense_ffn or (self.shortcut_moe.shared_experts if self.shortcut_moe is not None else None)
         if ffn is None or ffn.uses_w3(t):

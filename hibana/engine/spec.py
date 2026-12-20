@@ -16,7 +16,7 @@ from hibana.engine.request import Request
 from hibana.engine.contracts import Proposer, StepInputs, VerifiedFeatures
 from hibana.engine.debug import debug_sync
 from hibana.engine.upload import upload
-from hibana.engine.depth import RowBudget
+from hibana.engine.depth import AcceptanceDepth, RowBudget
 from hibana.distributed import all_reduce_max, all_reduce_min, get_tp_info
 from hibana.engine import graph_set, sampling_rng, startup_cache
 from hibana.engine.rejection import Proposal, distribution, verify_batch, verify_rows
@@ -182,12 +182,23 @@ class SpecDecoder:
         from hibana.engine.spec_graphs import VerifyGraphs
 
         policy = self.depth_policy
+        all_sizes = capture_sizes(self.ex.max_batch)
+        if isinstance(policy, AcceptanceDepth):
+            policy.sizes = all_sizes
         if isinstance(policy, RowBudget):
             from hibana.engine.spec_graphs import RaggedVerifyGraphs
             self.ragged_graphs = RaggedVerifyGraphs(self, policy.budgets)
             self.ragged_graphs.capture(log=log)
-        for depth in self.verify_depths:
-            graphs = VerifyGraphs(self, depth, sizes=policy.sizes_for(depth, capture_sizes(self.ex.max_batch)))
+        # Capture largest depth first into one shared verify pool & kv_indices map so adaptive multi-depth
+        # buckets (e.g. C=16 depths 1..3) reuse memory instead of multiplying graph allocations per depth.
+        verify_pool = torch.cuda.graph_pool_handle() if (self.device.type == "cuda" and len(self.verify_depths) > 1) else None
+        shared_kv_indices: dict[int, torch.Tensor] | None = {} if len(self.verify_depths) > 1 else None
+        max_kv_cap = self.ex.max_context + max(self.verify_depths, default=self.k)
+        for depth in reversed(self.verify_depths):
+            graphs = VerifyGraphs(
+                self, depth, sizes=policy.sizes_for(depth, all_sizes),
+                pool=verify_pool, shared_kv_indices=shared_kv_indices, kv_capacity=max_kv_cap,
+            )
             graphs.capture(log=log)
             self.width_graphs[depth] = graphs
         self.verify_graphs = (self.width_graphs.get(self.k) or self.width_graphs[max(self.width_graphs)]) if self.width_graphs else None
@@ -197,8 +208,10 @@ class SpecDecoder:
             self.proposer.capture_graphs(log=log)
         self.measure_costs(log=log)
         if AcceptGraphs.supported(self):  # captured whenever possible so the path can be switched at run time
-            for graphs in self.width_graphs.values():
-                graphs.accept = AcceptGraphs(self, graphs)
+            accept_pool = torch.cuda.graph_pool_handle() if (self.device.type == "cuda" and len(self.width_graphs) > 1) else None
+            for depth in reversed(self.verify_depths):
+                graphs = self.width_graphs[depth]
+                graphs.accept = AcceptGraphs(self, graphs, pool=accept_pool)
                 graphs.accept.capture(log=log)
 
     @property
@@ -224,6 +237,8 @@ class SpecDecoder:
         policy = getattr(self, "depth_policy", None)
         if isinstance(policy, RowBudget):
             out["budget"] = policy.stats()
+        elif isinstance(policy, AcceptanceDepth) and policy.costs:
+            out["adaptive"] = policy.stats()
         if self.timing:  # phase split is only meaningful with the synchronizing timers on
             out.update({
                 "draft_ms_per_round": 1000 * self.draft_seconds / r,
@@ -243,8 +258,11 @@ class SpecDecoder:
         return getattr(self, "short_drafts", self.proposer.requirements.capabilities.short_drafts)
 
     def measure_costs(self, log=None) -> None:
-        """The measured costs `RowBudget` decides from: each captured verify graph's time per batch bucket."""
+        """Measure captured graph costs for `RowBudget` or cost-aware `AcceptanceDepth` (cached across restarts)."""
         policy = self.depth_policy
+        if isinstance(policy, AcceptanceDepth):
+            self._measure_acceptance_costs(policy, log=log)
+            return
         if not isinstance(policy, RowBudget):
             return
         ragged = self.ragged_graphs
@@ -282,10 +300,57 @@ class SpecDecoder:
                            "context": context, "replays": self.COST_REPLAYS},
                 "settings": startup_cache.settings_identity()}
 
+    def _measure_acceptance_costs(self, policy: AcceptanceDepth, log=None) -> None:
+        """Time each adaptive `(bucket, depth)` pair (draft + verify) so `AcceptanceDepth` maximizes real tok/ms."""
+        if self.device.type != "cuda" or not self.width_graphs:
+            return
+        draft_graphs = getattr(self.proposer, "graphs", None)
+        if draft_graphs is None or not hasattr(draft_graphs, "time_round"):
+            return
+        by_b: dict[int, list[int]] = {}
+        for d, vg in self.width_graphs.items():
+            for b in vg.sizes:
+                by_b.setdefault(b, []).append(d)
+        # Only measure buckets that actually adapt across multiple depths.
+        wanted = [(b, d) for b, ds in sorted(by_b.items()) if len(ds) > 1 for d in sorted(ds)]
+        if not wanted:
+            return
+        context = min(self.COST_CONTEXT, max(1, self.ex.max_context - 1))
+        req = self.proposer.requirements
+        identity = {
+            "build": startup_cache.build_identity(),
+            "engine": self.ex._cache_identity(),
+            "proposer": [req.name, repr(req.features), repr(req.capabilities), self.k,
+                         repr(getattr(self.proposer, "cache_identity", None)), bool(getattr(self.proposer, "pages", False))],
+            "state_strategy": self.state_strategy,
+            "graphs": {"wanted": [[b, d] for b, d in wanted], "max_context": self.ex.max_context,
+                       "max_batch": self.ex.max_batch, "context": context, "replays": self.COST_REPLAYS,
+                       "round_draft": getattr(draft_graphs, "round_depths", None) is not None},
+            "settings": startup_cache.settings_identity(),
+        }
+        costs = self._stored_costs(identity, wanted, kind="acceptance-costs")
+        loaded = all_reduce_min(int(costs is not None))[0] == 1
+        if loaded:
+            kept = startup_cache.path("acceptance-costs", identity)
+        else:
+            costs = [
+                draft_graphs.time_round(b, d, context, self.COST_REPLAYS)
+                + self.width_graphs[d].time_replay(b, context, self.COST_REPLAYS)
+                for b, d in wanted
+            ]
+            kept = startup_cache.store("acceptance-costs", identity, [[b, d, ms] for (b, d), ms in zip(wanted, costs)])
+        policy.costs.update(zip(wanted, costs))
+        self._common_costs()
+        if log:
+            log(f"  adaptive round costs: {'loaded' if loaded else 'measured'} ({kept or 'not kept'})")
+            for b in sorted({bb for bb, _ in wanted}):
+                ds = sorted(d for bb, d in wanted if bb == b)
+                log(f"  round cost, batch {b}: " + ", ".join(f"d={d} {policy.costs[b, d]:.1f}" for d in ds) + " ms")
+
     @staticmethod
-    def _stored_costs(identity: dict, wanted: list[tuple[int, int]]) -> list[float] | None:
+    def _stored_costs(identity: dict, wanted: list[tuple[int, int]], *, kind: str = "verify-costs") -> list[float] | None:
         """The costs a previous start measured with this identity, in `wanted` order, or None."""
-        stored = startup_cache.load("verify-costs", identity)
+        stored = startup_cache.load(kind, identity)
         try:
             table = {(int(b), int(rows)): float(ms) for b, rows, ms in stored}
             costs = [table[key] for key in wanted]

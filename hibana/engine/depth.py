@@ -91,6 +91,9 @@ class AcceptanceDepth:
     rank of a tensor-parallel pair makes the same one."""
 
     ADAPTIVE_BATCH = 4
+    POS_KEEP = 0.995
+    POS_PRIOR_WEIGHT = 4.0
+    OVERHEAD_ALPHA = 0.15
 
     def __init__(self, base, step_cost: float, alpha: float = 0.1, prior: float = 0.8, adaptive_batch: int | None = None):
         if step_cost <= 0:
@@ -99,6 +102,14 @@ class AcceptanceDepth:
             raise ValueError("HIBANA_SPEC_ADAPTIVE_BATCH must be a positive integer")
         self.base, self.step_cost, self.alpha, self.prior = base, step_cost, alpha, prior
         self.adaptive_batch = self.ADAPTIVE_BATCH if adaptive_batch is None else adaptive_batch
+        self.sizes: tuple[int, ...] = tuple(getattr(base, "sizes", ()))
+        max_d = max(self.verify_depths, default=max(1, base.depth))
+        self.costs: dict[tuple[int, int], float] = {}  # (bucket, depth) -> measured draft+verify ms
+        self.overhead: dict[tuple[int, bool], float] = {}  # (bucket, sampled) -> online EMA ms beyond startup cost
+        self.pos_survival: dict[bool, tuple[list[float], list[float]]] = {
+            s: ([prior * self.POS_PRIOR_WEIGHT] * max_d, [self.POS_PRIOR_WEIGHT] * max_d) for s in (False, True)
+        }
+        self.chosen: Counter = Counter()
 
     @property
     def depth(self) -> int:
@@ -109,21 +120,84 @@ class AcceptanceDepth:
         return self.base.depths
 
     def wanted(self, request, cap: int) -> int:
-        accepted, tested = request.spec_rate or (self.prior, 1.0)
+        accepted, tested = getattr(request, "spec_rate", None) or (self.prior, 1.0)
         q = min(accepted / tested, 0.999)
         return max(range(1, cap + 1), key=lambda d: (1 - q ** (d + 1)) / (1 - q) / (1 + self.step_cost * (d - 1)))
 
+    def _round_cost(self, bucket: int, depth: int, sampled: bool) -> float:
+        return self.costs[bucket, depth] + self.overhead.get((bucket, sampled), 0.0)
+
+    def _expected_tokens(self, request, depth: int, sampled: bool) -> float:
+        """Expected emitted tokens for `request` at `depth`: per-request rate shaped by empirical position decay."""
+        accepted, tested = getattr(request, "spec_rate", None) or (self.prior, 1.0)
+        q_req = min(max(accepted / tested, 0.01), 0.999)
+        pos_acc, pos_tst = self.pos_survival[sampled]
+        p0 = max(pos_acc[0] / pos_tst[0], 0.05) if pos_tst else 1.0
+        tokens, survive = 1.0, 1.0
+        for j in range(depth):
+            decay = min(1.0, (pos_acc[j] / pos_tst[j]) / p0) if j < len(pos_tst) else 1.0
+            survive *= min(0.999, q_req * decay)
+            tokens += survive
+        return tokens
+
     def choose(self, requests) -> int:
+        """Pure, idempotent depth choice (called by both executor and SpecDecoder.prepare)."""
         cap = self.base.choose(requests)
         if not cap or len(requests) > self.adaptive_batch:
             return cap
+        if self.costs and self.sizes:
+            bucket = graph_set.pick(self.sizes, len(requests))
+            if all((bucket, d) in self.costs for d in range(1, cap + 1)):
+                sampled = any(not getattr(getattr(r, "params", None), "greedy", True) for r in requests)
+                return max(
+                    range(1, cap + 1),
+                    key=lambda d: sum(self._expected_tokens(r, d, sampled) for r in requests) / self._round_cost(bucket, d, sampled),
+                )
         return max(self.wanted(r, cap) for r in requests)
 
     def observe(self, request, depth: int, accepted: int) -> None:
         """After a round: `accepted` of `depth` drafted tokens; the positions tested are those plus the first rejected."""
-        a, t = request.spec_rate or (self.prior, 1.0)
+        a, t = getattr(request, "spec_rate", None) or (self.prior, 1.0)
         tested = accepted + (accepted < depth)
         request.spec_rate = ((1 - self.alpha) * a + self.alpha * accepted, (1 - self.alpha) * t + self.alpha * tested)
+        sampled = not getattr(getattr(request, "params", None), "greedy", True)
+        pos_acc, pos_tst = self.pos_survival[sampled]
+        for j in range(len(pos_tst)):
+            pos_acc[j] *= self.POS_KEEP
+            pos_tst[j] *= self.POS_KEEP
+        for j in range(min(accepted + 1, depth, len(pos_tst))):
+            pos_tst[j] += 1.0
+            if accepted > j:
+                pos_acc[j] += 1.0
+
+    def observe_round(self, b: int, rows: int, ms: float, tokens: int, *, sampled: bool = False) -> None:
+        """Online GPU round-time feedback: track extra ms beyond startup cost (context growth, accept/sample overhead)."""
+        del tokens
+        if not self.costs or not self.sizes or ms <= 0:
+            return
+        bucket = graph_set.pick(self.sizes, b)
+        depth = rows // bucket - 1
+        base = self.costs.get((bucket, depth))
+        if base is None:
+            return
+        self.chosen[bucket, depth] += 1
+        extra = max(0.0, ms - base)
+        key = (bucket, sampled)
+        prev = self.overhead.get(key)
+        self.overhead[key] = extra if prev is None else (1.0 - self.OVERHEAD_ALPHA) * prev + self.OVERHEAD_ALPHA * extra
+
+    def stats(self) -> dict:
+        per_bucket = lambda counts: {
+            str(b): {str(d): n for (bb, d), n in sorted(counts.items()) if bb == b}
+            for b in sorted({b for b, _ in counts})
+        }
+        return {
+            "costs_ms": {f"{b}:{d}": round(v, 2) for (b, d), v in sorted(self.costs.items())},
+            "overhead_ms": {f"{b}{':sampled' if s else ''}": round(v, 2) for (b, s), v in sorted(self.overhead.items())},
+            "pos_acceptance": [round(a / t, 3) for a, t in zip(*self.pos_survival[False])],
+            "sampled_pos_acceptance": [round(a / t, 3) for a, t in zip(*self.pos_survival[True])],
+            "depths": per_bucket(self.chosen),
+        }
 
     def sizes_for(self, depth: int, sizes: tuple[int, ...]) -> tuple[int, ...]:
         """The batch buckets verifying at `depth`: up to the bucket serving `adaptive_batch` those whose cap reaches it,
