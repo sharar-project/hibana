@@ -110,8 +110,9 @@ class VerifyGraphs:
         b, s = len(kv_all), self.s_len
         if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
             indices = kv_all[0] if b == 1 else torch.cat(kv_all)
-            if self._indptr_ring is not None:
-                self._indptr_ring.copy_counts(st["kv_indptr"], counts)
+            ring = getattr(self, "_indptr_ring", None)
+            if ring is not None:
+                ring.copy_counts(st["kv_indptr"], counts)
             else:
                 indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
                 st["kv_indptr"].copy_(indptr, non_blocking=True)
@@ -208,7 +209,6 @@ class VerifyGraphs:
         s = self.s_len
         n = b * s
         kv_len = min(self.max_context, context + s)
-        variant = "selecting" if ("selecting" in self.variants and kv_len > getattr(self.ex.extras, "topk", kv_len)) else "dense"
         vocab = self.ex.target.vocab_size
         low = min(1000, vocab // 4)
         gen = torch.Generator(device=self.device).manual_seed(b * 100 + s)
@@ -228,6 +228,8 @@ class VerifyGraphs:
             kv_all = [((i * kv_len + torch.arange(kv_len, dtype=torch.int32, device=self.device)) % avail) + 1 for i in range(b)]
         else:
             kv_all = [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(b)]
+        v = self.ex.variant([(kv_len - s, s, kv_all[0])])
+        variant = v if v in self.variants else "dense"
         self._plan(st, kv_all)
         try:
             return graph_set.time_replay(self._graphs[b, variant], rounds)

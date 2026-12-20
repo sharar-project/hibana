@@ -194,7 +194,7 @@ class NemoChonkShortcutMoe(nn.Module):
 
     def can_prequantize_routed(self, t: int) -> bool:
         """True when `routed_down_fp8` already quantizes inputs (`33 <= t <= 64`) and can consume linear scales from `wide_write_read_norm`."""
-        if not (33 <= t <= 64) or self.routed_down_fp8 is None or not self.routed_down_fp8.weight.is_cuda:
+        if self.exact or not (33 <= t <= 64) or self.routed_down_fp8 is None or not self.routed_down_fp8.weight.is_cuda:
             return False
         if self.routed_down_w3 is not None and t <= w3.NARROW_ROWS and w3.enabled():
             return False

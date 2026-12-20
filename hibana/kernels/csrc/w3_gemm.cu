@@ -1220,22 +1220,28 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
 // the same kernel costs decode about 15% in occupancy), 4 everything else.
 template <class S, bool FC1, int MTMAX>
 __global__ void __launch_bounds__(kWarps * 32) gemm_kernel(const Params p) {
-  const int d = blockIdx.y;
   if (FC1 || MTMAX > 1) grid_wait();  // the plan (prep); a decode fc2 reads it under fc1's tail: prep completed first
-  if (d >= __ldg(p.plan)) return;
-  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+  const int n_active = __ldg(p.plan);
   __shared__ float hsm[FC1 && S::GATED ? MTMAX * 16 : 1][kPass + 1];
   if constexpr (MTMAX == 1) {
-    pass<S, FC1, 1, false, kPass>(p, hsm, nullptr, e, p.order + s0, n);
+    for (int d = blockIdx.y; d < n_active; d += gridDim.y) {
+      const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+      pass<S, FC1, 1, false, kPass>(p, hsm, nullptr, e, p.order + s0, n);
+      if (d + static_cast<int>(gridDim.y) < n_active) __syncthreads();
+    }
   } else {
     __shared__ Staged<kPass> st;
-    for (int base = 0; base < n; base += kPass) {
-      const int rows = min(kPass, n - base);
-      const int* list = p.order + s0 + base;
-      if (rows <= 16) pass<S, FC1, 1, true>(p, hsm, &st, e, list, rows);
-      else if (rows <= 32) pass<S, FC1, 2, true>(p, hsm, &st, e, list, rows);
-      else if (rows <= 48) pass<S, FC1, 3, true>(p, hsm, &st, e, list, rows);
-      else pass<S, FC1, 4, true>(p, hsm, &st, e, list, rows);
+    for (int d = blockIdx.y; d < n_active; d += gridDim.y) {
+      const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+      for (int base = 0; base < n; base += kPass) {
+        const int rows = min(kPass, n - base);
+        const int* list = p.order + s0 + base;
+        if (rows <= 16) pass<S, FC1, 1, true>(p, hsm, &st, e, list, rows);
+        else if (rows <= 32) pass<S, FC1, 2, true>(p, hsm, &st, e, list, rows);
+        else if (rows <= 48) pass<S, FC1, 3, true>(p, hsm, &st, e, list, rows);
+        else pass<S, FC1, 4, true>(p, hsm, &st, e, list, rows);
+      }
+      if (d + static_cast<int>(gridDim.y) < n_active) __syncthreads();
     }
   }
 }
@@ -1257,12 +1263,7 @@ __device__ __forceinline__ void wide_pass(const Params& p, float (*hsm)[kPass + 
 
 template <class S, bool FC1>
 __global__ void __launch_bounds__(kWarps * 32) gemm_pass_kernel(const Params p) {
-  const int w = blockIdx.y;
-  if (w >= __ldg(p.plan + kPlanWork)) return;
-  const int d = __ldg(p.work + 2 * w), base = __ldg(p.work + 2 * w + 1);
-  const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
-  const int rows = min(kPass, n - base);
-  const int* list = p.order + s0 + base;
+  const int n_work = __ldg(p.plan + kPlanWork);
   __shared__ union Smem {
     struct {
       Staged<kPass> st;
@@ -1270,7 +1271,14 @@ __global__ void __launch_bounds__(kWarps * 32) gemm_pass_kernel(const Params p) 
     } loop;
     float hsm[FC1 && S::GATED ? kPass : 1][kPass + 1];
   } sm;
-  wide_pass<S, FC1, 1>(p, sm.hsm, &sm.loop.st, &sm.loop.ws, e, list, rows);
+  for (int w = blockIdx.y; w < n_work; w += gridDim.y) {
+    const int d = __ldg(p.work + 2 * w), base = __ldg(p.work + 2 * w + 1);
+    const int e = __ldg(p.plan + kPlanExp + d), s0 = __ldg(p.plan + kPlanStart + d), n = __ldg(p.plan + kPlanStart + d + 1) - s0;
+    const int rows = min(kPass, n - base);
+    const int* list = p.order + s0 + base;
+    wide_pass<S, FC1, 1>(p, sm.hsm, &sm.loop.st, &sm.loop.ws, e, list, rows);
+    if (w + static_cast<int>(gridDim.y) < n_work) __syncthreads();
+  }
 }
 
 template <class S>
@@ -1329,9 +1337,10 @@ torch::Tensor run(torch::Tensor x, torch::Tensor ids, torch::Tensor weights, tor
   auto i32 = x.options().dtype(at::kInt), u8 = x.options().dtype(at::kByte), f32 = x.options().dtype(at::kFloat);
   TORCH_CHECK(max_experts >= 0, "max_experts must be >= 0");
   auto plan = torch::empty({kPlanWords + 1}, i32);
-  const int slots = (max_experts > 0) ? std::min<int64_t>(std::min<int64_t>(P, E), max_experts) : std::min<int64_t>(P, E);
+  const int max_possible = std::min<int64_t>(P, E);
+  const int slots = (max_experts > 0) ? std::min<int64_t>(max_possible, max_experts) : max_possible;
   const bool wide = M >= wide_rows;
-  const int work_cap = slots + (P + kPass - 1) / kPass;  // sum over slots of ceil(n / kPass) <= slots + P / kPass
+  const int work_cap = max_possible + (P + kPass - 1) / kPass;  // sum over active experts of ceil(n / kPass) <= max_possible + P / kPass
   auto work = wide ? torch::empty({2 * work_cap}, i32) : torch::Tensor();
   auto sorted = sort ? torch::empty({P}, i32) : order;
   auto xq = torch::empty({M, kH}, u8);

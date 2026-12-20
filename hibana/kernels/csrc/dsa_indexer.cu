@@ -372,136 +372,6 @@ __global__ void __launch_bounds__(128) dsa_score_warp_kernel(
   }
 }
 
-// Sequence-grouped CUDA-graph-safe verify scorer: streams each sequence's page_aux ONCE across all kSteps verify rows.
-// Grid: (num_seqs, cdiv(max_len, 256)), Block: 128 threads (4 warps). Bit-identical FP32 FMA order to dsa_score_warp_kernel.
-template <bool kPageOne, bool kWriteMaskedInf, int kSteps, typename ROW_T, typename POS_T>
-__global__ void __launch_bounds__(128) dsa_score_verify_kernel(
-    const uint8_t* __restrict__ q_fp8, int64_t qf_s0, int64_t qf_s1,
-    const float* __restrict__ w_scaled, int64_t w_s0,
-    const uint8_t* __restrict__ page_aux, int64_t page_size, int64_t aux_s0, int64_t aux_s1,
-    const int32_t* __restrict__ kv_indices, const int32_t* __restrict__ kv_indptr,
-    const ROW_T* __restrict__ row_seq, const POS_T* __restrict__ positions,
-    float* __restrict__ scores, int64_t sc_s0, int64_t row_offset, int max_len) {
-  __shared__ float2 q_smem[kSteps][IDX_HEADS][8][9];
-  __shared__ float w_smem[kSteps][IDX_HEADS];
-
-  const int local_row0 = static_cast<int>(blockIdx.x) * kSteps;
-  const int64_t global_row0 = row_offset + local_row0;
-  const int tid = threadIdx.x;
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int sub_id = lane >> 3;     // 0..3 key in step
-  const int sub_lane = lane & 7;    // 0..7 (16 bytes each -> 128 bytes)
-
-  const int seq = static_cast<int>(row_seq[global_row0]);
-  const int32_t base = kv_indptr[seq];
-  const int32_t seq_cap = kv_indptr[seq + 1] - base;
-
-  __shared__ int valid_len[kSteps];
-  __shared__ int s_max_valid;
-  if (tid < kSteps) {
-    const int64_t pos = static_cast<int64_t>(positions[global_row0 + tid]);
-    const int cl = pos < 0 ? 0 : static_cast<int>(min(pos + 1, static_cast<int64_t>(seq_cap)));
-    valid_len[tid] = min(cl, max_len);
-  }
-  __syncthreads();
-  if (tid == 0) {
-    int mv = 0;
-#pragma unroll
-    for (int s = 0; s < kSteps; ++s) mv = max(mv, valid_len[s]);
-    s_max_valid = mv;
-  }
-  __syncthreads();
-  const int max_valid = s_max_valid;
-
-  const int g_block = blockIdx.y * 256;
-  if (g_block >= max_valid) {
-    if constexpr (kWriteMaskedInf) {
-      for (int s = 0; s < kSteps; ++s) {
-        float* out_row = scores + static_cast<int64_t>(local_row0 + s) * sc_s0;
-        for (int i = tid; i < 256; i += blockDim.x) {
-          int g = g_block + i;
-          if (g < max_len) out_row[g] = -CUDART_INF_F;
-        }
-      }
-    }
-    return;
-  }
-
-  // Cooperatively load and convert all kSteps x 4 heads of Q into smem ONCE.
-  for (int idx = tid; idx < kSteps * IDX_HEADS * 8; idx += 128) {
-    const int s = idx >> 5;
-    const int h = (idx >> 3) & 3;
-    const int sl = idx & 7;
-    const int64_t r = global_row0 + s;
-    const uint4 qv = __ldg(reinterpret_cast<const uint4*>(q_fp8 + r * qf_s0 + h * qf_s1 + sl * 16));
-    float2 qf[8];
-    fp8x16_to_f2(qv, qf);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) q_smem[s][h][i][sl] = qf[i];
-    if (sl == 0) w_smem[s][h] = __ldg(w_scaled + r * w_s0 + h);
-  }
-  __syncthreads();
-
-  const int warp_start = g_block + warp * 64;
-  const uint32_t ps32 = static_cast<uint32_t>(page_size);
-  const uint32_t sub_mask = 0xffu << (sub_id * 8);
-  for (int step = 0; step < 16; ++step) {
-    const int g = warp_start + step * 4 + sub_id;
-    if (g >= max_valid) {
-      if constexpr (kWriteMaskedInf) {
-        if (g < max_len && sub_lane == 0) {
-#pragma unroll
-          for (int s = 0; s < kSteps; ++s) {
-            scores[static_cast<int64_t>(local_row0 + s) * sc_s0 + g] = -CUDART_INF_F;
-          }
-        }
-      }
-      continue;
-    }
-    const uint32_t slot = static_cast<uint32_t>(__ldg(kv_indices + base + g));
-    const uint8_t* aux_row = kPageOne
-        ? (page_aux + static_cast<int64_t>(slot) * aux_s0)
-        : (page_aux + static_cast<int64_t>(slot / ps32) * aux_s0 + static_cast<int64_t>(slot % ps32) * aux_s1);
-    const uint32_t* kp32 = reinterpret_cast<const uint32_t*>(aux_row + sub_lane * 16);
-    const uint4 kv = make_uint4(kp32[0], kp32[1], kp32[2], kp32[3]);
-    const float k_scale = (sub_lane == 0) ? *reinterpret_cast<const float*>(aux_row + IDX_DIM) : 0.0f;
-
-    float2 kf[8];
-    fp8x16_to_f2(kv, kf);
-
-#pragma unroll
-    for (int s = 0; s < kSteps; ++s) {
-      if (g < valid_len[s]) {
-        float total = 0.0f;
-#pragma unroll
-        for (int h = 0; h < IDX_HEADS; ++h) {
-          float d = 0.0f;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) {
-            const float2 qf2 = q_smem[s][h][i][sub_lane];
-            d = fmaf(qf2.x, kf[i].x, d);
-            d = fmaf(qf2.y, kf[i].y, d);
-          }
-          d += __shfl_xor_sync(sub_mask, d, 4);
-          d += __shfl_xor_sync(sub_mask, d, 2);
-          d += __shfl_xor_sync(sub_mask, d, 1);
-          if (sub_lane == 0) {
-            total = fmaf(w_smem[s][h], fmaxf(d, 0.0f), total);
-          }
-        }
-        if (sub_lane == 0) {
-          scores[static_cast<int64_t>(local_row0 + s) * sc_s0 + g] = total * k_scale;
-        }
-      } else if constexpr (kWriteMaskedInf) {
-        if (g < max_len && sub_lane == 0) {
-          scores[static_cast<int64_t>(local_row0 + s) * sc_s0 + g] = -CUDART_INF_F;
-        }
-      }
-    }
-  }
-}
-
 // Fast FP8 Tensor-Core (m16n8k32) scorer for prefill sequence tiles [row0, row0 + n_rows) sharing a sequence.
 // Grid: (num_tiles, cdiv(max_len, 256)), Block: 256 threads (8 warps = 4x2 M/N grid).
 // Each block computes MMA_BM=64 rows x 256 keys (4 steps of MMA_BN=64 with cp.async 2-stage double-buffering).
@@ -680,9 +550,9 @@ __global__ void __launch_bounds__(128) dsa_score_verify_tc_kernel(
       __syncwarp();  // Finish reading cur_s before next iteration's prefetch overwrites it.
     } else {
       const int k_g = k_base + g_id;
-      const bool k_ok = (k_g < max_valid);
-      if (k_ok) {
-        const uint32_t slot = static_cast<uint32_t>(__ldg(kv_indices + base + k_g));
+      const int32_t slot_s = (k_g < max_valid) ? __ldg(kv_indices + base + k_g) : -1;
+      if (slot_s >= 0) {
+        const uint32_t slot = static_cast<uint32_t>(slot_s);
         const uint8_t* aux_row = kPageOne
             ? (page_aux + static_cast<int64_t>(slot) * aux_s0)
             : (page_aux + static_cast<int64_t>(slot / ps32) * aux_s0 + static_cast<int64_t>(slot % ps32) * aux_s1);

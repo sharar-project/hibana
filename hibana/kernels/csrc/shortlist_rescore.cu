@@ -14,8 +14,10 @@
 
 namespace {
 
-// Order-preserving uint16 key for IEEE BF16 (-inf -> 0x0000, +inf -> 0xFFFF; NaN maps to max).
+// Order-preserving uint16 key for IEEE BF16 (-inf -> 0x007F, +inf -> 0xFF80; -0.0 -> +0.0; all NaNs -> 0xFFFF).
 __device__ __forceinline__ uint16_t bf16_to_ord(uint16_t bits) {
+  if ((bits & 0x7FFFu) > 0x7F80u) return 0xFFFFu;
+  if (bits == 0x8000u) bits = 0x0000u;
   return (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits ^ 0x8000u);
 }
 
@@ -364,8 +366,10 @@ void launch_rescore(
       reinterpret_cast<uint64_t*>(partial.data_ptr()), splits);
   const size_t x_smem_bytes = static_cast<size_t>(K) * sizeof(float);
   auto k2 = topk_rescore_stage2_kernel<R, WKind>;
-  if (x_smem_bytes > 48 * 1024) {
+  static int configured_smem = 48 * 1024;
+  if (static_cast<int>(x_smem_bytes) > configured_smem) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(k2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(x_smem_bytes)));
+    configured_smem = static_cast<int>(x_smem_bytes);
   }
   const uint8_t* ws_ptr = w_scale.has_value() ? w_scale->data_ptr<uint8_t>() : nullptr;
   const int64_t ws_s0 = w_scale.has_value() ? w_scale->stride(0) : 0;
@@ -404,6 +408,8 @@ std::vector<torch::Tensor> shortlist_rescore(
   if (row_map.has_value()) {
     TORCH_CHECK(row_map->is_cuda() && row_map->dtype() == torch::kInt64 && row_map->is_contiguous() && row_map->numel() >= V,
                 "shortlist_rescore: invalid row_map");
+  } else {
+    TORCH_CHECK(weight.size(0) >= V, "shortlist_rescore: weight rows must be >= vocab when row_map is omitted");
   }
 
   auto cand = torch::empty({M, r}, logits.options().dtype(torch::kInt64));

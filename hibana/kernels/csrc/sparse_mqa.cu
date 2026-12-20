@@ -226,9 +226,9 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
   // Shared memory layout:
   //   smem_q: [16, Q_PITCH] bf16 (8448 B)
   //   smem_s: [16, S_PITCH] float (2304 B) -- reused for smem_p0, smem_p1 (2560 B)
-  //   smem_scales: [BN, 4] float (512 B)
+  //   smem_scales: [STAGES, BN, 4] float (1024 B)
   //   smem_alpha: [16] float (64 B)
-  //   smem_valid: [BN] uint8 (32 B)
+  //   smem_valid: [STAGES, BN] uint8 (64 B)
   //   smem_ptrs: [STAGES * BN * (1 or 2)] void*
   //   If IS_FP8:
   //     raw_kv[STAGES][BN * FP8_ROW_BYTES] (33792 B) -- stage is reused in-place for v_bf16[BN, V_PITCH]
@@ -385,7 +385,10 @@ __global__ void __launch_bounds__(128) sparse_mqa_splitk_kernel(
 
     const uint8_t* cur_valid = smem_valid + stage * BN;
     const float* cur_scales = smem_scales + stage * BN * 4;
-    if (__ballot_sync(0xffffffffu, cur_valid[lane] != 0) == 0u) continue;
+    if (__ballot_sync(0xffffffffu, cur_valid[lane] != 0) == 0u) {
+      __syncthreads();
+      continue;
+    }
 
     // 1. Q @ K^T: each warp handles 8 keys (n0 = warp * 8).
     const int n0 = warp * 8;

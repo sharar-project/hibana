@@ -56,6 +56,8 @@ def can_shortlist_rescore(
         if not (row_map.is_cuda and row_map.dtype == torch.int64 and row_map.is_contiguous()
                 and row_map.numel() >= logits.shape[1]):
             return False
+    elif weight.shape[0] < logits.shape[1]:
+        return False
     return True
 
 

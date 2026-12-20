@@ -46,9 +46,10 @@ class PinnedIndptrRing:
     """Event-guarded ring of pinned int32 host buffers for zero-sync indptr H2D staging."""
 
     def __init__(self, max_len: int, slots: int = 8):
+        cuda = torch.cuda.is_available()
         with torch.inference_mode(False):
-            self._bufs = [torch.zeros(max(2, max_len), dtype=torch.int32, pin_memory=True) for _ in range(slots)]
-        self._events = [torch.cuda.Event() for _ in range(slots)]
+            self._bufs = [torch.zeros(max(2, max_len), dtype=torch.int32, pin_memory=cuda) for _ in range(slots)]
+        self._events = [torch.cuda.Event() for _ in range(slots)] if cuda else []
         self._in_use = [False] * slots
         self._next = 0
 
@@ -122,8 +123,9 @@ class DecodeGraphs:
         st = self._static[b]
         if not self.ex.attention.geometry.use_flashinfer:  # no plan: the model's attention reads the graph's index buffers
             indices = pages[0] if len(pages) == 1 else torch.cat(pages)
-            if self._indptr_ring is not None:
-                self._indptr_ring.copy_counts(st["indptr"], counts)
+            ring = getattr(self, "_indptr_ring", None)
+            if ring is not None:
+                ring.copy_counts(st["indptr"], counts)
             else:
                 indptr = torch.tensor([0] + list(torch.tensor(counts).cumsum(0).tolist()), dtype=torch.int32)
                 st["indptr"].copy_(indptr, non_blocking=True)

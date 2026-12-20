@@ -247,7 +247,7 @@ class MtpProposer:
         """One draft step: (hidden, argmax, confidence, candidates). Candidates (ids, logits) [b, r] only for a sampled
         batch, else None."""
         cand = None
-        if graphs and self.graphs is not None:
+        if graphs and self.graphs is not None and self.graphs._graphs:
             hidden, token, conf = self.graphs.run(tokens, hidden, positions, pages, kv, step=step)
             # graph outputs are borrowed until the next replay: the drafts are kept, the hidden row only feeds the next
             # step, whose run copies it into the graph's input before replaying
@@ -328,7 +328,7 @@ class MtpProposer:
     # ---- device-resident acceptance (engine/accept_graphs.py, HIBANA_DEVICE_ACCEPT=1) ----
     def _feedback_buffers(self) -> dict:
         """Static rows a captured acceptance pass reads and writes: each request's pending hidden (staged
-        by accepted_prepare), its verify rows and the row its accepted block ends on."""
+        by accepted_prepare) and the last accepted hidden row it writes."""
         if self._fb is None:
             b, w, d = self.context.max_batch, self.head.hidden_width, self.context.device
             self._fb = {"pending": torch.zeros((b, w), dtype=torch.bfloat16, device=d),

@@ -182,6 +182,60 @@ def test_acceptance_depth_cost_aware_unbiased_and_self_correcting():
     assert "costs_ms" in st and "overhead_ms" in st and "depth_delta_ms" in st and "pos_acceptance" not in st
 
 
+def test_acceptance_depth_guards_and_reset_online():
+    from hibana.engine.depth import AcceptanceDepth, BatchDepth
+    from hibana.engine.spec import SpecDecoder
+
+    base = BatchDepth({1: 6, 2: 5, 4: 4, 8: 4}, 6)
+    policy = AcceptanceDepth(base, step_cost=0.10, adaptive_batch=8)
+    policy.sizes = (1, 2, 4, 8)
+    policy.costs.update({(1, d): 20.0 + 2.0 * d for d in range(1, 7)})
+
+    # Invalid inputs (NaN, inf, <=0, OOB batch, non-divisible rows) are safely ignored.
+    for b, rows, ms in [
+        (1, 2, float("nan")),
+        (1, 2, float("inf")),
+        (1, 2, -5.0),
+        (1, 2, 0.0),
+        (0, 2, 25.0),
+        (16, 32, 25.0),
+        (2, 5, 25.0),
+        (1, 0, 25.0),
+    ]:
+        policy.observe_round(b, rows, ms, 2, sampled=False)
+    assert policy.overhead == {} and policy.chosen == {}
+
+    # Gross JIT/warmup spike (> 4x base) is recorded in chosen but does NOT poison overhead!
+    policy.observe_round(1, 7, 350.0, 4, sampled=False)
+    assert policy.chosen[(1, 6)] == 1 and policy.overhead == {}
+
+    # Initial overhead is clamped to [-0.5 * base, 1.0 * base].
+    policy.observe_round(1, 7, 110.0, 4, sampled=False)  # base=32.0, ms=110.0 <= 4*32=128
+    assert policy.overhead[(1, False)] == pytest.approx(32.0)
+
+    # SpecDecoder.reset_stats() clears pending _round_timings and resets online state while preserving startup costs.
+    dec = object.__new__(SpecDecoder)
+    dec.depth_policy = policy
+    dec._round_timings = [("stale",)]
+    dec.reset_stats()
+    assert dec._round_timings == []
+    assert policy.overhead == {} and policy.depth_delta == {} and policy.chosen == {}
+    assert policy.costs[(1, 6)] == 32.0
+
+
+def test_pinned_indptr_ring_cpu_fallback_and_resize():
+    from hibana.engine.graphs import PinnedIndptrRing
+
+    ring = PinnedIndptrRing(max_len=3, slots=2)
+    dst = torch.zeros(6, dtype=torch.int32)
+    for counts in ([3, 5], [1, 2, 4], [2, 2, 2, 2, 2]):
+        ring.copy_counts(dst, counts)
+        expected = [0]
+        for c in counts:
+            expected.append(expected[-1] + c)
+        assert dst[:len(expected)].tolist() == expected
+
+
 def test_learn_round_local_fifo_captures_delayed_events():
     from hibana.engine.spec import SpecDecoder
 

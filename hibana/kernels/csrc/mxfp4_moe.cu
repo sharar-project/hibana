@@ -841,6 +841,7 @@ __global__ void __launch_bounds__(256) bf16_tc_plan_kernel(const Bf16TcMoeParams
   if (tid < words) used[tid] = 0u;
   for (int e = tid; e < p.E; e += 256) exp_slot[e] = -1;
   __syncthreads();
+  grid_wait();
 
   for (int i = tid; i < p.P; i += 256) {
     const int e = __ldg(p.ids + i);
@@ -1946,7 +1947,7 @@ torch::Tensor mxfp4_moe_small(
   TORCH_CHECK(weights.dtype() == torch::kFloat && weights.is_contiguous() && weights.size(0) == M && weights.size(1) == topk);
   TORCH_CHECK(w1.dtype() == torch::kUInt8 && w1.is_contiguous() && s1.dtype() == torch::kUInt8 && s1.is_contiguous());
   TORCH_CHECK(w2.dtype() == torch::kUInt8 && w2.is_contiguous() && s2.dtype() == torch::kUInt8 && s2.is_contiguous());
-  TORCH_CHECK(K % 32 == 0 && I % 32 == 0, "mxfp4_moe_small: K and I must be multiples of 32");
+  TORCH_CHECK(K > 0 && I > 0 && K % 32 == 0 && I % 32 == 0, "mxfp4_moe_small: K and I must be positive multiples of 32");
   TORCH_CHECK(E <= kMaxBitmapWords * 32, "mxfp4_moe_small: E exceeds bitmap capacity");
   TORCH_CHECK(P <= kMaxPairs, "mxfp4_moe_small: P exceeds small-M pair buffer");
   if (scales_swizzled) {

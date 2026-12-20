@@ -80,7 +80,7 @@ class DraftGraphs:
             if self.max_context > self.mtp.index_topk:
                 cap_rows = max(1, (16 << 20) // (4 * max(1, self.max_context)))
                 # Fit all rows of max_b in one chunk when <= 16 MiB (e.g. 16 x 36k = 2.3 MiB) to avoid 15+1 splits.
-                chunk_rows = max_b if (max_b * self.max_context * 4) <= (16 << 20) else min(max_b, cap_rows)
+                chunk_rows = min(max_b, cap_rows)
                 self._shared_scores_scratch = torch.empty((chunk_rows, self.max_context), dtype=torch.float32, device=self.device)
 
     def _copy_indptr(self, dst: torch.Tensor, counts: list[int]) -> None:
@@ -476,9 +476,9 @@ class DraftGraphs:
             return [torch.zeros(kv_len, dtype=torch.int32, device=self.device) for _ in range(count)]
 
         gen = torch.Generator(device=self.device).manual_seed(b * 97 + depth)
-        if self.round_depths is not None and depth in self.round_depths and b in self._st:
+        if self.round_depths is not None:
             variant = "selecting" if ("selecting" in self.variants and kv_len > self.mtp.index_topk) else "dense"
-            graph = self._round_graphs.get((b, depth, variant))
+            graph = self._round_graphs.get((b, depth, variant)) if (depth in self.round_depths and b in self._st) else None
             if graph is not None:
                 st = self._st[b]
                 st["tokens"].copy_(torch.randint(low, vocab, (b,), device=self.device, generator=gen))
@@ -490,6 +490,8 @@ class DraftGraphs:
                 st["round_rows"] = b
                 self._plan(st, _kv_pages(b))
                 return graph_set.time_replay(graph, rounds)
+            if not self._graphs:
+                raise KeyError(f"no round draft graph captured for batch={b}, depth={depth}, variant={variant}")
         size = self.pick(b)
         st = self._st[size]
         st["tokens"].copy_(torch.randint(low, vocab, (size,), device=self.device, generator=gen))

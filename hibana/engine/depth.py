@@ -12,6 +12,7 @@ their measured cost.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 import torch
@@ -124,10 +125,17 @@ class AcceptanceDepth:
         q = min(accepted / tested, 0.999)
         return max(range(1, cap + 1), key=lambda d: (1 - q ** (d + 1)) / (1 - q) / (1 + self.step_cost * (d - 1)))
 
+    def reset_online(self) -> None:
+        """Clear online round-time state (e.g., after Executor.warmup()) while keeping startup graph costs."""
+        self.overhead.clear()
+        self.depth_delta.clear()
+        self._obs.clear()
+        self.chosen.clear()
+
     def _round_cost(self, bucket: int, depth: int, sampled: bool) -> float:
         base = self.costs[bucket, depth]
         est = base + self.overhead.get((bucket, sampled), 0.0) + self.depth_delta.get((bucket, depth, sampled), 0.0)
-        return max(0.5 * base, est)
+        return max(0.5 * base, est, 1e-6)
 
     def _expected_tokens(self, request, depth: int) -> float:
         """Unbiased right-censored geometric MLE expected emitted tokens for `request` at `depth`."""
@@ -159,24 +167,28 @@ class AcceptanceDepth:
     def observe_round(self, b: int, rows: int, ms: float, tokens: int, *, sampled: bool = False) -> None:
         """Hierarchical online GPU round-time feedback: shared bucket overhead + zero-mean per-depth residual."""
         del tokens
-        if not self.costs or not self.sizes or ms <= 0:
+        if not self.costs or not self.sizes or not math.isfinite(ms) or ms <= 0 or b <= 0 or b > self.sizes[-1]:
             return
         bucket = graph_set.pick(self.sizes, b)
+        if rows <= 0 or rows % bucket != 0:
+            return
         depth = rows // bucket - 1
         base = self.costs.get((bucket, depth))
-        if base is None:
+        if base is None or base <= 0:
             return
         self.chosen[bucket, depth] += 1
+        if ms > 4.0 * base:
+            return
         key = (bucket, sampled)
         dkey = (bucket, depth, sampled)
         self._obs[dkey] += 1
         if key not in self.overhead:
-            self.overhead[key] = max(-0.5 * base, ms - base)
+            self.overhead[key] = max(-0.5 * base, min(1.0 * base, ms - base))
             self.depth_delta.setdefault(dkey, 0.0)
             return
         pred = base + self.overhead[key] + self.depth_delta.get(dkey, 0.0)
         err = max(-0.25 * base, min(0.35 * base, ms - pred))
-        self.overhead[key] += self.OVERHEAD_ALPHA * err
+        self.overhead[key] = max(-0.5 * base, min(2.0 * base, self.overhead[key] + self.OVERHEAD_ALPHA * err))
         rem = max(-0.25 * base, min(0.35 * base, ms - (base + self.overhead[key])))
         a_d = self.DELTA_WARM_ALPHA if self._obs[dkey] <= 3 else self.DELTA_ALPHA
         d_new = (1.0 - a_d) * self.depth_delta.get(dkey, 0.0) + a_d * rem
@@ -184,9 +196,13 @@ class AcceptanceDepth:
         vis = [k for k in self.depth_delta if k[0] == bucket and k[2] == sampled]
         if len(vis) >= 2:
             mean_d = sum(self.depth_delta[k] for k in vis) / len(vis)
-            self.overhead[key] += mean_d
+            self.overhead[key] = max(-0.5 * base, min(2.0 * base, self.overhead[key] + mean_d))
             for k in vis:
-                self.depth_delta[k] -= mean_d
+                k_base = self.costs[k[0], k[1]]
+                self.depth_delta[k] = max(
+                    self.DELTA_MIN_FRAC * k_base,
+                    min(self.DELTA_MAX_FRAC * k_base, self.depth_delta[k] - mean_d),
+                )
 
     def stats(self) -> dict:
         per_bucket = lambda counts: {

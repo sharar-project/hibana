@@ -82,15 +82,16 @@ class SpecDecoder:
         from hibana.engine.config import current
         from hibana.engine.depth import parse_depths
         from hibana.engine.graphs import capture_sizes
-        policy = parse_depths(current().spec_depths, capture_sizes(executor.max_batch), self.k)
+        sizes = capture_sizes(executor.max_batch)
+        policy = parse_depths(current().spec_depths, sizes, self.k)
         if policy is not None:  # depth per batch bucket: verify graphs only where a bucket uses the depth
             self.depth_policy = policy
             self.verify_depths = policy.verify_depths
         if current().spec_step_cost and proposer.requirements.capabilities.short_drafts:
             # Adaptive depth per request: the depth above is the cap, and every depth below it verifies.
-            from hibana.engine.depth import AcceptanceDepth
             self.depth_policy = AcceptanceDepth(self.depth_policy, current().spec_step_cost,
                                                 adaptive_batch=current().spec_adaptive_batch or None)
+            self.depth_policy.sizes = sizes
             self.verify_depths = self.depth_policy.verify_depths
         if current().spec_policy not in ("fixed", "budget"):
             raise ValueError("HIBANA_SPEC_POLICY must be fixed or budget")
@@ -223,6 +224,11 @@ class SpecDecoder:
         self.rounds = self.proposed = self.accepted = self.emitted = self.relaxed_accepts = 0
         self.draft_seconds = self.verify_seconds = self.accept_seconds = 0.0
         self.accept_decide_seconds = self.accept_commit_seconds = self.accept_feedback_seconds = 0.0
+        if hasattr(self, "_round_timings"):
+            self._round_timings.clear()
+        policy = getattr(self, "depth_policy", None)
+        if hasattr(policy, "reset_online"):
+            policy.reset_online()
 
     def stats(self) -> dict:
         r = max(1, self.rounds)
@@ -305,7 +311,7 @@ class SpecDecoder:
         if self.device.type != "cuda" or not self.width_graphs:
             return
         draft_graphs = getattr(self.proposer, "graphs", None)
-        if draft_graphs is None or not hasattr(draft_graphs, "time_round"):
+        if draft_graphs is None or not hasattr(draft_graphs, "time_round") or getattr(draft_graphs, "round_depths", None) is None:
             return
         by_b: dict[int, list[int]] = {}
         for d, vg in self.width_graphs.items():
@@ -377,7 +383,11 @@ class SpecDecoder:
     @torch.inference_mode()
     def round(self, reqs: list[Request]) -> None:
         debug_sync("before spec round", reqs)
-        learn = getattr(self.depth_policy, "observe_round", None) if self.device.type == "cuda" else None
+        learn = (
+            getattr(self.depth_policy, "observe_round", None)
+            if (self.device.type == "cuda" and getattr(self.depth_policy, "costs", None))
+            else None
+        )
         if learn is not None:
             self._learn_round(learn)
             start = torch.cuda.Event(enable_timing=True)

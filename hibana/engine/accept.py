@@ -34,7 +34,10 @@ def accept_block(y: torch.Tensor, z: torch.Tensor, logits: torch.Tensor | None, 
     exact = y == z[:, :k]
     if logits is not None:
         if (
-            logits.is_cuda
+            y.is_cuda
+            and z.is_cuda
+            and logits.is_cuda
+            and relax.is_cuda
             and logits.stride(-1) == 1
             and logits.dtype in (torch.bfloat16, torch.float32)
             and y.dtype == torch.int64

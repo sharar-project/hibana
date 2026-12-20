@@ -763,6 +763,7 @@ __global__ void __launch_bounds__(512) gdp_run_v64_w3_kernel(const GdpW3Params p
   const bool v_vec_ok = ((reinterpret_cast<uintptr_t>(p.v) & 15u) == 0u) && ((p.stride_v & 7) == 0);
   const bool rv_vec_ok = (p.ring_v != nullptr) && ((reinterpret_cast<uintptr_t>(p.ring_v) & 15u) == 0u) && ((p.ring_v_slot & 7) == 0);
 
+  gdp_grid_wait();
   float h[16];
   if (slot >= 0) {
     load_row16(h, p.h0 + slot * p.h0_stride + (static_cast<int64_t>(hv) * kV + row) * kK, sub_lane);
@@ -770,8 +771,6 @@ __global__ void __launch_bounds__(512) gdp_run_v64_w3_kernel(const GdpW3Params p
 #pragma unroll
     for (int i = 0; i < 16; ++i) h[i] = 0.0f;
   }
-
-  gdp_grid_wait();
 
   for (int t0 = 0; t0 < T; t0 += kTBW3) {
     const int tn = min(kTBW3, T - t0);
@@ -923,7 +922,6 @@ __global__ void __launch_bounds__(512) gdp_run_v64_w3_kernel(const GdpW3Params p
   if (p.inplace_update && slot >= 0) {
     store_row16(p.h0 + slot * p.h0_stride + (static_cast<int64_t>(hv) * kV + row) * kK, h, sub_lane);
   }
-  gdp_grid_launch();
 }
 
 struct GdpCommitParams {
@@ -1319,6 +1317,10 @@ void gdp_commit_conv_raw(
     torch::Tensor conv_all, torch::Tensor raw_x, torch::Tensor slots, torch::Tensor counts) {
   const c10::cuda::CUDAGuard guard(conv_all.device());
   TORCH_CHECK(conv_all.dtype() == torch::kBFloat16 && raw_x.dtype() == torch::kBFloat16);
+  TORCH_CHECK(slots.is_cuda() && counts.is_cuda() && slots.device() == conv_all.device() &&
+              counts.device() == conv_all.device() && slots.dtype() == torch::kInt32 &&
+              counts.dtype() == torch::kInt32 && slots.is_contiguous() && counts.is_contiguous(),
+              "gdp_commit_conv_raw: slots and counts must be contiguous int32 CUDA tensors on conv_all's device");
   TORCH_CHECK(conv_all.dim() == 4 && raw_x.dim() == 4 && conv_all.size(3) == 3);
   TORCH_CHECK(conv_all.stride(3) == 1 && conv_all.stride(2) == 3 && raw_x.stride(3) == 1);
   const int L = static_cast<int>(conv_all.size(0));
@@ -1425,11 +1427,12 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_recurrence_w3(
               o_norm_w.is_contiguous() && o_norm_w.numel() == HV * kV);
   TORCH_CHECK(h0.dtype() == torch::kFloat && h0.size(1) == HV && h0.size(2) == kV && h0.size(3) == kK);
   TORCH_CHECK(h0.stride(3) == 1 && h0.stride(2) == kK && h0.stride(1) == kV * kK);
-  TORCH_CHECK(n_seqs > 0 && tokens % n_seqs == 0 && HV % H == 0);
+  TORCH_CHECK(HV % H == 0);
   TORCH_CHECK(decay.stride(1) == 1 && beta_logits.stride(2) == 1 && beta_logits.stride(1) == kU);
   auto q_out = torch::empty({tokens, HV * kV}, q.options().dtype(torch::kFloat8_e4m3fn));
   auto s_out = torch::empty({tokens, HV * 2}, q.options().dtype(torch::kFloat32));
   if (tokens == 0) return {q_out, s_out};
+  TORCH_CHECK(n_seqs > 0 && tokens % n_seqs == 0);
 
   GdpW3Params p{};
   p.q = bf16_ptr(q); p.k = bf16_ptr(k); p.v = bf16_ptr(v);
