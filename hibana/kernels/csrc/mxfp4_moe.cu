@@ -68,7 +68,13 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
 __device__ __forceinline__ float clamped_relu2(float x, float clamp_scale, float inv_clamp_scale) {
   x = __bfloat162float(__float2bfloat16_rn(x));  // the prefill path activates the BF16 output of w1
   if (x <= 0.0f) return 0.0f;
-  const float c = clamp_scale * tanhf(x * inv_clamp_scale);
+  float th;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(x * inv_clamp_scale));
+#else
+  th = tanhf(x * inv_clamp_scale);
+#endif
+  const float c = clamp_scale * th;
   const float cb = __bfloat162float(__float2bfloat16_rn(c));
   return cb > 0.0f ? (cb * cb) : 0.0f;
 }
@@ -913,27 +919,21 @@ __global__ void __launch_bounds__(256) bf16_tc_plan_kernel(const Bf16TcMoeParams
   grid_launch();
 }
 
-template <bool kSwizzled, int kPassCap, int kNT>
-__device__ __forceinline__ void bf16_mma_tile16(
-    float (&acc)[kNT][4],
+template <bool kSwizzled>
+__device__ __forceinline__ void bf16_load_w_chunk(
+    uint4& u0, uint4& u1, uint32_t& s4_0, uint32_t& s4_1,
     const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
     int e, int row0, int N_dim, int64_t row_w_stride, int n_groups,
-    int k0, int cols, int g, int t,
-    const __nv_bfloat16 (&act)[kPassCap][kBf16ActStride]) {
+    int k0, int g, int t) {
   const int gt = k0 >> 5;
   const int gt4 = k0 >> 7;
   const int64_t k_byte_off = (k0 >> 1) + t * 16;
   const int r0 = row0 + g;
   const int r1 = r0 + 8;
-
-  const uint4 u0 = __ldcs(reinterpret_cast<const uint4*>(
+  u0 = __ldcs(reinterpret_cast<const uint4*>(
       W + (static_cast<int64_t>(e) * N_dim + r0) * row_w_stride + k_byte_off));
-  const uint4 u1 = __ldcs(reinterpret_cast<const uint4*>(
+  u1 = __ldcs(reinterpret_cast<const uint4*>(
       W + (static_cast<int64_t>(e) * N_dim + r1) * row_w_stride + k_byte_off));
-  const uint4 q0 = tc_quad_transpose(bf16_prepack_e2m1(u0), t);
-  const uint4 q1 = tc_quad_transpose(bf16_prepack_e2m1(u1), t);
-
-  uint32_t s4_0, s4_1;
   if constexpr (kSwizzled) {
     s4_0 = swizzled_sf_read_u32(S, e, r0, gt4, N_dim, n_groups);
     s4_1 = swizzled_sf_read_u32(S, e, r1, gt4, N_dim, n_groups);
@@ -941,7 +941,16 @@ __device__ __forceinline__ void bf16_mma_tile16(
     s4_0 = __ldcs(reinterpret_cast<const uint32_t*>(S + (static_cast<int64_t>(e) * N_dim + r0) * n_groups + gt));
     s4_1 = __ldcs(reinterpret_cast<const uint32_t*>(S + (static_cast<int64_t>(e) * N_dim + r1) * n_groups + gt));
   }
+}
 
+template <int kPassCap, int kNT>
+__device__ __forceinline__ void bf16_mma_loaded(
+    float (&acc)[kNT][4],
+    uint4 u0, uint4 u1, uint32_t s4_0, uint32_t s4_1,
+    int cols, int g, int t,
+    const __nv_bfloat16 (&act)[kPassCap][kBf16ActStride]) {
+  const uint4 q0 = tc_quad_transpose(bf16_prepack_e2m1(u0), t);
+  const uint4 q1 = tc_quad_transpose(bf16_prepack_e2m1(u1), t);
   const uint32_t q0_arr[4] = {q0.x, q0.y, q0.z, q0.w};
   const uint32_t q1_arr[4] = {q1.x, q1.y, q1.z, q1.w};
 
@@ -985,10 +994,29 @@ __device__ __forceinline__ void bf16_mma_tile16(
   }
 }
 
+__device__ __forceinline__ void cp_async16_bf16(void* smem, const void* gmem) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem) : "memory");
+}
+
+template <bool kSwizzled, int kPassCap, int kNT>
+__device__ __forceinline__ void bf16_mma_tile16(
+    float (&acc)[kNT][4],
+    const uint8_t* __restrict__ W, const uint8_t* __restrict__ S,
+    int e, int row0, int N_dim, int64_t row_w_stride, int n_groups,
+    int k0, int cols, int g, int t,
+    const __nv_bfloat16 (&act)[kPassCap][kBf16ActStride]) {
+  uint4 u0, u1;
+  uint32_t s4_0, s4_1;
+  bf16_load_w_chunk<kSwizzled>(u0, u1, s4_0, s4_1, W, S, e, row0, N_dim, row_w_stride, n_groups, k0, g, t);
+  bf16_mma_loaded<kPassCap, kNT>(acc, u0, u1, s4_0, s4_1, cols, g, t, act);
+}
+
 template <bool kIsUp, bool kSwizzled, int kTilesPerWarp, int kMaxNT>
 __global__ void __launch_bounds__(128) bf16_tc_mxfp4_kernel(const Bf16TcMoeParams p) {
   constexpr int kPassCap = kMaxNT * 8;
-  __shared__ __align__(16) __nv_bfloat16 act_smem[kPassCap][kBf16ActStride];
+  constexpr int kStages = (kMaxNT == 1) ? 1 : 2;
+  __shared__ __align__(16) __nv_bfloat16 act_smem[kStages][kPassCap][kBf16ActStride];
   __shared__ int32_t pair_smem[kPassCap];
 
   grid_wait();
@@ -1023,6 +1051,19 @@ __global__ void __launch_bounds__(128) bf16_tc_mxfp4_kernel(const Bf16TcMoeParam
       if (tid < cols) pair_smem[tid] = __ldg(pair_list + start + base + tid);
       __syncthreads();
 
+      auto stage_act = [&](int stage, int k0) {
+        const int total_vecs = cols * 16;
+        for (int idx = tid; idx < total_vecs; idx += 128) {
+          const int c = idx >> 4;
+          const int v = idx & 15;
+          const int pair_idx = pair_smem[c];
+          const __nv_bfloat16* src = kIsUp ? (p.x + static_cast<int64_t>(pair_idx / p.topk) * p.K + k0)
+                                           : (p.h + static_cast<int64_t>(pair_idx) * p.I + k0);
+          cp_async16_bf16(act_smem[stage][c] + (v << 3), src + (v << 3));
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+      };
+
       auto run_pass = [&](auto nt_tag) {
         constexpr int kNT = decltype(nt_tag)::value;
         float acc[kTilesPerWarp][kNT][4];
@@ -1033,58 +1074,116 @@ __global__ void __launch_bounds__(128) bf16_tc_mxfp4_kernel(const Bf16TcMoeParam
 #pragma unroll
             for (int i = 0; i < 4; ++i) acc[m][nt][i] = 0.0f;
 
-        for (int k0 = 0; k0 < K_dim; k0 += kTcKChunk) {
-          const int total_vecs = cols * 16;
-          for (int idx = tid; idx < total_vecs; idx += 128) {
-            const int c = idx >> 4;
-            const int v = idx & 15;
-            const int pair_idx = pair_smem[c];
-            const __nv_bfloat16* src = kIsUp ? (p.x + static_cast<int64_t>(pair_idx / p.topk) * p.K + k0)
-                                             : (p.h + static_cast<int64_t>(pair_idx) * p.I + k0);
-            *reinterpret_cast<uint4*>(act_smem[c] + (v << 3)) =
-                *reinterpret_cast<const uint4*>(src + (v << 3));
+        if constexpr (kMaxNT == 1) {
+          // Low-register single-stage loop for M <= 8 (highest occupancy on small-M latency).
+          for (int k0 = 0; k0 < K_dim; k0 += kTcKChunk) {
+            const int total_vecs = cols * 16;
+            for (int idx = tid; idx < total_vecs; idx += 128) {
+              const int c = idx >> 4;
+              const int v = idx & 15;
+              const int pair_idx = pair_smem[c];
+              const __nv_bfloat16* src = kIsUp ? (p.x + static_cast<int64_t>(pair_idx / p.topk) * p.K + k0)
+                                               : (p.h + static_cast<int64_t>(pair_idx) * p.I + k0);
+              *reinterpret_cast<uint4*>(act_smem[0][c] + (v << 3)) =
+                  *reinterpret_cast<const uint4*>(src + (v << 3));
+            }
+            __syncthreads();
+#pragma unroll
+            for (int m = 0; m < kTilesPerWarp; ++m) {
+              bf16_mma_tile16<kSwizzled, kPassCap, kNT>(
+                  acc[m], W, S, e, warp_row0 + m * 16, N_dim, row_w_stride, n_groups,
+                  k0, cols, g, t, act_smem[0]);
+            }
+            __syncthreads();
           }
-          __syncthreads();
-
+        } else {
+          // Software-pipelined weight prefetch + 2-stage cp.async activations for M >= 9.
+          stage_act(0, 0);
+          uint4 u0_cur[kTilesPerWarp], u1_cur[kTilesPerWarp];
+          uint32_t s0_cur[kTilesPerWarp], s1_cur[kTilesPerWarp];
 #pragma unroll
           for (int m = 0; m < kTilesPerWarp; ++m) {
-            bf16_mma_tile16<kSwizzled, kPassCap, kNT>(
-                acc[m], W, S, e, warp_row0 + m * 16, N_dim, row_w_stride, n_groups,
-                k0, cols, g, t, act_smem);
+            bf16_load_w_chunk<kSwizzled>(u0_cur[m], u1_cur[m], s0_cur[m], s1_cur[m],
+                                         W, S, e, warp_row0 + m * 16, N_dim, row_w_stride, n_groups, 0, g, t);
           }
-          __syncthreads();
-        }
+
+          const int n_chunks = K_dim / kTcKChunk;
+          for (int ch = 0; ch < n_chunks; ++ch) {
+            const int st = ch & 1;
+            if (ch + 1 < n_chunks) {
+              stage_act(st ^ 1, (ch + 1) * kTcKChunk);
+              asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+              asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncthreads();
+
+            uint4 u0_nxt[kTilesPerWarp], u1_nxt[kTilesPerWarp];
+            uint32_t s0_nxt[kTilesPerWarp], s1_nxt[kTilesPerWarp];
+            if (ch + 1 < n_chunks) {
+#pragma unroll
+              for (int m = 0; m < kTilesPerWarp; ++m) {
+                bf16_load_w_chunk<kSwizzled>(u0_nxt[m], u1_nxt[m], s0_nxt[m], s1_nxt[m],
+                                             W, S, e, warp_row0 + m * 16, N_dim, row_w_stride, n_groups,
+                                             (ch + 1) * kTcKChunk, g, t);
+              }
+            }
 
 #pragma unroll
-        for (int m = 0; m < kTilesPerWarp; ++m) {
-          const int r0 = warp_row0 + m * 16 + g;
-          const int r1 = r0 + 8;
-#pragma unroll
-          for (int nt = 0; nt < kNT; ++nt) {
-            const int c0 = nt * 8 + 2 * t;
-            const int c1 = c0 + 1;
-            if (c0 < cols) {
-              const int p0 = pair_smem[c0];
-              if constexpr (kIsUp) {
-                p.h[static_cast<int64_t>(p0) * p.I + r0] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][0], p.clamp_scale, p.inv_clamp_scale));
-                p.h[static_cast<int64_t>(p0) * p.I + r1] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][2], p.clamp_scale, p.inv_clamp_scale));
-              } else {
-                p.y_pairs[static_cast<int64_t>(p0) * p.K + r0] = __float2bfloat16_rn(acc[m][nt][0]);
-                p.y_pairs[static_cast<int64_t>(p0) * p.K + r1] = __float2bfloat16_rn(acc[m][nt][2]);
-              }
+            for (int m = 0; m < kTilesPerWarp; ++m) {
+              bf16_mma_loaded<kPassCap, kNT>(acc[m], u0_cur[m], u1_cur[m], s0_cur[m], s1_cur[m],
+                                             cols, g, t, act_smem[st]);
+              u0_cur[m] = u0_nxt[m];
+              u1_cur[m] = u1_nxt[m];
+              s0_cur[m] = s0_nxt[m];
+              s1_cur[m] = s1_nxt[m];
             }
-            if (c1 < cols) {
-              const int p1 = pair_smem[c1];
-              if constexpr (kIsUp) {
-                p.h[static_cast<int64_t>(p1) * p.I + r0] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][1], p.clamp_scale, p.inv_clamp_scale));
-                p.h[static_cast<int64_t>(p1) * p.I + r1] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][3], p.clamp_scale, p.inv_clamp_scale));
-              } else {
-                p.y_pairs[static_cast<int64_t>(p1) * p.K + r0] = __float2bfloat16_rn(acc[m][nt][1]);
-                p.y_pairs[static_cast<int64_t>(p1) * p.K + r1] = __float2bfloat16_rn(acc[m][nt][3]);
-              }
-            }
+            __syncthreads();
           }
         }
+
+        // Reuse act_smem[0] as warp-local coalesced uint4 staging buffer: [4 warps][8 cols][16 bf16] = 1024 B <= 2176 B.
+        __nv_bfloat16 (*out_bf)[8][16] = reinterpret_cast<__nv_bfloat16 (*)[8][16]>(&act_smem[0][0][0]);
+#pragma unroll
+        for (int m = 0; m < kTilesPerWarp; ++m) {
+          const int row_base = warp_row0 + m * 16;
+#pragma unroll
+          for (int nt = 0; nt < kNT; ++nt) {
+            if (nt * 8 >= cols) break;
+            const int c_even = nt * 8 + 2 * t;
+            const int c_odd = c_even + 1;
+            if (c_even < cols) {
+              if constexpr (kIsUp) {
+                out_bf[warp][2 * t][g] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][0], p.clamp_scale, p.inv_clamp_scale));
+                out_bf[warp][2 * t][g + 8] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][2], p.clamp_scale, p.inv_clamp_scale));
+              } else {
+                out_bf[warp][2 * t][g] = __float2bfloat16_rn(acc[m][nt][0]);
+                out_bf[warp][2 * t][g + 8] = __float2bfloat16_rn(acc[m][nt][2]);
+              }
+            }
+            if (c_odd < cols) {
+              if constexpr (kIsUp) {
+                out_bf[warp][2 * t + 1][g] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][1], p.clamp_scale, p.inv_clamp_scale));
+                out_bf[warp][2 * t + 1][g + 8] = __float2bfloat16_rn(clamped_relu2(acc[m][nt][3], p.clamp_scale, p.inv_clamp_scale));
+              } else {
+                out_bf[warp][2 * t + 1][g] = __float2bfloat16_rn(acc[m][nt][1]);
+                out_bf[warp][2 * t + 1][g + 8] = __float2bfloat16_rn(acc[m][nt][3]);
+              }
+            }
+            __syncwarp();
+            const int local_c = min(8, cols - nt * 8);
+            if (lane < local_c * 2) {
+              const int lc = lane >> 1;
+              const int half = (lane & 1) * 8;
+              const int pair_idx = pair_smem[nt * 8 + lc];
+              __nv_bfloat16* dst = kIsUp ? (p.h + static_cast<int64_t>(pair_idx) * p.I + row_base + half)
+                                         : (p.y_pairs + static_cast<int64_t>(pair_idx) * p.K + row_base + half);
+              *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(out_bf[warp][lc] + half);
+            }
+            __syncwarp();
+          }
+        }
+        __syncthreads();  // Finish reading pair_smem and using act_smem[0] before next base/d iteration overwrites them.
       };
 
       if constexpr (kMaxNT == 1) {

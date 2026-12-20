@@ -149,14 +149,66 @@ struct PrepParams {
 };
 
 __global__ void __launch_bounds__(128) gdp_decode_prep_kernel(const PrepParams p) {
+  __shared__ __align__(16) union {
+    uint32_t cs[512 * 3 / 2];  // 3072 bytes for coalesced [512, 3] conv transpose
+    float red[4][16][8];       // 2048 bytes for TC w_db Split-K reduction
+  } sm_u;
   const int pid = blockIdx.x;
   if (pid < p.num_gemv_blocks) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (p.T > 4 && (p.H_in & 63) == 0 && (p.N_db & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(p.w_db) & 3) == 0) && ((p.stride_wdb & 1) == 0) &&
+        ((reinterpret_cast<uintptr_t>(p.hidden) & 3) == 0) && ((p.stride_h & 1) == 0)) {
+      const int g = lane >> 2;
+      const int t = lane & 3;
+      const int n_m_tiles = (p.T + 15) >> 4;
+      const int n_tile = pid / n_m_tiles;
+      const int m_tile = pid % n_m_tiles;
+      const int n0 = n_tile * 8;
+      const int m0 = m_tile * 16;
+      if (n0 >= p.N_db) return;
+      float d[4] = {0.f, 0.f, 0.f, 0.f};
+      const __nv_bfloat16* wp_base = p.w_db + static_cast<int64_t>(n0 + g) * p.stride_wdb;
+      const __nv_bfloat16* hp0_base = (m0 + g < p.T) ? (p.hidden + static_cast<int64_t>(m0 + g) * p.stride_h) : nullptr;
+      const __nv_bfloat16* hp1_base = (m0 + g + 8 < p.T) ? (p.hidden + static_cast<int64_t>(m0 + g + 8) * p.stride_h) : nullptr;
+      for (int k0 = warp * 64; k0 < p.H_in; k0 += 256) {
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+          const int ko = k0 + ks * 16;
+          const uint32_t b0 = __ldg(reinterpret_cast<const uint32_t*>(wp_base + ko + 2 * t));
+          const uint32_t b1 = __ldg(reinterpret_cast<const uint32_t*>(wp_base + ko + 8 + 2 * t));
+          const uint32_t a0 = hp0_base ? __ldg(reinterpret_cast<const uint32_t*>(hp0_base + ko + 2 * t)) : 0u;
+          const uint32_t a1 = hp1_base ? __ldg(reinterpret_cast<const uint32_t*>(hp1_base + ko + 2 * t)) : 0u;
+          const uint32_t a2 = hp0_base ? __ldg(reinterpret_cast<const uint32_t*>(hp0_base + ko + 8 + 2 * t)) : 0u;
+          const uint32_t a3 = hp1_base ? __ldg(reinterpret_cast<const uint32_t*>(hp1_base + ko + 8 + 2 * t)) : 0u;
+          asm volatile(
+              "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+              "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+              : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+      }
+      sm_u.red[warp][g][2 * t] = d[0];
+      sm_u.red[warp][g][2 * t + 1] = d[1];
+      sm_u.red[warp][g + 8][2 * t] = d[2];
+      sm_u.red[warp][g + 8][2 * t + 1] = d[3];
+      __syncthreads();
+      const int tn = min(16, p.T - m0);
+      if (threadIdx.x < static_cast<unsigned>(tn * 8)) {
+        const int m = threadIdx.x >> 3;
+        const int c = threadIdx.x & 7;
+        const float tot = sm_u.red[0][m][c] + sm_u.red[1][m][c] + sm_u.red[2][m][c] + sm_u.red[3][m][c];
+        p.db_out[static_cast<int64_t>(m0 + m) * p.stride_dbout + n0 + c] = f32_to_bf16(tot);
+      }
+      return;
+    }
+#endif
     // GEMV/small-M matrix multiply: hidden [T, H_in] @ w_db^T [H_in, N_db]
     const int n_tiles_m = (p.T + kGemvTileM - 1) / kGemvTileM;
     const int row_blk = pid / n_tiles_m;
     const int m_tile = pid % n_tiles_m;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
     const int row = row_blk * kGemvWarps + warp;
     if (row >= p.N_db) return;
 
@@ -197,7 +249,7 @@ __global__ void __launch_bounds__(128) gdp_decode_prep_kernel(const PrepParams p
   }
 
   // Vectorized Conv1d + SiLU blocks: 128 threads x 4 channels/thread = 512 channels/block
-  __shared__ __align__(16) uint32_t cs_smem[512 * 3 / 2];  // 3072 bytes for coalesced [512, 3] transpose
+  uint32_t* cs_smem = sm_u.cs;
   const int c_pid = pid - p.num_gemv_blocks;
   const int b = c_pid / p.num_conv_blocks_per_seq;
   const int c_blk = c_pid % p.num_conv_blocks_per_seq;
@@ -949,7 +1001,13 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_decode_prep(
     p.db_out = reinterpret_cast<__nv_bfloat16*>(db_out.data_ptr());
     p.stride_h = hidden->stride(0); p.stride_wdb = w_db->stride(0); p.stride_dbout = db_out.stride(0);
     p.H_in = H_in; p.N_db = N_db;
-    p.num_gemv_blocks = ((T + kGemvTileM - 1) / kGemvTileM) * ((N_db + kGemvWarps - 1) / kGemvWarps);
+    const bool use_tc_wdb =
+        (T > 4) && ((H_in & 63) == 0) && ((N_db & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(p.w_db) & 3) == 0) && ((p.stride_wdb & 1) == 0) &&
+        ((reinterpret_cast<uintptr_t>(p.hidden) & 3) == 0) && ((p.stride_h & 1) == 0);
+    p.num_gemv_blocks = use_tc_wdb
+        ? ((N_db / 8) * ((T + 15) / 16))
+        : (((T + kGemvTileM - 1) / kGemvTileM) * ((N_db + kGemvWarps - 1) / kGemvWarps));
   }
   p.num_conv_blocks_per_seq = (D + kPrepConvBlock - 1) / kPrepConvBlock;
   gdp_decode_prep_kernel<<<dim3(static_cast<unsigned>(p.num_gemv_blocks + B * p.num_conv_blocks_per_seq)),

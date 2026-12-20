@@ -172,10 +172,17 @@ class ShortlistHead:
     def _shortlist(self, x: torch.Tensor, logits: torch.Tensor, r: int) -> tuple[torch.Tensor, torch.Tensor]:
         """The shortlist's global ids [M, r] and their logits by the target head's FP8 rows, without the
         common weight scale (an MXFP8 head's per-block scales are applied) [M, r]."""
-        cand = self._global(logits.topk(r, dim=-1).indices)
-        rows = self.source.weight[cand].float()  # [M, r, K] of the target's head
         scale = _weight_scale(self.source)
-        if _is_mxfp8_scale(self.source, scale):
+        is_mxfp8 = _is_mxfp8_scale(self.source, scale)
+        w = self.source.weight
+        ws = scale if is_mxfp8 else None
+        if logits.is_cuda:
+            from hibana.kernels.shortlist_rescore import can_shortlist_rescore, shortlist_rescore
+            if can_shortlist_rescore(logits, x, w, ws, self.ids, r):
+                return shortlist_rescore(logits, x, w, ws, self.ids, r)
+        cand = self._global(logits.topk(r, dim=-1).indices)
+        rows = w[cand].float()  # [M, r, K] of the target's head
+        if is_mxfp8:
             from hibana.kernels.mxfp8 import e8m0_to_f32
             m, cr, k = rows.shape
             rows = (rows.view(m, cr, k // 32, 32) * e8m0_to_f32(scale[cand])[..., None]).reshape(m, cr, k)
