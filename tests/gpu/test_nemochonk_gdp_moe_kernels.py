@@ -377,6 +377,64 @@ def test_k8_k12_r3_r4_mxfp8_router_rmsnorm_and_95b_dims(monkeypatch):
                                       torch.sigmoid(torch.randn(32, 24, 3, device=dev)) * 0.3, initial_state=p95, initial_state_indices=torch.zeros(1, dtype=torch.int32, device=dev))).all()
 
 
+def test_k8_mxfp8_sm121_staged_and_bf16_staged_parity():
+    from hibana.kernels.mxfp8 import (
+        Mxfp8Linear,
+        clamped_relu2,
+        clamped_relu2_mxfp8,
+        mxfp8_small_m_cuda,
+        mxfp8_sm121_gemm_cuda,
+        quantize_mxfp8,
+        quantize_mxfp8_linear_cuda,
+        sm121_enabled,
+    )
+
+    torch.manual_seed(2027)
+    dev = "cuda"
+    # 1. Bit-exactness of quant_mxfp8_linear_cuda vs Triton quantize_mxfp8(swizzled=False)
+    for M, K in ((1, 3072), (17, 768), (32, 4096), (64, 3072)):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 2.0
+        if M >= 2:
+            x[0].zero_()
+        q_cu, s_cu = quantize_mxfp8_linear_cuda(x)
+        q_tr, s_tr = quantize_mxfp8(x, swizzled=False)
+        assert torch.equal(s_cu, s_tr) and torch.equal(q_cu.view(torch.uint8), q_tr.view(torch.uint8))
+
+    # 2. 100%-BF16-act staged TC kernel across M=4..32, aligned & odd N, BF16/FP32, with/without clamped_relu2
+    for M, N, K in ((4, 768, 3072), (8, 4096, 3072), (16, 515, 256), (17, 3072, 768), (32, 768, 3072)):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 0.5
+        lin = Mxfp8Linear.from_bf16(torch.randn((N, K), dtype=torch.bfloat16, device=dev) * 0.05)
+        ref = x.float() @ lin.dequantize().T
+        for act in (False, True):
+            exp = ref_clamped_relu2(ref, 16.0) if act else ref
+            for odt in (torch.bfloat16, torch.float32):
+                got = mxfp8_small_m_cuda(x, lin.weight, lin.weight_scale, act_relu2=act, clamp_scale=16.0, out_dtype=odt)
+                assert got.dtype == odt and _cos(got, exp) > 0.9995
+
+    if not sm121_enabled():
+        return
+
+    # 3. Native SM121 MXFP8 staged kernel (M=1..64): parity vs torch._scaled_mm & bit-exact fused clamped_relu2->MXFP8
+    for M, N, K in ((1, 4096, 3072), (16, 512, 3072), (17, 768, 3072), (32, 4096, 3072), (33, 3072, 768), (64, 512, 3072), (64, 3072, 4096)):
+        x = torch.randn((M, K), dtype=torch.bfloat16, device=dev) * 0.5
+        lin = Mxfp8Linear.from_bf16(torch.randn((N, K), dtype=torch.bfloat16, device=dev) * 0.05)
+        xq_sw, xs_sw = quantize_mxfp8(x, swizzled=True)
+        xq_l, xs_l = quantize_mxfp8_linear_cuda(x)
+        ref_bf16 = lin.forward_quantized(xq_sw, xs_sw, out_dtype=torch.bfloat16)
+        ref_fp32 = lin.forward_quantized(xq_sw, xs_sw, out_dtype=torch.float32)
+        got_bf16 = lin.forward_quantized(xq_l, xs_l, out_dtype=torch.bfloat16)
+        got_fp32 = lin.forward_quantized(xq_l, xs_l, out_dtype=torch.float32)
+        assert got_bf16.dtype == torch.bfloat16 and got_fp32.dtype == torch.float32
+        assert (got_bf16.float() - ref_bf16.float()).norm() / ref_bf16.float().norm().clamp_min(1e-6) < 1e-3
+        assert (got_fp32 - ref_fp32).norm() / ref_fp32.norm().clamp_min(1e-6) < 1e-3
+        # Fused clamped_relu2 -> BF16 (out_mode=2) and fused clamped_relu2 -> MXFP8 (out_mode=3)
+        r2_bf16, _ = mxfp8_sm121_gemm_cuda(xq_l, xs_l, lin.weight, lin.weight_scale, out_mode=2, clamp_scale=16.0)
+        assert _cos(r2_bf16, clamped_relu2(got_bf16, 16.0)) > 0.99999
+        hq_exp, hs_exp = clamped_relu2_mxfp8(got_bf16, clamp_scale=16.0, swizzled=False)
+        hq_got, hs_got = _cg(lambda: lin.forward_quantized_relu2_mxfp8(xq_l, xs_l, clamp_scale=16.0))
+        assert torch.equal(hs_got, hs_exp) and torch.equal(hq_got.view(torch.uint8), hq_exp.view(torch.uint8))
+
+
 @pytest.mark.parametrize("batch,steps,keep,budget,per_req,n_live", [(4, 6, 4, 48, 16, None), (8, 6, 4, 48, 16, None), (1, 1, 2, 18, 16, None),
                                                                  (16, 4, 6, 128, 24, 9), (16, 4, 6, 128, 24, 11), (16, 4, 6, 128, 24, 13)])
 def test_k10_route_budget_strict_skew_and_negative_underflow(batch, steps, keep, budget, per_req, n_live):
