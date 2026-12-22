@@ -24,7 +24,7 @@ W3_EXPERT_CODEBOOKS_SHA256 = "ce83d646585b2cf4de1afec6b1793a52f805be2a8fd1112f37
 STOP_TOKEN_IDS = (2,)  # </s> in tekken.json
 TEXT_TOKENS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")  # special tokens decoded for MistralParser
 FIRST_TEXT_TOKEN = 1000  # ids below are Tekken's 1,000 special tokens
-TEMPLATE_EFFORTS = {"minimal": "low", "low": "low", "medium": "low", "high": "high", "xhigh": "max", "max": "max"}
+TEMPLATE_EFFORTS = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
 
 HIDDEN_SIZE, INTERMEDIATE_SIZE, VOCAB_SIZE, RMS_NORM_EPS, MAX_POSITION_EMBEDDINGS = 3072, 12288, 262_144, 1e-5, 1_048_576
 HYBRID_LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"

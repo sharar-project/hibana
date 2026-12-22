@@ -135,7 +135,7 @@ class VerifyGraphs:
 
             def body():
                 out = self.ex.model.forward(st["tokens"], st["ctx"])
-                st["norm"] = out["norm"]
+                st["norm"] = out.get("mtp_hidden", out["norm"])
                 st["features"] = out.get("features")
                 logits = self.ex.model.logits(out["norm"])
                 st["argmax"] = logits.argmax(-1)
@@ -151,7 +151,7 @@ class VerifyGraphs:
         out = self.ex.model.forward(st["tokens"], st["ctx_sparse"])
         # keep the selecting graph's own queries buffer: the pick layer signals before the copy into st["features"]
         st["selecting_queries"] = (out.get("features") or {}).get("queries")
-        st["norm"].copy_(out["norm"])
+        st["norm"].copy_(out.get("mtp_hidden", out["norm"]))
         for lid, rows in (out.get("features") or {}).items():
             st["features"][lid].copy_(rows)
         if (into := getattr(self.ex.model, "logits_into", None)) is not None:
@@ -348,7 +348,7 @@ class RaggedVerifyGraphs:
                     out = self.ex.model.forward(st["tokens"], st["ctx"])
                     logits = self.ex.model.logits(out["norm"])
                     o = self._bucket_outputs(b, out, logits)
-                    st["norm"] = torch.index_select(out["norm"], 0, st["unpack"], out=o["norm"])
+                    st["norm"] = torch.index_select(out.get("mtp_hidden", out["norm"]), 0, st["unpack"], out=o["norm"])
                     st["features"] = {lid: torch.index_select(f, 0, st["unpack"], out=o["features"][lid])
                                       for lid, f in (out.get("features") or {}).items()}
                     st["logits"] = o["logits"][:logits.shape[0]]

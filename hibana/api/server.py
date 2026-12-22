@@ -244,11 +244,15 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     async def health():
         return JSONResponse({"status": "ok" if engine.healthy else "unavailable", "uptime_seconds": time.time() - started}, status_code=200 if engine.healthy else 503)
 
+    alias_list = [a.strip() for a in str(response_model).split(",") if a.strip()] or [MODEL_ID]
+    response_model = alias_list[0]
+
     @app.get("/v1/models")
     async def models():
-        return {"object": "list", "data": [{"id": response_model, "object": "model", "owned_by": "hibana",
+        return {"object": "list", "data": [{"id": mid, "object": "model", "owned_by": "hibana",
                                           "root": MODEL_ID,
-                                          "max_model_len": describe.get("context_length", targets.DEFAULT_TARGET.context_length)}]}
+                                          "max_model_len": describe.get("context_length", targets.DEFAULT_TARGET.context_length)}
+                                         for mid in alias_list]}
 
     @app.get("/get_server_info")
     @app.get("/describe")
@@ -456,11 +460,20 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         # Without max_tokens (or max_completion_tokens) a reply may run to the end of the context window, as in the
         # OpenAI API, vLLM and SGLang: a fixed default cut off clients that leave it unset (Aider) mid-thought.
         limit = describe.get("context_length", targets.DEFAULT_TARGET.context_length)
-        if "temperature" not in body and "temperature" not in (body.get("sampling_params") or {}):
-            # OpenAI's default temperature. top_p 0.95 and top_k 20 are Hibana's defaults, not every checkpoint's
-            # generation_config: the fused sampled verify needs a top_k. OpenCode sends no sampling fields; greedy
-            # thinking looped to max_tokens in its runs.
+        # MISTRAL_DEFAULTS_APPLIED: official Mistral 5 Nano card (temp=1.0, top_p=1.0, top_k=-1, min_p=0.005)
+        sp_in = body.get("sampling_params") or {}
+        if "temperature" not in body and "temperature" not in sp_in:
             body = {**body, "temperature": 1.0}
+        if chat_format == "mistral":
+            defaults = {}
+            if "top_p" not in body and "top_p" not in sp_in:
+                defaults["top_p"] = 1.0
+            if "top_k" not in body and "top_k" not in sp_in:
+                defaults["top_k"] = -1
+            if "min_p" not in body and "min_p" not in sp_in:
+                defaults["min_p"] = 0.005
+            if defaults:
+                body = {**body, **defaults}
         params = _sampling_from(body, max_default=max(1, limit - len(ids)))
         params.message_boundary = boundary
         if spec is not None:
@@ -634,6 +647,10 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
         # generation_config: the fused sampled verify needs a top_k. Claude Code sends no sampling fields; greedy
         # thinking looped to max_tokens in its sessions.
         sampling.setdefault("temperature", 1.0)
+        if chat_format == "mistral":
+            sampling.setdefault("top_p", 1.0)
+            sampling.setdefault("top_k", -1)
+            sampling.setdefault("min_p", 0.005)
         params = _sampling_from({**sampling, "max_tokens": max_tokens})
         params.message_boundary = boundary
         if forced is not None:

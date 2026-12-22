@@ -770,7 +770,7 @@ class Executor:
             self._chunk_checkpoint(req, req.prefill_pos + n_new)
         if self.spec is not None:
             for i, (req, n_new) in enumerate(chunks):
-                rows = {"norm": out["norm"][cu[i]:cu[i + 1]]}
+                rows = {"norm": out.get("mtp_hidden", out["norm"])[cu[i]:cu[i + 1]]}
                 if "features" in out:
                     rows["features"] = {lid: value[cu[i]:cu[i + 1]] for lid, value in out["features"].items()}
                 self.spec.ingest_prefill(req, self._model_ids(req, req.prefill_ids[req.prefill_pos:req.prefill_pos + n_new]),
@@ -797,7 +797,7 @@ class Executor:
         self.state.commit_prefill(req, end)
         self._chunk_checkpoint(req, end)
         if self.spec is not None:
-            self.spec.ingest_prefill(req, new_ids, start, out)
+            self.spec.ingest_prefill(req, new_ids, start, {"norm": out.get("mtp_hidden", out["norm"]), **({"features": out["features"]} if "features" in out else {})})
         self.state.checkpoint(req, end)  # the drafter ingested the chunk: its snapshots go in, the lock moves
         token = None
         if end == n:
@@ -944,7 +944,7 @@ class Executor:
             for r in reqs:
                 self.state.commit(r, 1)
             layers = {lid: value.unsqueeze(1) for lid, value in out.get("features", {}).items()}
-            self.spec.proposer.accepted_batch(reqs, pending, VerifiedFeatures(norm=out["norm"].unsqueeze(1), layers=layers or None))
+            self.spec.proposer.accepted_batch(reqs, pending, VerifiedFeatures(norm=out.get("mtp_hidden", out["norm"]).unsqueeze(1), layers=layers or None))
             for r, tok, lp in zip(reqs, next_tokens, logprobs):
                 self.spec.start(r, int(tok))
                 r.push(int(tok), lp[0] if lp else None)
@@ -953,7 +953,7 @@ class Executor:
             pending = r.output_ids[-1]
             self.state.commit(r, 1)
             if self.spec is not None:
-                rows = {"norm": out["norm"][i:i + 1]}
+                rows = {"norm": out.get("mtp_hidden", out["norm"])[i:i + 1]}
                 if "features" in out:
                     rows["features"] = {lid: value[i:i + 1] for lid, value in out["features"].items()}
                 self.spec.ingest_prefill(r, [pending], r.committed_len - 1, rows)

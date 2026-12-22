@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import torch
@@ -13,7 +14,7 @@ from hibana import kernels
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.engine.contracts import ForwardResult
-from hibana.kernels import nf12, w3, w3_moe
+from hibana.kernels import nf12, q8g32_asym, w3, w3_moe
 from hibana.kernels.dsa_indexer import INDEX_TOPK
 from hibana.kernels.mxfp8 import Mxfp8Linear, sm121_enabled, quantize_mxfp8
 from hibana.model.gdn_plan import prepare_gdn_prefill
@@ -32,7 +33,7 @@ from hibana.model.nemochonk.extras import NemoChonkExtras
 from hibana.model.nemochonk.gdp import NemoChonkGdp
 from hibana.model.nemochonk.moe import NemoChonkDenseFfn, NemoChonkShortcutMoe
 from hibana.model.nemochonk.vision import PixtralVision
-from hibana.model.nemochonk.wide_residual import WideResidualConnection, WideResidualReadout, wide_write_read_norm
+from hibana.model.nemochonk.wide_residual import WideResidualConnection, WideResidualReadout, rms_norm, wide_write_read_norm
 from hibana.target import NEMOCHONK, Target
 from hibana.weights.mistral import MistralWeights
 
@@ -183,14 +184,49 @@ class NemoChonkDecoderBlock(nn.Module):
         self, streams: torch.Tensor, block_input: tuple, ctx: ForwardContext,
         next_block: NemoChonkDecoderBlock | None, readout: WideResidualReadout,
         final_norm: nn.Parameter, eps: float, *, capture: bool = False,
+        dual: tuple | None = None,
     ):
         t = streams.shape[0]
         (mixer_in, mixer_q), moe_res = block_input
-        mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
 
         if self.ffn_connection is None:
+            mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
             return self._write_and_read_next(streams, self.attention_connection, mixer_out, None, next_block, readout, final_norm, eps, capture=capture)
 
+        use_dual = (
+            dual is not None
+            and self.shortcut_moe is not None
+            and moe_res is not None
+            and not capture
+            and streams.is_cuda
+            and 1 <= t <= dual[3]
+        )
+        if use_dual:
+            moe_stream, ev_fork, ev_join = dual[0], dual[1], dual[2]
+            cur = torch.cuda.current_stream(streams.device)
+            ev_fork.record(cur)
+            moe_stream.wait_event(ev_fork)
+            moe_res[0].record_stream(moe_stream)
+            if moe_res[1] is not None:
+                for x in moe_res[1]:
+                    if isinstance(x, torch.Tensor):
+                        x.record_stream(moe_stream)
+            with torch.cuda.stream(moe_stream):
+                extra = self.shortcut_moe.forward_routed(moe_res[0], ctx, prequantized=moe_res[1])
+                ev_join.record(moe_stream)
+            mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
+            ffn_quant = self._ffn_can_quantize(t)
+            streams, (ffn_in, ffn_q), _ = self.attention_connection.write_and_read_norm(
+                streams, mixer_out, self.ffn_connection.read_logits, self.ffn_norm,
+                eps1=eps, quantize1=ffn_quant, store_normed1=not ffn_quant,
+                swizzle_scales=not self._linear_scales(streams), inplace_write=not capture,
+            )
+            ffn_out = self.shortcut_moe.forward_shared(ffn_in, prequantized=ffn_q)
+            cur.wait_event(ev_join)
+            extra.record_stream(cur)
+            return self._write_and_read_next(streams, self.ffn_connection, ffn_out, extra, next_block, readout, final_norm, eps, capture=capture)
+
+        mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
         ffn_quant = self._ffn_can_quantize(t)
         streams, (ffn_in, ffn_q), _ = self.attention_connection.write_and_read_norm(
             streams, mixer_out, self.ffn_connection.read_logits, self.ffn_norm,
@@ -224,10 +260,20 @@ class NemoChonk(nn.Module):
         self.lm_head: Mxfp8Linear | None = None
         self.lm_head_w3: w3.W3Weight | None = None
         self.output_nf12: nf12.Nf12 | None = None
+        self.output_q8: q8g32_asym.Q8G32Asym | None = None
+        self.fc_3tap_q8: q8g32_asym.Q8G32Asym | None = None
+        self.fc_3tap_bf16: torch.Tensor | None = None
+        self._unit_ones = nn.Parameter(torch.ones((self.hidden_size,), dtype=torch.bfloat16), requires_grad=False)
         self.w3_identity: str | None = None
         self.arithmetic_identity = arithmetic_identity(current(), target.experts_per_token)
-        self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format == "bf16" else None
+        self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format in ("bf16", "q8asym") else None
         self.wide_residual_readout = WideResidualReadout(self.num_streams)
+        self._dual_enabled = os.environ.get("HIBANA_DUAL_STREAM", "1") not in ("0", "false", "False")
+        self._dual_max_t = int(os.environ.get("HIBANA_DUAL_MAX_T", "8"))
+        self._dual = (
+            (torch.cuda.Stream(device=self.device), torch.cuda.Event(), torch.cuda.Event(), self._dual_max_t)
+            if (self._dual_enabled and self.device.type == "cuda") else None
+        )
 
         attn_ids = set(target.attention_layer_ids)
         self.layers = nn.ModuleList([
@@ -287,14 +333,33 @@ class NemoChonk(nn.Module):
 
         block_input = self.layers[0].read_entry(streams, self.norm_eps)
         normed_out = None
+        use_3tap = self.fc_3tap_bf16 is not None
+        tap0 = None
+        tap1 = None
         for i, block in enumerate(self.layers):
+            if use_3tap:
+                if i == 3:
+                    tap0 = block_input[0][0]
+                elif i == 21:
+                    tap1 = block_input[0][0]
             next_block = self.layers[i + 1] if i + 1 < len(self.layers) else None
             streams, block_input, normed_out = block.forward(
                 streams, block_input, ctx, next_block, self.wide_residual_readout, self.norm, self.norm_eps, capture=capture,
+                dual=self._dual,
             )
             if capture:
                 out["layers"].append((streams, None))
         out["norm"] = normed_out
+        if use_3tap and tap0 is not None and tap1 is not None:
+            t0 = rms_norm(tap0, self._unit_ones, eps=self.norm_eps)
+            t1 = rms_norm(tap1, self._unit_ones, eps=self.norm_eps)
+            t2 = rms_norm(normed_out, self._unit_ones, eps=self.norm_eps)
+            h_cat = torch.cat((t0, t1, t2), dim=-1)
+            if self.fc_3tap_q8 is not None and 1 <= h_cat.shape[0] <= q8g32_asym.MAX_ROWS and h_cat.is_cuda:
+                delta = q8g32_asym.linear(h_cat, self.fc_3tap_q8)
+            else:
+                delta = F.linear(h_cat, self.fc_3tap_bf16)
+            out["mtp_hidden"] = normed_out + delta
         return out
 
     @torch.inference_mode()
@@ -331,6 +396,14 @@ class NemoChonk(nn.Module):
         if self.output_weight is None:
             raise RuntimeError("NemoChonk output head has not been loaded")
         x = normed.to(self.output_weight.dtype) if normed.dtype != self.output_weight.dtype else normed
+        if self.output_q8 is not None and 1 <= t <= q8g32_asym.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16:
+            if out is not None and out.dtype == torch.float32:
+                return q8g32_asym.linear(x, self.output_q8, out_fp32=True, out=out)
+            y = q8g32_asym.linear(x, self.output_q8, out_fp32=True)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
         if self.output_nf12 is not None and 1 <= t <= nf12.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16:
             if out is not None and out.dtype == torch.float32:
                 return nf12.nf12_linear(x, self.output_nf12, out_fp32=True, out=out)
@@ -695,6 +768,9 @@ def load_nemochonk(snap: Path | str, target: Target = NEMOCHONK, device: torch.d
     trunk = "bf16" if (use_w3 and cfg.nemochonk_trunk == "nf12") else cfg.nemochonk_trunk
     if trunk == "nf12" and model.output_weight is not None and model.output_weight.is_cuda and model.hidden_size % nf12.CHUNK == 0:
         model.output_nf12 = nf12.copy(model.output_weight.data)
+    if model.lm_head_format == "q8asym" and model.output_weight is not None and model.output_weight.is_cuda and model.hidden_size % 32 == 0:
+        model.output_q8 = q8g32_asym.pack(model.output_weight.data)
+        model.output_nf12 = None
     for block in model.layers:
         if isinstance(block.mixer, NemoChonkGdp):
             block.mixer.pack_fused_projections(trunk=trunk)

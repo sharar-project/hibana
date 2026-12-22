@@ -25,7 +25,8 @@ def draft_argmax(head, hidden: torch.Tensor) -> torch.Tensor:
     return head.draft_head.argmax(head.head_input(hidden))
 
 
-CANDIDATES = 16  # a sampled MTP draft's law lives on the draft head's 16 best tokens (the 2-bit head's rescored shortlist)
+import os as _os
+CANDIDATES = int(_os.environ.get("HIBANA_MTP_CANDIDATES", "16"))  # a sampled MTP draft's law lives on the draft head's 16 best tokens (the 2-bit head's rescored shortlist)
 
 
 def draft_rows(requests, depth: int, width: int, device):

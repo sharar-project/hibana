@@ -8,9 +8,9 @@ import torch.nn.functional as F
 
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
-from hibana.kernels import nf12, w3, w3_moe
+from hibana.kernels import nf12, q8g32_asym, w3, w3_moe
 from hibana.kernels.mxfp4_moe import BUDGET_MAX_ROWS, mxfp4_moe, sigmoid_score_route, sigmoid_score_route_budget
-from hibana.kernels.mxfp4_moe import swizzle_scales_inplace as _swizzle_inplace
+from hibana.kernels.mxfp4_moe import pack_s1_s2 as _pack_s1_s2, swizzle_scales_inplace as _swizzle_inplace, transpose_w2_col as _transpose_w2_col
 from hibana.kernels.mxfp8 import (
     Mxfp8Linear,
     can_sm121_mxfp8,
@@ -125,6 +125,8 @@ class NemoChonkShortcutMoe(nn.Module):
         self.gate_nf12: nf12.Nf12 | None = None
         self.routed_down_nf12: nf12.Nf12 | None = None
         self.routed_up_nf12: nf12.Nf12 | None = None
+        self.routed_down_q8: q8g32_asym.Q8G32Asym | None = None
+        self.routed_up_q8: q8g32_asym.Q8G32Asym | None = None
         self._gate_nf12_splits: int = 1
         self._down_nf12_splits: int = 1
         self._up_nf12_splits: int = 1
@@ -135,6 +137,8 @@ class NemoChonkShortcutMoe(nn.Module):
         for buf in ("w1", "s1", "w2", "s2"):
             self.register_buffer(buf, torch.empty(0, dtype=torch.uint8), persistent=False)
         self.scales_swizzled = False
+        self.w2_is_col = False
+        self.s1_s2: torch.Tensor | None = None
         self.shared_experts = NemoChonkDenseFfn(clamp_scale=self.clamp_scale)
 
     def ensure_expert_buffers(self, device: torch.device) -> None:
@@ -147,13 +151,23 @@ class NemoChonkShortcutMoe(nn.Module):
             self.scales_swizzled = False
 
     def swizzle_scales_inplace(self) -> bool:
-        """Pre-swizzle `s1`/`s2` in-place to SM120 128x4 layout per layer (0 persistent UMA)."""
+        """Pre-swizzle `s1` in-place and convert `w2`/`s2` in-place to column-major `w2_col`/`s2_col` (0 extra UMA)."""
         if self.scales_swizzled or self.s1.numel() == 0 or self.s2.numel() == 0 or not (self.s1.is_cuda and self.s2.is_cuda):
             return self.scales_swizzled
         if any(s.shape[1] % 128 or s.shape[2] % 4 for s in (self.s1, self.s2)):
             return False
+        import os as _os_s2
+        if _os_s2.environ.get("HIBANA_MXFP4_S2", "1") != "0" and self.s1.shape[2] == 24:
+            self.s1_s2 = _pack_s1_s2(self.s1)
         _swizzle_inplace(self.s1)
-        _swizzle_inplace(self.s2)
+        import os as _os
+        if _os.environ.get("HIBANA_NEMOCHONK_SPARSE_W2", "1") == "1" and self.latent_size % 256 == 0 and self.moe_intermediate_size % 256 == 0:
+            w2c, s2c = _transpose_w2_col(self.w2, self.s2)
+            self.w2 = w2c
+            self.s2 = s2c
+            self.w2_is_col = True
+        else:
+            _swizzle_inplace(self.s2)
         self.scales_swizzled = True
         return True
 
@@ -180,6 +194,15 @@ class NemoChonkShortcutMoe(nn.Module):
                 self.routed_up_nf12 = nf12.copy(up.data)
                 if self.routed_up_nf12 is not None:
                     self._up_nf12_splits = nf12.qkv_splits(self.hidden_size, self.latent_size, up.device)
+        elif trunk == "q8asym":
+            if self.gate_nf12 is None and self.gate_weight.is_cuda and self.hidden_size % nf12.CHUNK == 0:
+                self.gate_nf12 = nf12.copy(self.gate_weight.data)
+                if self.gate_nf12 is not None:
+                    self._gate_nf12_splits = nf12.qkv_splits(self.num_experts, self.hidden_size, self.gate_weight.device)
+            if self.routed_down_q8 is None and down is not None and down.is_cuda and self.hidden_size % 32 == 0:
+                self.routed_down_q8 = q8g32_asym.pack(down.data)
+            if self.routed_up_q8 is None and up is not None and up.is_cuda and self.latent_size % 32 == 0:
+                self.routed_up_q8 = q8g32_asym.pack(up.data)
 
     def _cap(self, rows: int, steps: int) -> int:
         return min(self.budget, max(self.MIN_CAP, self.per_request * (rows // steps))) if self.per_request else self.budget
@@ -204,9 +227,12 @@ class NemoChonkShortcutMoe(nn.Module):
         self, x: torch.Tensor, fp8_lin: Mxfp8Linear | None,
         bf16_w: nn.Parameter | None, w3_w: w3.W3Weight | None = None,
         nf12_w: nf12.Nf12 | None = None, nf12_splits: int = 1,
+        q8_w: q8g32_asym.Q8G32Asym | None = None,
         prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         t = x.shape[0]
+        if q8_w is not None and 1 <= t <= q8g32_asym.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16:
+            return q8g32_asym.linear(x, q8_w)
         if w3_w is not None and 1 <= t <= w3.NARROW_ROWS and w3.enabled():
             return w3.w3_linear(x, w3_w)
         if fp8_lin is not None:
@@ -257,7 +283,7 @@ class NemoChonkShortcutMoe(nn.Module):
 
         latent = self._linear_proj(
             moe_in, self.routed_down_fp8, self.routed_expert_down_proj, self.routed_down_w3,
-            nf12_w=self.routed_down_nf12, nf12_splits=self._down_nf12_splits, prequantized=prequantized,
+            nf12_w=self.routed_down_nf12, nf12_splits=self._down_nf12_splits, q8_w=self.routed_down_q8, prequantized=prequantized,
         )
         if self.experts_w3 is not None:
             moe_out = w3_moe.w3_moe(self.experts_w3, latent, ids, weights, pairs_bf16=latent.shape[0] > 64, max_experts=max_experts)
@@ -265,12 +291,12 @@ class NemoChonkShortcutMoe(nn.Module):
             moe_out = mxfp4_moe(
                 latent, ids, weights, self.w1, self.s1, self.w2, self.s2,
                 clamp_scale=self.clamp_scale, max_experts=max_experts, scales_swizzled=self.scales_swizzled,
-                allow_w4a8=not self.exact,
+                allow_w4a8=not self.exact, w2_is_col=self.w2_is_col, s1_s2=self.s1_s2,
             )
         moe_normed = rms_norm(moe_out, self.routed_expert_norm, eps=self.eps)
         return self._linear_proj(
             moe_normed, self.routed_up_fp8, self.routed_expert_up_proj, self.routed_up_w3,
-            nf12_w=self.routed_up_nf12, nf12_splits=self._up_nf12_splits,
+            nf12_w=self.routed_up_nf12, nf12_splits=self._up_nf12_splits, q8_w=self.routed_up_q8,
         )
 
     def forward_shared(self, ffn_in: torch.Tensor, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:

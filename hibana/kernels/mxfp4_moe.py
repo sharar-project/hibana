@@ -202,6 +202,65 @@ def swizzle_scales_inplace(s: torch.Tensor) -> torch.Tensor:
     return s
 
 
+
+
+@triton.jit
+def _mxfp4_grouped_down_col_dotscaled_kernel(
+    hq_ptr, hs_ptr,
+    tile_expert_ptr, tile_start_ptr, tile_len_ptr,
+    wc_ptr, sc_ptr, out_ptr,
+    sh_m, shs_m, sw_e, sw_k, ss_e, ss_g, so_m,
+    K: tl.constexpr, N: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """SM121 hardware W4A8 tl.dot_scaled down-projection operating directly on w2_col [E, K, N/2] + s2_col [E, K/32, N]."""
+    n_blk = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    e = tl.load(tile_expert_ptr + tile).to(tl.int64)
+    t_start = tl.load(tile_start_ptr + tile).to(tl.int64)
+    t_len = tl.load(tile_len_ptr + tile).to(tl.int64)
+
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < t_len
+    pos = t_start + offs_m
+
+    n0 = n_blk * BLOCK_N
+    offs_n = n0 + tl.arange(0, BLOCK_N)
+    offs_n2 = (n0 // 2) + tl.arange(0, BLOCK_N // 2)
+    mask_n = offs_n < N
+    mask_n2 = offs_n2 < (N // 2)
+
+    w_base = wc_ptr + e * sw_e
+    s_base = sc_ptr + e * ss_e
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k0 in range(0, K, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        offs_g = (k0 // 32) + tl.arange(0, BLOCK_K // 32)
+        a = tl.load(hq_ptr + pos[:, None] * sh_m + offs_k[None, :], mask=mask_m[:, None], other=0.0)
+        a_s = tl.load(hs_ptr + pos[:, None] * shs_m + offs_g[None, :], mask=mask_m[:, None], other=127)
+
+        w_raw = tl.load(w_base + offs_k[:, None] * sw_k + offs_n2[None, :], mask=mask_n2[None, :], other=0)
+        w_pair = tl.reshape(w_raw, (BLOCK_K // 2, 2, BLOCK_N // 2))
+        w_even_k, w_odd_k = tl.split(tl.permute(w_pair, (0, 2, 1)))
+        b_even_n = (w_even_k & 0x0F) | ((w_odd_k & 0x0F) << 4)
+        b_odd_n = (w_even_k >> 4) | (w_odd_k & 0xF0)
+        b_kpacked = tl.interleave(b_even_n, b_odd_n)
+
+        w_s_kn = tl.load(s_base + offs_g[:, None] * ss_g + offs_n[None, :], mask=mask_n[None, :], other=127)
+        w_s = tl.trans(w_s_kn)
+        acc = tl.dot_scaled(a, a_s, "e4m3", b_kpacked, w_s, "e2m1", acc)
+
+    tl.store(out_ptr + pos[:, None] * so_m + offs_n[None, :], acc.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
+
+
+def pack_s1_s2(s1: torch.Tensor) -> torch.Tensor:
+    return _module().pack_s1_s2(s1.contiguous())
+
+
+def transpose_w2_col(w2: torch.Tensor, s2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return _module().transpose_w2_col(w2.contiguous(), s2.contiguous())
+
 def mxfp4_moe(
     x: torch.Tensor,
     ids: torch.Tensor,
@@ -216,6 +275,8 @@ def mxfp4_moe(
     scales_swizzled: bool = False,
     allow_sm121: bool = True,
     allow_w4a8: bool = True,
+    w2_is_col: bool = False,
+    s1_s2: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Non-gated MXFP4 routed experts (`w1 -> clamped_relu2(16.0) -> w2`) with deterministic weighted combine.
 
@@ -240,6 +301,10 @@ def mxfp4_moe(
     # Small-M native CUDA path (decode/verify): SM121 W4A8 Tensor Core MMA (or scalar fallback).
     if m <= 64 and m * topk <= 1024 and e <= 1024:
         mx = max_experts if max_experts is not None else min(e, m * topk)
+        if w2_is_col:
+            return _module().mxfp4_moe_small_col(
+                x.contiguous(), ids_i32, wts_f32, w1, s1, w2, s2, float(clamp_scale), mx, scales_swizzled, s1_s2
+            )
         return _module().mxfp4_moe_small(
             x.contiguous(), ids_i32, wts_f32, w1, s1, w2, s2, float(clamp_scale), mx, scales_swizzled, allow_w4a8
         )
@@ -260,34 +325,71 @@ def mxfp4_moe(
     )
     s1_sw = s1.contiguous() if scales_swizzled else mod.swizzle_sfb_128x4_cuda(s1.contiguous())
     use_fused_up = False
-    if allow_sm121:
-        from hibana.kernels.cute.mxfp4_moe_sm121 import (
-            grouped_mxfp4_up_fused_quant_sm121,
-            is_compiled as _cute_up_is_compiled,
-            is_supported as _cute_up_is_supported,
-            select_tile_config as _cute_up_tile_cfg,
-        )
-        if _cute_up_is_supported(x.device, e, inter, k):
-            tm_cu, tn_cu, ab_cu = _cute_up_tile_cfg(m)
-            if not torch.cuda.is_current_stream_capturing() or _cute_up_is_compiled(
-                x.device, e, inter, k, tm_cu, tn_cu, ab_cu
-            ):
-                hq, h_sf = grouped_mxfp4_up_fused_quant_sm121(
-                    aq, w1, a_sf, s1_sw, m_indptr, sf_offsets, float(clamp_scale),
-                    tile_m=tm_cu, tile_n=tn_cu, ab_stage=ab_cu,
-                )
-                use_fused_up = True
-    if not use_fused_up:
+    if w2_is_col:
+        from hibana.kernels.mxfp8 import clamped_relu2_mxfp8
         h = group_gemm_mxfp4_nt_groupwise(
             aq, w1, a_sf, s1_sw, m_indptr,
             tile_m=128, tile_n=tn_up, tile_k=128, swap_ab=True, out_dtype=torch.bfloat16,
         )
-        hq, h_sf = mod.grouped_quant_mxfp8_cuda(
-            h, tok_idx, row_exp, row_loc, sf_offsets, sf_rows, True, float(clamp_scale), m_indptr,
+        hq_lin, hs_lin = clamped_relu2_mxfp8(h, clamp_scale=float(clamp_scale), swizzled=False)
+        # Build 64-row expert tiles from m_indptr (prefill only, never inside decode CUDA graphs)
+        ind_cpu = m_indptr.cpu().tolist()
+        block_m = 64
+        te, ts, tl_list = [], [], []
+        for ex_id in range(e):
+            s0, s1_i = ind_cpu[ex_id], ind_cpu[ex_id + 1]
+            cnt = s1_i - s0
+            if cnt <= 0:
+                continue
+            for off in range(0, cnt, block_m):
+                te.append(ex_id)
+                ts.append(s0 + off)
+                tl_list.append(min(block_m, cnt - off))
+        tile_expert = torch.tensor(te, dtype=torch.int32, device=x.device)
+        tile_start = torch.tensor(ts, dtype=torch.int32, device=x.device)
+        tile_len = torch.tensor(tl_list, dtype=torch.int32, device=x.device)
+        y_sorted = torch.empty((p_pad, k), dtype=torch.bfloat16, device=x.device)
+        bn_down = 256
+        _mxfp4_grouped_down_col_dotscaled_kernel[(triton.cdiv(k, bn_down), len(te))](
+            hq_lin, hs_lin,
+            tile_expert, tile_start, tile_len,
+            w2, s2, y_sorted,
+            hq_lin.stride(0), hs_lin.stride(0),
+            w2.stride(0), w2.stride(1), s2.stride(0), s2.stride(1),
+            y_sorted.stride(0),
+            K=inter, N=k,
+            BLOCK_M=block_m, BLOCK_N=bn_down, BLOCK_K=64,
+            num_warps=4, num_stages=4,
         )
-    s2_sw = s2.contiguous() if scales_swizzled else mod.swizzle_sfb_128x4_cuda(s2.contiguous())
-    y_sorted = group_gemm_mxfp4_nt_groupwise(
-        hq, w2, h_sf, s2_sw, m_indptr,
-        tile_m=128, tile_n=tn_dn, tile_k=128, swap_ab=True, out_dtype=torch.bfloat16,
-    )
+    else:
+        if allow_sm121:
+            from hibana.kernels.cute.mxfp4_moe_sm121 import (
+                grouped_mxfp4_up_fused_quant_sm121,
+                is_compiled as _cute_up_is_compiled,
+                is_supported as _cute_up_is_supported,
+                select_tile_config as _cute_up_tile_cfg,
+            )
+            if _cute_up_is_supported(x.device, e, inter, k):
+                tm_cu, tn_cu, ab_cu = _cute_up_tile_cfg(m)
+                if not torch.cuda.is_current_stream_capturing() or _cute_up_is_compiled(
+                    x.device, e, inter, k, tm_cu, tn_cu, ab_cu
+                ):
+                    hq, h_sf = grouped_mxfp4_up_fused_quant_sm121(
+                        aq, w1, a_sf, s1_sw, m_indptr, sf_offsets, float(clamp_scale),
+                        tile_m=tm_cu, tile_n=tn_cu, ab_stage=ab_cu,
+                    )
+                    use_fused_up = True
+        if not use_fused_up:
+            h = group_gemm_mxfp4_nt_groupwise(
+                aq, w1, a_sf, s1_sw, m_indptr,
+                tile_m=128, tile_n=tn_up, tile_k=128, swap_ab=True, out_dtype=torch.bfloat16,
+            )
+            hq, h_sf = mod.grouped_quant_mxfp8_cuda(
+                h, tok_idx, row_exp, row_loc, sf_offsets, sf_rows, True, float(clamp_scale), m_indptr,
+            )
+        s2_sw = s2.contiguous() if scales_swizzled else mod.swizzle_sfb_128x4_cuda(s2.contiguous())
+        y_sorted = group_gemm_mxfp4_nt_groupwise(
+            hq, w2, h_sf, s2_sw, m_indptr,
+            tile_m=128, tile_n=tn_dn, tile_k=128, swap_ab=True, out_dtype=torch.bfloat16,
+        )
     return mod.mxfp4_combine_sorted_cuda(y_sorted, where.view(m, topk), wts_f32, k)

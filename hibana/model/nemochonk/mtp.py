@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import accumulate
@@ -95,10 +96,19 @@ class NemoChonkMtpHead(nn.Module):
     def _load_weights(self, w, prefix: str = PREFIX_MTP) -> None:
         dev = self.device
         pending: dict[str, torch.Tensor] = {}
+        patch_path = os.environ.get("HIBANA_EAGLE3_PATCH", "").strip()
+        patch_tensors: dict[str, torch.Tensor] = {}
+        if patch_path:
+            from safetensors.torch import load_file
+            patch_tensors = load_file(patch_path, device="cpu")
+        overlaid = 0
         items = ((k, v) for k, v in w.items() if k.startswith(prefix)) if isinstance(w, Mapping) else w.iter_tensors([n for n in w.names() if n.startswith(prefix)])
         top_norms = {"mtp_norm_e.weight": "norm_e_weight", "mtp_norm_h.weight": "norm_h_weight", "mtp_norm.weight": "mtp_norm_weight"}
 
         for name, tensor in items:
+            if patch_tensors and name in patch_tensors:
+                tensor = patch_tensors[name]
+                overlaid += 1
             if name in top_norms:
                 _copy_p(getattr(self, top_norms[name]), tensor, dev)
             elif name.startswith("mtp_linear."):
@@ -108,6 +118,16 @@ class NemoChonkMtpHead(nn.Module):
                 self._load_layer_tensor(name[len("mtp_layers.0."):], tensor, pending, dev)
             else:
                 raise KeyError(f"unexpected NemoChonk MTP tensor {name!r}")
+
+        if patch_tensors and "mtp_fc_3tap.weight" in patch_tensors:
+            from hibana.kernels import q8g32_asym
+            fc_w = patch_tensors["mtp_fc_3tap.weight"].to(device=dev, dtype=torch.bfloat16).contiguous()
+            self.model.fc_3tap_bf16 = fc_w
+            if dev.type == "cuda" and fc_w.shape[1] % 32 == 0:
+                self.model.fc_3tap_q8 = q8g32_asym.pack(fc_w)
+            print(f"  [EAGLE-3 3-Tap] overlaid {overlaid} MTP tensors + mtp_fc_3tap {tuple(fc_w.shape)} from {patch_path}", flush=True)
+        elif patch_tensors:
+            print(f"  [EAGLE-3 MTP] overlaid {overlaid} MTP tensors (no 3-tap) from {patch_path}", flush=True)
 
         if pending:
             if isinstance(w, Mapping) and all(k.endswith(".weight") for k in pending):
@@ -253,10 +273,26 @@ class NemoChonkMtpHead(nn.Module):
         return self.wo(attn_out.reshape(t, q_dim))
 
     def _layer(self, u: torch.Tensor, write_pages: torch.Tensor, side: _SparseSide) -> torch.Tensor:
-        resid_mid = u + self._attention(rms_norm(u, self.attention_norm, eps=self.eps), write_pages, side)
-        normed_ffn = rms_norm(resid_mid, self.ffn_norm, eps=self.eps)
         routed_in = rms_norm(u, self.moe.shortcut_moe_pre_norm, eps=self.eps)
         moe_ctx = SimpleNamespace(mode="decode", slots=side.moe_slots) if side.moe_slots is not None else None
+        dual = getattr(self.model, "_dual", None)
+        if dual is not None and u.is_cuda and 1 <= u.shape[0] <= 10 and os.environ.get("HIBANA_MTP_DUAL", "1") != "0":
+            moe_stream, ev_fork, ev_join = dual[0], dual[1], dual[2]
+            cur = torch.cuda.current_stream(u.device)
+            ev_fork.record(cur)
+            moe_stream.wait_event(ev_fork)
+            routed_in.record_stream(moe_stream)
+            with torch.cuda.stream(moe_stream):
+                routed_out = self.moe.forward_routed(routed_in, ctx=moe_ctx)
+                ev_join.record(moe_stream)
+            resid_mid = u + self._attention(rms_norm(u, self.attention_norm, eps=self.eps), write_pages, side)
+            normed_ffn = rms_norm(resid_mid, self.ffn_norm, eps=self.eps)
+            shared_out = self.moe.forward_shared(normed_ffn)
+            cur.wait_event(ev_join)
+            routed_out.record_stream(cur)
+            return rms_norm(resid_mid + routed_out + shared_out, self.mtp_norm_weight, eps=self.eps)
+        resid_mid = u + self._attention(rms_norm(u, self.attention_norm, eps=self.eps), write_pages, side)
+        normed_ffn = rms_norm(resid_mid, self.ffn_norm, eps=self.eps)
         return rms_norm(resid_mid + self.moe.forward_routed(routed_in, ctx=moe_ctx) + self.moe.forward_shared(normed_ffn), self.mtp_norm_weight, eps=self.eps)
 
     @torch.inference_mode()

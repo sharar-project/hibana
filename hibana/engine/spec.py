@@ -724,7 +724,7 @@ class SpecDecoder:
         """Accept owned target output; preserve the common stop/commit/feedback path."""
         b_sz, k = batch.proposal.tokens.shape
         s_len = k + 1
-        norm = out["norm"].view(b_sz, s_len, -1) if self.proposer.requirements.features.final_norm else None
+        norm = out.get("mtp_hidden", out["norm"]).view(b_sz, s_len, -1) if self.proposer.requirements.features.final_norm else None
         layers = {lid: value.view(b_sz, s_len, -1) for lid, value in out["features"].items()} if "features" in out else None
         logits = self.ex.model.logits(out["norm"])
         self._constrain(batch, logits)

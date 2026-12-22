@@ -270,6 +270,9 @@ class Target:
         return ChatTemplate(snap / self.tokenizer_dir, self.template_defaults, self.chat_format, self.template_efforts)
 
     def snapshot_dir(self, cache_dir: str | os.PathLike | None = None) -> Path:
+        env_path = os.environ.get('HIBANA_MODEL_PATH', '').strip()
+        if env_path:
+            return Path(env_path)
         """Return the pinned snapshot directory or raise if it is incomplete."""
         root = self.cache_root(cache_dir)
         for base in (root, root / "hub"):

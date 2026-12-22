@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
-from hibana.kernels import nf12, w3
+from hibana.kernels import nf12, q8g32_asym, w3
 from hibana.kernels.gdp import (
     causal_conv1d_rowmajor_split,
     gdp_decode,
@@ -70,6 +70,8 @@ class NemoChonkGdp(nn.Module):
         self.qkvzdb_weight: torch.Tensor | None = None
         self.qkvz_nf12: nf12.Nf12 | None = None
         self.out_nf12: nf12.Nf12 | None = None
+        self.qkvz_q8: q8g32_asym.Q8G32Asym | None = None
+        self.out_q8: q8g32_asym.Q8G32Asym | None = None
         self.qkvz_fp8: Mxfp8Linear | None = None
         self.out_fp8: Mxfp8Linear | None = None
         self.qkvz_w3: w3.W3Weight | None = None
@@ -123,6 +125,11 @@ class NemoChonkGdp(nn.Module):
                 self.qkvz_nf12 = nf12.pack(torch.cat([self.qkv_weight.data, self.z_weight.data], dim=0), parts=(self.conv_dim, self.output_dim))
             if self.out_nf12 is None and self.out_weight.is_cuda and self.output_dim % 256 == 0:
                 self.out_nf12 = nf12.pack(self.out_weight.data)
+        elif trunk == "q8asym":
+            if self.qkvz_q8 is None and self.qkv_weight.is_cuda and self.hidden_size % 32 == 0:
+                self.qkvz_q8 = q8g32_asym.pack(torch.cat([self.qkv_weight.data, self.z_weight.data], dim=0))
+            if self.out_q8 is None and self.out_weight.is_cuda and self.output_dim % 32 == 0:
+                self.out_q8 = q8g32_asym.pack(self.out_weight.data)
         return packed
 
     def set_o_norm_weight(self, w: torch.Tensor) -> None:
@@ -149,6 +156,8 @@ class NemoChonkGdp(nn.Module):
         gated = rms_norm_gated(core.reshape(t, self.output_dim), z, self.o_norm_weight, group_size=self.head_v_dim, eps=self.eps)
         if self.out_fp8 is not None:
             return self.out_fp8(gated)
+        if self.out_q8 is not None and 1 <= t <= q8g32_asym.MAX_ROWS:
+            return q8g32_asym.linear(gated, self.out_q8)
         if self.out_nf12 is not None and 1 <= t <= nf12.MAX_ROWS:
             return nf12.nf12_linear(gated, self.out_nf12)
         return F.linear(gated, self.out_weight)
@@ -179,6 +188,10 @@ class NemoChonkGdp(nn.Module):
                 proj = w3.w3_linear(prequantized[0], self.qkvz_w3, x_scale=prequantized[1])
             else:
                 proj = w3.w3_linear(x, self.qkvz_w3)
+            mixed_qkv, z = proj[:, :self.conv_dim], proj[:, self.conv_dim :]
+            hidden, w_db = x, self.w_decay_beta
+        elif self.qkvz_q8 is not None and 1 <= t <= q8g32_asym.MAX_ROWS:
+            proj = q8g32_asym.linear(x, self.qkvz_q8)
             mixed_qkv, z = proj[:, :self.conv_dim], proj[:, self.conv_dim :]
             hidden, w_db = x, self.w_decay_beta
         elif self.qkvz_nf12 is not None and 1 <= t <= nf12.MAX_ROWS:

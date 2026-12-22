@@ -224,7 +224,7 @@ class DecodeGraphs:
         self._graphs[size, variant].replay()
         out, logits = st["out", variant], st["logits", variant]
         if return_features:
-            features = {"norm": out["norm"][:b]}
+            features = {"norm": out.get("mtp_hidden", out["norm"])[:b]}
             if "features" in out:
                 features["features"] = {lid: rows[:b] for lid, rows in out["features"].items()}
             return logits[:b], features

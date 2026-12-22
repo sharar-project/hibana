@@ -477,6 +477,149 @@ __global__ void __launch_bounds__(kNumWarps * 32) mxfp8_small_m_kernel(
   }
 }
 
+
+// P10a: 2x-unrolled, zero-sync, __ldg(x) + __ldcs(w) group-32 MXFP8 GEMV for M=1..6 (~250 GB/s on GB10).
+// Bit-exact FP32 accumulation + clamped_relu2 epilogue, zero shared-memory x staging or K-loop barriers.
+template <int M, int SPLIT, int RPB, bool kActRelu2, bool kOutFp32>
+__global__ void __launch_bounds__(SPLIT * RPB * 32) mxfp8_gemv_fast_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ ws,
+    void* __restrict__ out,
+    int N, int K, int64_t stride_x, int64_t stride_w, int64_t stride_ws,
+    float clamp_scale, float inv_clamp_scale) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int lrow = warp / SPLIT;
+  const int sp = warp % SPLIT;
+  const int row = blockIdx.x * RPB + lrow;
+  if (row >= N) return;
+
+  const int n_grp = K >> 5;
+  const uint4* w_row = reinterpret_cast<const uint4*>(w + static_cast<int64_t>(row) * stride_w);
+  const uint8_t* ws_row = ws + static_cast<int64_t>(row) * stride_ws;
+
+  float acc[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) acc[m] = 0.f;
+
+  auto proc = [&](int g, uint4 wa, uint4 wb, uint8_t sb) {
+    const float w_scale = e8m0_to_f32(sb);
+    const uint32_t qw[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+    float dot[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) dot[m] = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t w0 = qw[2 * k];
+      const uint32_t w1 = qw[2 * k + 1];
+      const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w0), __NV_E4M3);
+      const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w0 >> 16), __NV_E4M3);
+      const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w1), __NV_E4M3);
+      const __half2_raw h3 = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(w1 >> 16), __NV_E4M3);
+      const float2 wf0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+      const float2 wf1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+      const float2 wf2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+      const float2 wf3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * stride_x) + (g << 2) + k);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const float2 f0 = __bfloat1622float2(x2[0]);
+        const float2 f1 = __bfloat1622float2(x2[1]);
+        const float2 f2 = __bfloat1622float2(x2[2]);
+        const float2 f3 = __bfloat1622float2(x2[3]);
+        dot[m] = fmaf(f0.x, wf0.x, fmaf(f0.y, wf0.y, fmaf(f1.x, wf1.x, fmaf(f1.y, wf1.y,
+                 fmaf(f2.x, wf2.x, fmaf(f2.y, wf2.y, fmaf(f3.x, wf3.x, fmaf(f3.y, wf3.y, dot[m]))))))));
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = fmaf(dot[m], w_scale, acc[m]);
+  };
+
+  const int step = 32 * SPLIT;
+  int g = sp * 32 + lane;
+  for (; g + step < n_grp; g += 2 * step) {
+    const uint4 wa0 = __ldcs(w_row + g * 2);
+    const uint4 wb0 = __ldcs(w_row + g * 2 + 1);
+    const uint8_t s0 = __ldg(ws_row + g);
+    const uint4 wa1 = __ldcs(w_row + (g + step) * 2);
+    const uint4 wb1 = __ldcs(w_row + (g + step) * 2 + 1);
+    const uint8_t s1 = __ldg(ws_row + g + step);
+    proc(g, wa0, wb0, s0);
+    proc(g + step, wa1, wb1, s1);
+  }
+  for (; g < n_grp; g += step) {
+    const uint4 wa0 = __ldcs(w_row + g * 2);
+    const uint4 wb0 = __ldcs(w_row + g * 2 + 1);
+    const uint8_t s0 = __ldg(ws_row + g);
+    proc(g, wa0, wb0, s0);
+  }
+
+  __shared__ float partial[RPB][SPLIT][M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) {
+    float val = acc[m];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) val += __shfl_down_sync(0xffffffffu, val, o);
+    if (lane == 0) {
+      if constexpr (SPLIT == 1) {
+        if constexpr (kActRelu2) val = clamped_relu2(val, clamp_scale, inv_clamp_scale);
+        store_elem<kOutFp32>(out, static_cast<int64_t>(m) * N + row, val);
+      } else {
+        partial[lrow][sp][m] = val;
+      }
+    }
+  }
+  if constexpr (SPLIT > 1) {
+    __syncthreads();
+    if (sp == 0 && lane < M) {
+      float sum = 0.f;
+#pragma unroll
+      for (int s = 0; s < SPLIT; ++s) sum += partial[lrow][s][lane];
+      if constexpr (kActRelu2) sum = clamped_relu2(sum, clamp_scale, inv_clamp_scale);
+      store_elem<kOutFp32>(out, static_cast<int64_t>(lane) * N + row, sum);
+    }
+  }
+}
+
+template <int M, int SPLIT, int RPB>
+void dispatch_fast_gemv_cfg(
+    const __nv_bfloat16* x, const uint8_t* w, const uint8_t* ws, void* out,
+    int N, int K, int64_t sx, int64_t sw, int64_t sws,
+    bool act_relu2, float cs, bool out_fp32, cudaStream_t stream) {
+  const int blocks = (N + RPB - 1) / RPB;
+  const float inv_cs = act_relu2 ? (1.0f / cs) : 0.0f;
+  if (act_relu2) {
+    if (out_fp32) mxfp8_gemv_fast_kernel<M, SPLIT, RPB, true, true><<<blocks, SPLIT * RPB * 32, 0, stream>>>(x, w, ws, out, N, K, sx, sw, sws, cs, inv_cs);
+    else          mxfp8_gemv_fast_kernel<M, SPLIT, RPB, true, false><<<blocks, SPLIT * RPB * 32, 0, stream>>>(x, w, ws, out, N, K, sx, sw, sws, cs, inv_cs);
+  } else {
+    if (out_fp32) mxfp8_gemv_fast_kernel<M, SPLIT, RPB, false, true><<<blocks, SPLIT * RPB * 32, 0, stream>>>(x, w, ws, out, N, K, sx, sw, sws, cs, inv_cs);
+    else          mxfp8_gemv_fast_kernel<M, SPLIT, RPB, false, false><<<blocks, SPLIT * RPB * 32, 0, stream>>>(x, w, ws, out, N, K, sx, sw, sws, cs, inv_cs);
+  }
+}
+
+void dispatch_fast_gemv(
+    const __nv_bfloat16* x, const uint8_t* w, const uint8_t* ws, void* out,
+    int M, int N, int K, int64_t sx, int64_t sw, int64_t sws,
+    bool act_relu2, float cs, bool out_fp32, cudaStream_t stream) {
+  const int n_grp = K >> 5;
+  const bool use_s2 = (N <= 3072 && n_grp >= 128 && ((n_grp & 63) == 0));
+  const bool use_rpb4 = (!use_s2 && N <= 2048);
+  auto go = [&](auto km) {
+    constexpr int kM = decltype(km)::value;
+    if (use_s2)        dispatch_fast_gemv_cfg<kM, 2, 4>(x, w, ws, out, N, K, sx, sw, sws, act_relu2, cs, out_fp32, stream);
+    else if (use_rpb4) dispatch_fast_gemv_cfg<kM, 1, 4>(x, w, ws, out, N, K, sx, sw, sws, act_relu2, cs, out_fp32, stream);
+    else               dispatch_fast_gemv_cfg<kM, 1, 8>(x, w, ws, out, N, K, sx, sw, sws, act_relu2, cs, out_fp32, stream);
+  };
+  if (M == 1)      go(std::integral_constant<int, 1>{});
+  else if (M == 2) go(std::integral_constant<int, 2>{});
+  else if (M == 3) go(std::integral_constant<int, 3>{});
+  else if (M == 4) go(std::integral_constant<int, 4>{});
+  else if (M == 5) go(std::integral_constant<int, 5>{});
+  else             go(std::integral_constant<int, 6>{});
+}
+
 template <int kNumWarps, int kRows>
 void dispatch_m(
     const __nv_bfloat16* x, const uint8_t* w, const uint8_t* ws, void* out,
@@ -1048,7 +1191,9 @@ torch::Tensor mxfp8_small_m(
       device_cc_major() >= 8 && ((K & 127) == 0) && ((sws & 3) == 0) &&
       ((reinterpret_cast<uintptr_t>(ws_ptr) & 3) == 0);
 
-  if (can_bf16_staged && M >= 5) {
+  if (M >= 1 && M <= 6 && ((sw & 31) == 0)) {
+    dispatch_fast_gemv(x_ptr, w_ptr, ws_ptr, out_ptr, M, N, K, sx, sw, sws, act_relu2, cs, out_fp32, stream);
+  } else if (can_bf16_staged && M >= 7) {
     if (M <= 16) {
       if (N <= 1024)       dispatch_bf16_staged<1, 1, 1, 2, 4>(x_ptr, w_ptr, ws_ptr, out_ptr, M, N, K, sx, sw, sws, act_relu2, cs, out_fp32, stream);
       else if (K <= 1024 || N >= 8192)

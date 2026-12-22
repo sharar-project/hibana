@@ -199,9 +199,9 @@ class EngineConfig:
     def __post_init__(self) -> None:
         if self.bolt_experts not in ("bf16", "fp8", "b12x"):
             raise ValueError(f"HIBANA_BOLT_EXPERTS must be bf16, fp8 or b12x; got {self.bolt_experts!r}")
-        if self.nemochonk_lm_head not in ("bf16", "fp8", "w3"):
+        if self.nemochonk_lm_head not in ("bf16", "fp8", "w3", "q8asym"):
             raise ValueError(f"HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3; got {self.nemochonk_lm_head!r}")
-        if self.nemochonk_trunk not in ("bf16", "nf12", "fp8"):
+        if self.nemochonk_trunk not in ("bf16", "nf12", "fp8", "q8asym"):
             raise ValueError(f"HIBANA_NEMOCHONK_TRUNK must be bf16, nf12 or fp8; got {self.nemochonk_trunk!r}")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
