@@ -68,7 +68,11 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         from hibana.model.parallel_draft import ParallelDraftModel
         from hibana.proposers.parallel import ParallelProposer
         snapshot = draft_snapshot(proposer, draft_dir, model.target)
-        adapter = ParallelProposer(ParallelDraftModel(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
+        cls = ParallelDraftModel
+        if model.target.family == 'muse':
+            from hibana.model.muse.draft import MuseDraftModel
+            cls = MuseDraftModel
+        adapter = ParallelProposer(cls(snapshot, model, context.max_context, precision=draft_precision), context, k, proposer)
         from hibana.engine.config import current
         cfg = current()
         if cfg.draft_head != "fp8" and not cfg.w3_decode and model.target.name == "qwen4":

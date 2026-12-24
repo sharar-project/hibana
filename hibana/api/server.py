@@ -70,9 +70,14 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
     chat_format = getattr(tmpl, "chat_format", "qwen")  # how the target frames a turn (`Target.chat_format`)
     efforts = getattr(tmpl, "efforts", None)  # the template's own effort levels (`Target.template_efforts`)
 
+    chat_tok = tok
+    if chat_format == "muse":
+        from hibana.api.parsers.muse import MARKERS
+        chat_tok = tok.with_markers(MARKERS)
+
     def chat_detok(stop) -> Detokenizer:
-        """A chat reply's detokenizer: Inkling frames its turn with special tokens the parser reads as text."""
-        return Detokenizer(tok, stop, skip_special=chat_format != "inkling")
+        """A chat reply's detokenizer: Inkling and Muse frame a turn with special tokens, which their parsers read."""
+        return Detokenizer(chat_tok, stop, skip_special=chat_format not in ("inkling", "muse"))
 
     def _schema_setting(kwargs: dict, body: dict) -> None:
         """mistral_common writes a JSON response_format into the prompt's [MODEL_SETTINGS], json_object as this schema."""
@@ -111,7 +116,7 @@ def create_app(engine: EngineLoop, tok: SnapshotTokenizer, tmpl: ChatTemplate, d
 
     def _constraint(spec: tuple[str, object], tools: list | None, in_reasoning: bool, thinking: bool = True):
         """The request's Constraint (engine/grammar.py); compiling runs off the event loop."""
-        if chat_format == "inkling":
+        if chat_format in ("inkling", "muse"):
             raise InvalidRequest("constrained output (response_format, a required or named tool_choice) "
                                  "is not supported for this target")
         if grammar_builder[0] is None:  # the served target's vocabulary: the masks cover its logits rows
@@ -816,6 +821,9 @@ def _chat_parser(chat_format: str, in_reasoning: bool, tools: list | None):
     if chat_format == "mistral":
         from hibana.api.parsers.mistral import MistralParser
         return MistralParser(in_reasoning, tools=bool(tools))
+    if chat_format == "muse":
+        from hibana.api.parsers.muse import MuseParser
+        return MuseParser(in_reasoning, tools=bool(tools))
     return ReasoningParser(in_reasoning, tools=bool(tools))
 
 

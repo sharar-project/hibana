@@ -22,7 +22,8 @@ import torch
 
 # Per SM major (12: GB10 SM120, 11: Thor SM110): (out_features, in_features) -> (fewest rows, tactic).
 TACTICS = {
-    12: {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25)},
+    12: {(34816, 5120): (1024, 24), (5120, 17408): (1536, 25),
+         (6656, 19968): (2048, 24)},  # Muse Glimmer's down: 2.13 -> 1.74 ms at 2,048 rows
     11: {(34816, 5120): (1024, 28), (5120, 17408): (2048, 2)},
 }
 # Per SM major: (out_features, in_features) of an FP8 linear at FP8_ROWS rows -> cuBLASLt enumeration index.
