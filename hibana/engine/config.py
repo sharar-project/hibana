@@ -136,6 +136,7 @@ class EngineConfig:
     flashnext_trunk: str = "fp8"              # HIBANA_FLASHNEXT_TRUNK: bf16 | fp8
     trunk_keep_bf16: str | None = None        # HIBANA_TRUNK_KEEP_BF16: regex of Flash-Next projections kept BF16
     inkling_trunk: str = "bf16"               # HIBANA_INKLING_TRUNK: bf16 (the checkpoint's) | nf12 (bf16, decode reads lossless 12-bit copies) | fp8 (attention projections and head at load) | w3 (fp8, decode on the 3-bit attention copies)
+    hyper_mix_cuda: int = 0                   # HIBANA_HYPER_MIX_CUDA: Flash-Next calls of at most this many rows (<= 16) mix in kernels/hyper_mix_cuda.py, BF16 activations (0: off)
     flashnext_experts: str = "w3"             # HIBANA_FLASHNEXT_EXPERTS: w3 (the W3 checkpoint's 3-bit routed experts when it carries them) | nvfp4
     nemochonk_lm_head: str = "bf16"           # HIBANA_NEMOCHONK_LM_HEAD: bf16 (exact FP32 logits) | fp8 (MXFP8) | w3 (MXFP8 prefill + 3-bit decode)
     nemochonk_trunk: str = "nf12"             # HIBANA_NEMOCHONK_TRUNK: nf12 (lossless 12-bit GDP decode/verify) | fp8 | bf16
@@ -203,6 +204,8 @@ class EngineConfig:
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
             raise ValueError("HIBANA_QSA_PREFILL_BACKEND must be original, auto, or optimized; "
                              f"got {self.qsa_prefill_backend!r}")
+        if not 0 <= self.hyper_mix_cuda <= 16:
+            raise ValueError("HIBANA_HYPER_MIX_CUDA must be between 0 and 16")
         if self.verify_attention not in ("auto", "fa2"):
             raise ValueError(f"HIBANA_VERIFY_ATTENTION must be auto or fa2; got {self.verify_attention!r}")
         for name, v in (("HIBANA_MOE_KEEP", self.moe_keep), ("HIBANA_MOE_BUDGET", self.moe_budget)):
@@ -251,6 +254,7 @@ class EngineConfig:
             flashnext_trunk=_str(e, "HIBANA_FLASHNEXT_TRUNK", "fp8"),
             trunk_keep_bf16=_str(e, "HIBANA_TRUNK_KEEP_BF16"),
             inkling_trunk=_str(e, "HIBANA_INKLING_TRUNK", "bf16"),
+            hyper_mix_cuda=_int(e, "HIBANA_HYPER_MIX_CUDA", 0),
             flashnext_experts=_str(e, "HIBANA_FLASHNEXT_EXPERTS", "w3"),
             nemochonk_lm_head=_str(e, "HIBANA_NEMOCHONK_LM_HEAD", "bf16"),
             nemochonk_trunk=_str(e, "HIBANA_NEMOCHONK_TRUNK", "nf12"),
