@@ -350,8 +350,10 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
         "HIBANA_MOE_BUDGET": "0",
         "HIBANA_NEMOCHONK_LM_HEAD": "bf16",
         "HIBANA_NEMOCHONK_TRUNK": "nf12",
-        # drafts only: every drafted token is still verified by the target, so the 2-bit head leaves the output as it was
+        # drafts only: every drafted token is still verified by the target (and exact rejection sampling preserves
+        # the target distribution identically), so neither changes exact greedy or sampled output distributions
         "HIBANA_DRAFT_HEAD": "w2",
+        "HIBANA_MTP_SAMPLE": "1",
         "HIBANA_MAX_BATCH": "4",
         "HIBANA_SPEC": "3",
         "HIBANA_SSD": "1",
@@ -387,7 +389,8 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
     if profile == "throughput":
         p.update(
             HIBANA_MAX_BATCH="16",
-            HIBANA_SPEC_DEPTHS="2:5,4:4,8:3,16:3",
+            HIBANA_SPEC_DEPTHS="2:5,4:4,8:4,16:3",
+            HIBANA_SPEC_ADAPTIVE_BATCH="16",
         )
     return p
 
