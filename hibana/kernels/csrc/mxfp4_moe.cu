@@ -68,13 +68,7 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
 __device__ __forceinline__ float clamped_relu2(float x, float clamp_scale, float inv_clamp_scale) {
   x = __bfloat162float(__float2bfloat16_rn(x));  // the prefill path activates the BF16 output of w1
   if (x <= 0.0f) return 0.0f;
-  float th;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-  asm("tanh.approx.f32 %0, %1;" : "=f"(th) : "f"(x * inv_clamp_scale));
-#else
-  th = tanhf(x * inv_clamp_scale);
-#endif
-  const float c = clamp_scale * th;
+  const float c = clamp_scale * tanhf(x * inv_clamp_scale);
   const float cb = __bfloat162float(__float2bfloat16_rn(c));
   return cb > 0.0f ? (cb * cb) : 0.0f;
 }

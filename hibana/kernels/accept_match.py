@@ -14,7 +14,8 @@ _SRC = Path(__file__).resolve().parent / "csrc" / "accept_match.cu"
 
 @functools.cache
 def _module():
-    return load_cuda_extension("hibana_accept_match", _SRC)
+    # Exact IEEE comparison without --use_fast_math so subnormal logits are never flushed to zero.
+    return load_cuda_extension("hibana_accept_match", _SRC, extra_cuda_cflags=["-O3"])
 
 
 def relaxed_accept_match(
@@ -23,5 +24,8 @@ def relaxed_accept_match(
     logits: torch.Tensor,
     relax: torch.Tensor,
 ) -> torch.Tensor:
-    """Fused exact-or-relaxed token match `[b, k]` bool, bit-identical to PyTorch `accept_block`."""
+    """Fused exact-or-relaxed token match `[b, k]` bool, bit-identical to PyTorch `accept_block`.
+
+    Precondition: `z[:, :k]` holds `logits.argmax(dim=-1)` so `logits[r, j, z[r, j]]` equals `logits[r, j].max()`.
+    """
     return _module().relaxed_accept_match(y, z, logits, relax)

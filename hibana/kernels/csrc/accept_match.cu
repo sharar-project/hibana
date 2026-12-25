@@ -1,7 +1,8 @@
 // Fused relaxed-acceptance match kernel for speculative decoding (`hibana/engine/accept.py`).
 //
 // Evaluates `match[r, j] = (y[r, j] == z[r, j]) || (rank(logits[r, j], y[r, j]) < relax[0, r] &&
-// (logits[r, j, z[r, j]] - logits[r, j, y[r, j]]) <= relax[1, r])` bit-identically to PyTorch,
+// (logits[r, j, z[r, j]] - logits[r, j, y[r, j]]) <= relax[1, r])` bit-identically to PyTorch
+// (requires `z[r, j] == argmax(logits[r, j])` so `logits[r, j, z[r, j]] == max(logits[r, j])`),
 // short-circuiting exact matches, exact-mode rows (relax[0, r] <= 0), and margin failures without
 // scanning the vocabulary or materializing a `[b, k, V]` boolean tensor.
 

@@ -331,8 +331,8 @@ class NemoChonk(nn.Module):
         if self.output_weight is None:
             raise RuntimeError("NemoChonk output head has not been loaded")
         x = normed.to(self.output_weight.dtype) if normed.dtype != self.output_weight.dtype else normed
-        if self.output_nf12 is not None and 1 <= t <= nf12.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16:
-            if out is not None and out.dtype == torch.float32:
+        if self.output_nf12 is not None and 1 <= t <= nf12.MAX_ROWS and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous():
+            if out is not None and out.dtype == torch.float32 and out.is_contiguous():
                 return nf12.nf12_linear(x, self.output_nf12, out_fp32=True, out=out)
             y = nf12.nf12_linear(x, self.output_nf12, out_fp32=True)
             if out is not None:

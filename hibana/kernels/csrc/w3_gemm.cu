@@ -636,15 +636,6 @@ void launch(torch::Tensor y, torch::Tensor ws, torch::Tensor counters, torch::Te
 //   fc2      grid (H / 128, min(pairs, 512)): the same loop over each pair's quantized h; FP32 y per pair (BF16 when
 //            the caller asks for its pairs in BF16: half the traffic of the widest tensor of a prefill call).
 //   combine  out[r] = bf16(sum_k w[r, k] * y[r, k]) in selection order.
-__device__ __forceinline__ float fast_tanh(float x) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-  float y;
-  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
-  return y;
-#else
-  return tanhf(x);
-#endif
-}
 
 namespace moe {
 
@@ -1145,7 +1136,7 @@ __device__ __forceinline__ void pass(const Params& p, float (*hsm)[kPass + 1], S
             for (int i = 0; i < 2; ++i) {
               float u = acc[mt][nt][2 * half + i] * rs[nt * 8 + 2 * t + i];
               if (u > 0.f) {
-                if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * fast_tanh(u * (1.f / S::CLAMP)));
+                if constexpr (S::CLAMP > 0.f) u = bf16r(S::CLAMP * tanhf(u * (1.f / S::CLAMP)));
                 else u = bf16r(u);
                 h[nt][i] = bf16r(u * u);
                 amax = fmaxf(amax, h[nt][i]);

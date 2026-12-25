@@ -42,6 +42,18 @@ def test_relaxed_accept_match_matches_reference(dtype):
                 ref[i, j] = True
     assert torch.equal(got, ref)
 
+    # Subnormal logits must not flush to zero (requires compiling accept_match without --use_fast_math).
+    if dtype == torch.float32:
+        sub = torch.full((1, 1, 64), -1.0, dtype=torch.float32, device=dev)
+        sub[0, 0, 0] = 3e-40  # subnormal FP32 > 0
+        sub[0, 0, 1] = 2e-40  # strictly smaller subnormal
+        sub[0, 0, 2] = 1e-40  # strictly smaller subnormal
+        z_sub = torch.tensor([[0]], dtype=torch.int64, device=dev)
+        y_sub = torch.tensor([[2]], dtype=torch.int64, device=dev)
+        # rank(y=2) is 2 (both 3e-40 and 2e-40 are > 1e-40); with top-k=2, must reject!
+        r_sub = torch.tensor([[2.0], [1.0]], dtype=torch.float32, device=dev)
+        assert not relaxed_accept_match(y_sub, z_sub, sub, r_sub)[0, 0].item()
+
 
 def test_wide_write_read_norm_w3_and_linear_scales():
     from hibana.kernels import w3
@@ -253,10 +265,39 @@ def test_sparse_mqa_all_neg1_tile_and_w3_moe_grid_stride():
     m1 = w3.pack_codes(*w3_moe.quantize(w1_raw, levels, ratios=(1.0,)), levels, rows_per_chunk=inter)
     m2 = w3.pack_codes(*w3_moe.quantize(w2_raw, levels, ratios=(1.0,)), levels, rows_per_chunk=hidden)
     experts = w3_moe.W3Experts.from_stacked(m1, m2, e)
-    for m_rows in (4, 16):
+    for m_rows in (4, 16, 24):
         x = torch.randn((m_rows, hidden), dtype=torch.bfloat16, device=dev) * 0.2
         ids = torch.stack([torch.randperm(e, device=dev)[:topk_e] for _ in range(m_rows)]).to(torch.int32)
         weights = torch.softmax(torch.randn((m_rows, topk_e), dtype=torch.float32, device=dev), dim=-1)
         ref_y = w3_moe.w3_moe(experts, x, ids, weights, max_experts=None)
         strided_y = w3_moe.w3_moe(experts, x, ids, weights, max_experts=3)
         assert torch.allclose(strided_y, ref_y, atol=1e-2, rtol=1e-2)
+
+
+def test_shortlist_rescore_high_k_dynamic_smem_and_compact_conv_guard():
+    from types import SimpleNamespace
+    from hibana.kernels import gdp, shortlist_rescore
+
+    dev = "cuda"
+    # K=11776 puts dynamic smem (47,104 B) + static smem (~4.5 KiB) above the 48 KiB default limit.
+    k_big, v_big, r = 11776, 512, 16
+    logits = torch.randn((1, v_big), dtype=torch.bfloat16, device=dev)
+    x = torch.randn((1, k_big), dtype=torch.bfloat16, device=dev) * 0.05
+    weight = torch.randn((v_big, k_big), dtype=torch.bfloat16, device=dev) * 0.05
+    assert shortlist_rescore.can_shortlist_rescore(logits, x, weight, None, None, r)
+    cand, exact = shortlist_rescore.shortlist_rescore(logits, x, weight, None, None, r)
+    ref_vals = (x.float() @ weight[cand[0]].float().t())[0]
+    assert torch.allclose(exact[0], ref_vals, atol=5e-2, rtol=1e-2)
+
+    # compact_conv must raise on mismatched layout instead of silently corrupting conv state.
+    bad_pool = SimpleNamespace(
+        layer_ids=[0],
+        ssm_all=torch.zeros((1, 2, 4, 4, 4), dtype=torch.float32, device=dev),
+        conv_all=torch.zeros((1, 2, 16, 4), dtype=torch.bfloat16, device=dev),
+    )
+    state = gdp.AcceptedState(bad_pool, batch=2, steps=4, key_heads=2, compact_conv=True)
+    windows = torch.zeros((1, 2, 4, 16, 4), dtype=torch.bfloat16, device=dev)
+    slots = torch.tensor([0], dtype=torch.int32, device=dev)
+    counts = torch.tensor([2], dtype=torch.int32, device=dev)
+    with pytest.raises(ValueError, match="compact_conv"):
+        state.commit_conv(bad_pool, windows, slots, counts)

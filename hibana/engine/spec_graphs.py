@@ -66,6 +66,12 @@ class VerifyGraphs:
 
     def _static(self, b: int) -> dict:
         d, s = self.device, self.s_len
+        if self._shared_kv_indices is not None:
+            if b not in self._shared_kv_indices:
+                self._shared_kv_indices[b] = torch.zeros(b * self.kv_capacity, dtype=torch.int32, device=d)
+            kv_indices = self._shared_kv_indices[b]
+        else:
+            kv_indices = torch.zeros(b * self.max_context, dtype=torch.int32, device=d)
         st = {
             "tokens": torch.zeros(b * s, dtype=torch.int64, device=d),
             "positions": torch.zeros(b * s, dtype=torch.int64, device=d),
@@ -74,11 +80,7 @@ class VerifyGraphs:
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "qo_indptr": torch.arange(0, b * s + 1, s, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "kv_indices": (
-                self._shared_kv_indices.setdefault(b, torch.zeros(b * self.kv_capacity, dtype=torch.int32, device=d))
-                if self._shared_kv_indices is not None
-                else torch.zeros(b * self.max_context, dtype=torch.int32, device=d)
-            ),
+            "kv_indices": kv_indices,
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "side": self.ex.extras.buffers(b * s) if self.ex.extras is not None else None,  # the model's static side inputs
         }
@@ -280,6 +282,8 @@ class RaggedVerifyGraphs:
 
     def _static(self, b: int, rows: int) -> dict:
         d, s = self.device, self.steps
+        if b not in self._kv_indices:
+            self._kv_indices[b] = torch.zeros(b * self.max_context, dtype=torch.int32, device=d)
         st = {
             "tokens": torch.zeros(rows, dtype=torch.int64, device=d),
             "positions": torch.zeros(rows, dtype=torch.int64, device=d),
@@ -288,7 +292,7 @@ class RaggedVerifyGraphs:
             "slots": torch.zeros(b, dtype=torch.int32, device=d),
             "qo_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "kv_indices": self._kv_indices.setdefault(b, torch.zeros(b * self.max_context, dtype=torch.int32, device=d)),
+            "kv_indices": self._kv_indices[b],
             "last_page_len": torch.ones(b, dtype=torch.int32, device=d),
             "rows_seq": torch.zeros(rows, dtype=torch.int32, device=d),
             "rows_pos": torch.zeros(rows, dtype=torch.int32, device=d),

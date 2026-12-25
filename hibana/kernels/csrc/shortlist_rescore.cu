@@ -21,7 +21,7 @@ __device__ __forceinline__ uint16_t bf16_to_ord(uint16_t bits) {
   return (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits ^ 0x8000u);
 }
 
-// Order-preserving uint32 key for IEEE FP32 (-inf -> 0x00000000, +inf -> 0xFF800000, NaN -> 0xFFFFFFFF).
+// Order-preserving uint32 key for IEEE FP32 (-inf -> 0x007FFFFF, +inf -> 0xFF800000, NaN -> 0xFFFFFFFF).
 __device__ __forceinline__ uint32_t f32_to_ord(float v) {
   if (isnan(v)) return 0xFFFFFFFFu;
   uint32_t u = __float_as_uint(v);
@@ -366,10 +366,12 @@ void launch_rescore(
       reinterpret_cast<uint64_t*>(partial.data_ptr()), splits);
   const size_t x_smem_bytes = static_cast<size_t>(K) * sizeof(float);
   auto k2 = topk_rescore_stage2_kernel<R, WKind>;
-  static int configured_smem = 48 * 1024;
-  if (static_cast<int>(x_smem_bytes) > configured_smem) {
+  static int configured_smem[16] = {};
+  const int dev_idx = logits.device().index();
+  const bool cacheable_dev = (dev_idx >= 0 && dev_idx < 16);
+  if (!cacheable_dev || static_cast<int>(x_smem_bytes) > configured_smem[dev_idx]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(k2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(x_smem_bytes)));
-    configured_smem = static_cast<int>(x_smem_bytes);
+    if (cacheable_dev) configured_smem[dev_idx] = static_cast<int>(x_smem_bytes);
   }
   const uint8_t* ws_ptr = w_scale.has_value() ? w_scale->data_ptr<uint8_t>() : nullptr;
   const int64_t ws_s0 = w_scale.has_value() ? w_scale->stride(0) : 0;

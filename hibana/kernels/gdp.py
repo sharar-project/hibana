@@ -369,12 +369,17 @@ class AcceptedState:
             and conv_all.shape[0] == conv_windows_all.shape[0] and conv_all.shape[2:] == conv_windows_all.shape[3:]
             and conv_all.dtype == conv_windows_all.dtype
         ):
+            if self.compact_conv:
+                raise ValueError("compact_conv commit_conv requires matching CUDA conv_all and conv_windows_all layouts")
             return False
         if slots.numel() == 0:
             return True
         if self.compact_conv:
             if not (conv_all.stride(3) == 1 and conv_all.stride(2) == 3 and conv_windows_all[0].is_contiguous() and conv_all.shape[3] == 3):
-                return False
+                raise ValueError(
+                    f"compact_conv commit_conv requires contiguous [L, B, steps, D, 3] windows and stride-(..., 3, 1) conv_all, "
+                    f"got conv_all.shape={tuple(conv_all.shape)} conv_all.stride={conv_all.stride()}"
+                )
             layers, batch, steps, dim, _ = conv_windows_all.shape
             raw_x = conv_windows_all.as_strided((layers, batch, steps, dim), (conv_windows_all.stride(0), steps * dim, dim, 1))
             _module().gdp_commit_conv_raw(conv_all, raw_x, _as_i32(slots), _as_i32(counts))

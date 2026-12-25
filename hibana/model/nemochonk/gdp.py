@@ -290,11 +290,14 @@ class NemoChonkGdp(nn.Module):
         replay_kw = ctx.verify_replay.get(self.layer_id, {})
         compact_conv = bool(getattr(ctx.verify_replay, "compact_conv", False))
         conv_win = ctx.verify_conv_windows[self.layer_id]
-        if compact_conv and conv_win.is_cuda and conv_win.is_contiguous() and conv_win.ndim == 4 and conv_win.shape[3] == 3:
+        if compact_conv:
+            if not (conv_win.is_cuda and conv_win.is_contiguous() and conv_win.ndim == 4 and conv_win.shape[3] == 3):
+                raise ValueError(
+                    f"compact_conv requires contiguous CUDA [B, steps, D, 3] verify_conv_windows, got "
+                    f"device={conv_win.device} contiguous={conv_win.is_contiguous()} shape={tuple(conv_win.shape)}"
+                )
             b_w, s_w, d_w, _ = conv_win.shape
             conv_win = conv_win.reshape(-1)[: b_w * s_w * d_w].view(b_w, s_w, d_w)
-        else:
-            compact_conv = False
         qkv_conv, z, decay, beta_logits = self._prep_qkvdb(
             x, conv_states, ctx.seq_slots, prequantized=prequantized,
             conv_windows=conv_win, steps=ctx.verify_steps, compact_raw=compact_conv,

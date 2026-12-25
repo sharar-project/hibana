@@ -704,12 +704,6 @@ __device__ __forceinline__ void gdp_grid_wait() {
 #endif
 }
 
-__device__ __forceinline__ void gdp_grid_launch() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
-}
-
 struct GdpW3Params {
   const __nv_bfloat16 *q, *k, *v, *z, *o_norm_w;
   const void *decay, *beta_logits, *dt_bias;
@@ -755,8 +749,6 @@ __global__ void __launch_bounds__(512) gdp_run_v64_w3_kernel(const GdpW3Params p
 
   const int bos = n * p.T;
   const int T = p.T;
-  const int64_t slot = p.h0_indices[n];
-  const int64_t ring_slot = p.ring_k ? p.ring_indices[n] : -1;
   const float neg_a = -__expf(p.A_log[hv]);
   const float dtb = load_val(p.dt_bias, hv, p.dt_bias_f32);
   const bool ring_k_writer = (hv % (p.HV / p.H) == 0);
@@ -764,6 +756,8 @@ __global__ void __launch_bounds__(512) gdp_run_v64_w3_kernel(const GdpW3Params p
   const bool rv_vec_ok = (p.ring_v != nullptr) && ((reinterpret_cast<uintptr_t>(p.ring_v) & 15u) == 0u) && ((p.ring_v_slot & 7) == 0);
 
   gdp_grid_wait();
+  const int64_t slot = p.h0_indices[n];
+  const int64_t ring_slot = p.ring_k ? p.ring_indices[n] : -1;
   float h[16];
   if (slot >= 0) {
     load_row16(h, p.h0 + slot * p.h0_stride + (static_cast<int64_t>(hv) * kV + row) * kK, sub_lane);
@@ -1428,6 +1422,7 @@ std::tuple<torch::Tensor, torch::Tensor> gdp_recurrence_w3(
   TORCH_CHECK(h0.dtype() == torch::kFloat && h0.size(1) == HV && h0.size(2) == kV && h0.size(3) == kK);
   TORCH_CHECK(h0.stride(3) == 1 && h0.stride(2) == kK && h0.stride(1) == kV * kK);
   TORCH_CHECK(HV % H == 0);
+  TORCH_CHECK(A_log.dtype() == torch::kFloat && A_log.numel() == HV);
   TORCH_CHECK(decay.stride(1) == 1 && beta_logits.stride(2) == 1 && beta_logits.stride(1) == kU);
   auto q_out = torch::empty({tokens, HV * kV}, q.options().dtype(torch::kFloat8_e4m3fn));
   auto s_out = torch::empty({tokens, HV * 2}, q.options().dtype(torch::kFloat32));
