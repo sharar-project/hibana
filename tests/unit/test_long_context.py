@@ -5,14 +5,15 @@ import pytest
 from hibana.engine.profile import MAX_CONTEXT, ServingProfile
 from hibana.cache import ledger as ledger_mod
 from hibana.cache.ledger import CACHED_SNAPSHOTS, GIB, SHARED_CONTEXT, Ledger
-from hibana.target import DEFAULT_TARGET
+from hibana.target import DEFAULT_TARGET, NEMOCHONK
 
 FLOOR = ledger_mod.host_floor_bytes()  # the host floor the plans leave (HIBANA_HOST_FLOOR_GIB)
 LEFT = FLOOR + ledger_mod.PLAN_SLACK_BYTES  # what a plan leaves unplanned: the floor and the slack for later reads
 
 
 def test_profile_accepts_the_native_context_and_nothing_beyond():
-    assert MAX_CONTEXT == DEFAULT_TARGET.max_position_embeddings == 262144
+    assert MAX_CONTEXT == NEMOCHONK.max_position_embeddings == 1_048_576  # the largest native context among the pinned targets
+    assert DEFAULT_TARGET.max_position_embeddings == 262144
     assert ServingProfile(max_context=MAX_CONTEXT).max_context == MAX_CONTEXT
     with pytest.raises(ValueError):
         ServingProfile(max_context=MAX_CONTEXT + 1)
@@ -84,19 +85,21 @@ def test_a_wide_batch_with_compact_state_gets_slots_for_its_cached_prompts(monke
 
 
 def test_long_context_guarantees_one_request_not_four(monkeypatch):
-    got = plan(monkeypatch, MAX_CONTEXT)
-    assert got.kv_tokens >= MAX_CONTEXT
-    # Four full 262K requests (32 GiB of KV) would not be required up front.
-    assert 4 * MAX_CONTEXT * DEFAULT_TARGET.kv_bytes_per_token > 30 * GIB
-    tight = plan(monkeypatch, MAX_CONTEXT, available_gib=LEFT / GIB + 16)
-    assert tight.kv_tokens >= MAX_CONTEXT
+    # NemoChonk serves its native 1,048,576: the plan guarantees one request at that length (about 5.3 GiB of KV
+    # pages), not four (about 21 GiB).
+    led = Ledger(start_available=90 * GIB, target=NEMOCHONK)
+    assert led.plan(max_running=4, context_len=MAX_CONTEXT).kv_tokens >= MAX_CONTEXT
+    assert 4 * MAX_CONTEXT * NEMOCHONK.kv_bytes_per_token > 15 * GIB
+    monkeypatch.setattr(ledger_mod, "mem_available_bytes", lambda: LEFT + 16 * GIB)
+    tight = Ledger(start_available=LEFT + 16 * GIB, target=NEMOCHONK)
+    assert tight.plan(max_running=4, context_len=MAX_CONTEXT).kv_tokens >= MAX_CONTEXT
 
 
 def test_intermediate_contexts_guarantee_the_larger_of_the_two(monkeypatch):
     kv = DEFAULT_TARGET.kv_bytes_per_token
     assert plan(monkeypatch, 65536).kv_tokens >= max(65536, 4 * SHARED_CONTEXT)
     with pytest.raises(MemoryError):
-        plan(monkeypatch, MAX_CONTEXT, available_gib=LEFT / GIB + (MAX_CONTEXT * kv) // GIB - 1)
+        plan(monkeypatch, 262144, available_gib=LEFT / GIB + (262144 * kv) // GIB - 1)  # the 27B cannot serve 1M, so its tight boundary is its native 262,144
 
 
 def test_wide_batches_split_the_shared_guarantee(monkeypatch):
@@ -106,7 +109,7 @@ def test_wide_batches_split_the_shared_guarantee(monkeypatch):
     four = Ledger(start_available=90 * GIB).plan(max_running=4, context_len=32768)
     wide = Ledger(start_available=90 * GIB).plan(max_running=16, context_len=32768)
     assert 4 * SHARED_CONTEXT <= wide.kv_tokens <= four.kv_tokens and wide.state_slots >= 17
-    assert Ledger(start_available=90 * GIB).plan(max_running=16, context_len=MAX_CONTEXT).kv_tokens >= MAX_CONTEXT
+    assert Ledger(start_available=90 * GIB, target=NEMOCHONK).plan(max_running=16, context_len=MAX_CONTEXT).kv_tokens >= MAX_CONTEXT
 
 
 

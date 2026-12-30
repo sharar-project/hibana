@@ -3,10 +3,11 @@
 from dataclasses import dataclass
 
 
-# Contexts up to the target's native 262,144 positions are served; batches of up to
-# four requests (sixteen in the throughput profile) share the KV pool, and
+# Contexts up to the largest native context among the pinned targets (NemoChonk's 1,048,576) are served; a target is
+# bounded by its own checkpoint's positions (the launcher's settings resolution and Executor check
+# max_position_embeddings), batches of up to four requests (sixteen in the throughput profile) share the KV pool, and
 # admission budgets each request's actual tokens.
-MAX_CONTEXT = 262144
+MAX_CONTEXT = 1_048_576
 MAX_BATCH = 128
 BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128)  # CUDA-graph batch sizes; a batch pads to the smallest that holds it
 

@@ -309,6 +309,9 @@ def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["hibana", "serve", "nemochonk", "--detach"])
     assert cli.main(["serve", "nemochonk", "--detach"]) == 0
     assert cli.main(["serve", "nemochonk"]) == 0
+    # a serve leaves its resolved HIBANA_MAX_CONTEXT in the process environment; these three serves share one process,
+    # so drop nemochonk's (its native 1,048,576) before serving a target whose native length is smaller
+    monkeypatch.delenv("HIBANA_MAX_CONTEXT", raising=False)
     assert cli.main(["serve", "flashnext"]) == 0  # the other targets keep the flat peak
     expected_peak = preflight.load_peak_kib("nemochonk")
     assert expected_peak == 74 * 2**20

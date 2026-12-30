@@ -16,7 +16,7 @@ hibana chat nemochonk
 ## The model as served
 
 72 sublayers (`hybrid_layer_pattern`) collapse into 40 decoder blocks (`hidden_size = 3072`, `vocab_size = 262,144`,
-`max_position_embeddings = 1,048,576`, served up to `262,144`), connected by 3-stream wide residuals (`num_residuals = 3`,
+`max_position_embeddings = 1,048,576`, served in full), connected by 3-stream wide residuals (`num_residuals = 3`,
 `max_forget = 0.1`):
 
 - **32 Gated Delta Product (GDP) blocks (`M`)**: `24` QK/V heads (`qk_head_dim = 128`, `v_head_dim = 64`),

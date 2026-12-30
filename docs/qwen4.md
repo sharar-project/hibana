@@ -24,7 +24,7 @@ sparse-attention layer, ten times; hyper-connections over four residual streams;
 | Attention heads (KV) / DeltaNet value heads | 24 (2) / 48 | 16 (2) / 32 |
 | Routed experts, per token, width | 512, 10, 640 | 256, 8, 512 |
 | Hyper-connection rank, PLE width, n-gram vocabulary | 320, 2,560, 20M | 256, 2,048, 10M |
-| Context | 262,144 | 1,048,576 (served up to 262,144) |
+| Context | 262,144 | 1,048,576 (default 262,144; `HIBANA_MAX_CONTEXT` reaches the native 1,048,576) |
 
 The checkpoint's tensor names are Flash-Next's. RadixArk quantized only the routed experts (NVFP4) and the PLE table
 (FP8, 128-byte rows where Flash-Next's are 160, read from the shards); attention, DeltaNet, hyper-connections, shared
