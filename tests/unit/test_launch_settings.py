@@ -547,39 +547,48 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     from hibana.engine.config import EngineConfig
 
     ex = resolve(env, "nemochonk", "exact")
-    assert (ex.target, ex.port, ex.proposer) == ("nemochonk", 30009, "mtp")
+    assert (ex.target, ex.port, ex.proposer) == ("nemochonk", 30009, "dfly2")
     assert ex.get("HIBANA_NEMOCHONK_LM_HEAD") == "bf16"
     assert ex.get("HIBANA_NEMOCHONK_TRUNK") == "nf12"
     assert ex.get("HIBANA_ACCEPT_DEFAULT") == "off" and ex.get("HIBANA_ACCEPT_SOFT") == "0"
     assert (ex.get("HIBANA_DEVICE_ACCEPT"), ex.get("HIBANA_MOE_KEEP"), ex.get("HIBANA_MOE_BUDGET")) == ("0", "0", "0")
-    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD"), ex.get("HIBANA_MTP_SAMPLE")) == ("3", "4", "w2", "1")
-    assert ex.spec == 3
+    assert (ex.get("HIBANA_SPEC"), ex.get("HIBANA_MAX_BATCH"), ex.get("HIBANA_DRAFT_HEAD"), ex.get("HIBANA_DRAFT_PRECISION")) == ("3", "4", "w3", "w3")
+    assert ex.spec == 3 and ex.has_pinned_draft
 
     fast = resolve(env, "nemochonk")
-    assert fast.profile == "fast" and fast.spec == 6
+    assert fast.profile == "fast" and fast.proposer == "dfly2" and fast.spec == 7
     assert fast.get("HIBANA_W3_DECODE") == "1"
     assert fast.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
     assert fast.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
-    assert (fast.get("HIBANA_DRAFT_HEAD"), fast.get("HIBANA_DRAFT_HEAD_RESCORE")) == ("w2", "16")
+    assert (fast.get("HIBANA_DRAFT_HEAD"), fast.get("HIBANA_DRAFT_HEAD_RESCORE"), fast.get("HIBANA_DRAFT_PRECISION")) == ("w2", "16", "w3")
     assert (fast.get("HIBANA_DEVICE_ACCEPT"), fast.get("HIBANA_MTP_SAMPLE")) == ("1", "1")
-    assert (fast.get("HIBANA_ACCEPT_DEFAULT"), fast.get("HIBANA_ACCEPT_SOFT"), fast.get("HIBANA_ACCEPT_SOFT_GATE")) == ("2:0.5", "0.25", "3:2.0")
+    assert (fast.get("HIBANA_ACCEPT_DEFAULT"), fast.get("HIBANA_ACCEPT_SOFT"), fast.get("HIBANA_ACCEPT_SOFT_GATE")) == ("2:0.5", "0", "off")
     assert (fast.get("HIBANA_MOE_KEEP"), fast.get("HIBANA_MOE_BUDGET")) == ("6", "24:128")
-    assert (fast.get("HIBANA_SPEC"), fast.get("HIBANA_SPEC_DEPTHS"), fast.get("HIBANA_SPEC_STEP_COST"), fast.get("HIBANA_SPEC_ADAPTIVE_BATCH")) == ("6", "2:5,4:4", "0.10", "8")
+    assert (fast.get("HIBANA_SPEC"), fast.get("HIBANA_SPEC_DEPTHS"), fast.get("HIBANA_SPEC_STEP_COST"), fast.get("HIBANA_SPEC_ADAPTIVE_BATCH")) == ("7", "2:7,4:6", "0.10", "8")
     fast_cfg = EngineConfig.from_env(fast.engine_env(None))
-    assert fast_cfg.spec_adaptive_batch == 8
+    assert fast_cfg.spec_adaptive_batch == 8 and fast_cfg.accept_soft == 0.0
     assert fast_cfg.nemochonk_lm_head == "w3" and fast_cfg.nemochonk_trunk == "fp8" and fast_cfg.draft_head == "w2" and fast_cfg.draft_head_rescore == 16
     assert fast_cfg.w3_decode is False  # calibrated-only fallback when no W3 checkpoint is passed
 
     tp_prof = resolve(env, "nemochonk", "throughput")
-    assert tp_prof.spec == 6 and tp_prof.get("HIBANA_MAX_BATCH") == "16"
+    assert tp_prof.proposer == "dfly2" and tp_prof.spec == 7 and tp_prof.get("HIBANA_MAX_BATCH") == "16"
     assert tp_prof.get("HIBANA_W3_DECODE") == "1"
-    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:4,16:3"
+    assert tp_prof.get("HIBANA_SPEC_DEPTHS") == "2:7,4:6,8:5,16:3"
     assert tp_prof.get("HIBANA_SPEC_STEP_COST") == "0.10"
-    assert tp_prof.get("HIBANA_SPEC_ADAPTIVE_BATCH") == "16"
+    assert tp_prof.get("HIBANA_SPEC_ADAPTIVE_BATCH") == "8"
+    assert (tp_prof.get("HIBANA_ACCEPT_DEFAULT"), tp_prof.get("HIBANA_ACCEPT_SOFT"), tp_prof.get("HIBANA_ACCEPT_SOFT_GATE")) == ("2:0.5", "0", "off")
     assert tp_prof.get("HIBANA_NEMOCHONK_LM_HEAD") == "w3"
     assert tp_prof.get("HIBANA_NEMOCHONK_TRUNK") == "fp8"
     assert (ex.get("HIBANA_STABLE_NUMERICS"), fast.get("HIBANA_STABLE_NUMERICS"), tp_prof.get("HIBANA_STABLE_NUMERICS")) == ("1", "0", "0")
     assert EngineConfig.from_env(ex.engine_env(None)).stable_numerics and not fast_cfg.stable_numerics
+
+    # Explicit --proposer mtp retains MTP's depth table and sampled relaxation defaults.
+    mtp_fast = resolve(env, "nemochonk", "fast", overrides={"HIBANA_PROPOSER": "mtp"})
+    assert mtp_fast.proposer == "mtp" and mtp_fast.spec == 6 and mtp_fast.get("HIBANA_DRAFT_HEAD") == "w2"
+    assert mtp_fast.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4"
+    assert (mtp_fast.get("HIBANA_ACCEPT_DEFAULT"), mtp_fast.get("HIBANA_ACCEPT_SOFT"), mtp_fast.get("HIBANA_ACCEPT_SOFT_GATE")) == ("2:0.5", "0.25", "3:2.0")
+    mtp_tp = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_PROPOSER": "mtp"})
+    assert mtp_tp.get("HIBANA_SPEC_DEPTHS") == "2:5,4:4,8:4,16:3" and mtp_tp.get("HIBANA_SPEC_ADAPTIVE_BATCH") == "16"
 
     # Clamping HIBANA_MAX_BATCH / HIBANA_SPEC updates HIBANA_SPEC_DEPTHS cleanly.
     capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})

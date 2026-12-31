@@ -423,3 +423,148 @@ def test_nemochonk_allocates_parameters_directly_on_its_device():
     m = NemoChonk(target=NEMOCHONK, device="meta")
     assert all(p.device.type == "meta" for p in m.parameters())
     assert all(b.device.type == "meta" for b in m.buffers())
+
+
+def _synthetic_dfly2_cfg(target=NEMOCHONK, *, kv_layers=None, num_layers=None, intermediate_size=9216, hc_inter=3072) -> dict:
+    kv = list(kv_layers if kv_layers is not None else [22, 27, 32, 36])
+    nl = len(kv) if num_layers is None else num_layers
+    return {
+        "architectures": ["DFly2DraftModel"],
+        "model_type": "dfly2",
+        "hidden_size": target.hidden_size,
+        "intermediate_size": intermediate_size,
+        "num_hidden_layers": nl,
+        "num_attention_heads": target.num_attention_heads,
+        "num_key_value_heads": target.num_kv_heads,
+        "head_dim": target.head_dim,
+        "vocab_size": target.vocab_size,
+        "rms_norm_eps": target.rms_norm_eps,
+        "hidden_act": "silu",
+        "tie_word_embeddings": False,
+        "target_hidden_size": target.hidden_size,
+        "target_num_hidden_layers": target.num_layers,
+        "target_layer_ids": [i - 1 for i in kv],
+        "mask_token_id": min(999, target.vocab_size - 1),
+        "target_kv_layers": kv,
+        "target_index_layer": kv,
+        "target_index_topk": target.indexer_budget,
+        "attention_type": "mistral5_mqa",
+        "draft_mlp_type": "dense",
+        "mtp_fusion": "slot0",
+        "enable_hidden_correction": True,
+        "hidden_correction_intermediate_size": hc_inter,
+        "enable_confidence_head": True,
+        "markov_rank": 0,
+    }
+
+
+def test_dfly2_config_launch_budget_and_kxk_cpu_parity(tmp_path):
+    from types import SimpleNamespace
+    from hibana.cache.spec_budget import SpecConfig
+    from hibana.model.nemochonk.dfly2 import NemoChonkDFly2Model, build_dfly_reuse_topk, validate_dfly2_config
+
+    cfg = _synthetic_dfly2_cfg()
+    norm = validate_dfly2_config(cfg, NEMOCHONK)
+    assert norm["target_kv_layers"] == (22, 27, 32, 36) and norm["mask_token_id"] == 999
+    for patch_kv, match in (
+        ({"model_type": "dflash"}, "model_type"),
+        ({"target_kv_layers": [22, 22, 32, 36], "target_layer_ids": [21, 21, 31, 35]}, "distinct"),
+        ({"target_kv_layers": [0, 27, 32, 36], "target_layer_ids": [-1, 26, 31, 35]}, "full_attention"),
+        ({"target_layer_ids": [20, 26, 31, 35]}, "target_layer_ids"),
+        ({"mtp_fusion": "bogus"}, "mtp_fusion"),
+        ({"mask_token_id": NEMOCHONK.vocab_size}, "mask_token_id"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            validate_dfly2_config({**cfg, **patch_kv}, NEMOCHONK)
+
+    # Launch resolution, preflight pins, and SpecConfig limits for dfly2.
+    env = {"HOME": str(tmp_path), "HIBANA_CONFIG_FILE": str(tmp_path / "none.env")}
+    s = launch.resolve("nemochonk", "exact", overrides={"HIBANA_PROPOSER": "dfly2"}, env=env)
+    assert s.proposer == "dfly2" and s.spec == 3 and s.has_pinned_draft and not s.parallel_draft
+    assert s.get("HIBANA_DRAFT_PRECISION") == "w3" and s.get("HIBANA_DRAFT_HEAD") == "w3"
+    s_fast = launch.resolve("nemochonk", "fast", overrides={"HIBANA_PROPOSER": "dfly2"}, env=env)
+    assert s_fast.spec == 7 and s_fast.get("HIBANA_DRAFT_PRECISION") == "w3" and s_fast.get("HIBANA_DRAFT_HEAD") == "w2"
+    assert s_fast.get("HIBANA_DRAFT_HEAD_RESCORE") == "16"
+    assert s_fast.get("HIBANA_SPEC_DEPTHS") == "2:7,4:6"
+    assert s_fast.get("HIBANA_ACCEPT_DEFAULT") == "2:0.5" and s_fast.get("HIBANA_ACCEPT_SOFT") == "0"
+    s_tp = launch.resolve("nemochonk", "throughput", overrides={"HIBANA_PROPOSER": "dfly2"}, env=env)
+    assert s_tp.get("HIBANA_SPEC_DEPTHS") == "2:7,4:6,8:5,16:3" and s_tp.get("HIBANA_DRAFT_HEAD") == "w2"
+    assert s_tp.get("HIBANA_ACCEPT_SOFT") == "0"
+    for prop in ("dfly2", "mtp"):
+        with pytest.raises(ValueError, match="HIBANA_SPEC_POLICY=budget"):
+            launch.resolve("nemochonk", "exact", overrides={"HIBANA_PROPOSER": prop, "HIBANA_SPEC_POLICY": "budget"}, env=env)
+    pins = preflight.pinned_snapshots(s)
+    assert len(pins) == 2 and pins[1][1:] == nc_cfg.DRAFT_PINS["dfly2"]
+    with pytest.raises(ValueError, match="NemoChonk's DFly2"):
+        launch.resolve("27b", "fast", overrides={"HIBANA_PROPOSER": "dfly2"}, env=env)
+    with pytest.raises(ValueError, match="W3 draft precision"):
+        launch.resolve("nemochonk", "fast", overrides={"HIBANA_PROPOSER": "mtp", "HIBANA_DRAFT_PRECISION": "w3"}, env=env)
+    assert SpecConfig("dfly2", 16, "reconstruct", "w3").draft_precision == "w3"
+    with pytest.raises(ValueError, match="DFly2"):
+        SpecConfig("dflash2", 7, "reconstruct", "w3")
+    with pytest.raises(ValueError, match="proposer/depth"):
+        SpecConfig("dfly2", 17)
+
+    # CPU KxK parity against exact sequential selection + embed sharing when bitwise identical.
+    lt, ft = nc_cfg.parse_hybrid_layer_pattern("M*M*")
+    small = replace(
+        NEMOCHONK, hidden_size=32, intermediate_size=64, num_layers=4, layer_types=lt, ffn_layer_types=ft,
+        vocab_size=96, indexer_budget=16, num_experts=4, experts_per_token=2, moe_intermediate_size=32,
+        moe_latent_size=32, shared_expert_intermediate_size=32, linear_num_key_heads=2, linear_num_value_heads=2,
+    )
+    torch.manual_seed(17)
+    d, inter, vocab = 32, 64, 96
+    embed = (torch.randn(vocab, d) * 0.1).to(torch.bfloat16)
+    out_w = (torch.randn(vocab, d) * 0.1).to(torch.bfloat16)
+    tgt = SimpleNamespace(target=small, device=torch.device("cpu"), tok_embeddings=embed, output_weight=out_w)
+    bf = lambda sh: (torch.randn(sh) * 0.05).to(torch.bfloat16)  # noqa: E731
+    weights = {
+        "embed_tokens.weight": embed.clone(),
+        "final_norm.weight": torch.ones(d, dtype=torch.bfloat16),
+        "mtp_fusion.enorm.weight": torch.ones(d, dtype=torch.bfloat16),
+        "mtp_fusion.hnorm.weight": torch.ones(d, dtype=torch.bfloat16),
+        "mtp_fusion.eh_proj.weight": bf((d, 2 * d)),
+        "mtp_fusion.gate": bf((d,)),
+        "hidden_correction.hidden_norm.weight": torch.ones(d, dtype=torch.bfloat16),
+        "hidden_correction.embed_norm.weight": torch.ones(d, dtype=torch.bfloat16),
+        "hidden_correction.gate_proj.weight": bf((d, 2 * d)),
+        "hidden_correction.up_proj.weight": bf((d, 2 * d)),
+        "hidden_correction.down_proj.weight": bf((d, d)),
+        "confidence_head.proj.weight": bf((1, d)),
+        "confidence_head.proj.bias": bf((1,)),
+    }
+    for i in range(2):
+        weights.update({
+            f"layers.{i}.input_layernorm.weight": torch.ones(d, dtype=torch.bfloat16),
+            f"layers.{i}.post_attention_layernorm.weight": torch.ones(d, dtype=torch.bfloat16),
+            f"layers.{i}.self_attn.q_proj.weight": bf((16 * 256, d)),
+            f"layers.{i}.self_attn.k_proj.weight": bf((256, d)),
+            f"layers.{i}.self_attn.v_proj.weight": bf((256, d)),
+            f"layers.{i}.self_attn.o_proj.weight": bf((d, 16 * 256)),
+            f"layers.{i}.mlp.gate_proj.weight": bf((inter, d)),
+            f"layers.{i}.mlp.up_proj.weight": bf((inter, d)),
+            f"layers.{i}.mlp.down_proj.weight": bf((d, inter)),
+        })
+    draft = NemoChonkDFly2Model(weights, tgt, device="cpu", cfg=_synthetic_dfly2_cfg(small, kv_layers=[1, 3], intermediate_size=inter, hc_inter=d))
+    assert not draft.own_embed_tokens and draft.embed_tokens is embed
+
+    hidden = torch.randn(2, 6, d, dtype=torch.bfloat16)
+    anchor_embed = torch.randn(2, d, dtype=torch.bfloat16)
+    tok_seq, conf_seq = draft.select_sequential(hidden, anchor_embed, 5, with_confidence=True)
+    tok_kxk, conf_kxk = draft.select_greedy_kxk(hidden, anchor_embed, 5, vocab - 1, with_confidence=True)
+    assert torch.equal(tok_kxk, tok_seq)
+    torch.testing.assert_close(conf_kxk, conf_seq, atol=1e-4, rtol=1e-4)
+
+    # Reuse top-k builder causal & inactive masking.
+
+    tk_out = torch.full((2, 2 * 3, 32), -1, dtype=torch.int32)
+    tgt_tk = torch.full((2, 3, 16), -1, dtype=torch.int32)
+    tgt_tk[0, 1, :4] = torch.tensor([10, 11, 12, 13], dtype=torch.int32)
+    tgt_tk[1, 1, :2] = torch.tensor([20, 21], dtype=torch.int32)
+    build_dfly_reuse_topk(
+        tk_out, tgt_tk, torch.tensor([1, 2], dtype=torch.int32),
+        torch.tensor([[100, 101, 102], [200, 201, 202]], dtype=torch.int32),
+        torch.tensor([True, False]), 16, 3,
+    )
+    assert tk_out[0, 0, :4].tolist() == [10, 11, 12, 13] and tk_out[0, 0, 16:19].tolist() == [100, -1, -1]
+    assert tk_out[0, 2, 16:19].tolist() == [100, 101, 102] and (tk_out[:, 3:, :] == -1).all()

@@ -11,6 +11,9 @@ def test_precision_contract_rejects_unsupported_proposers_and_formats():
     with pytest.raises(ValueError):
         SpecConfig('dflash2', 7, 'reconstruct', 'fp4')
     assert SpecConfig('dflash2', 15, 'reconstruct', 'fp8').draft_precision == 'fp8'
+    assert SpecConfig('dfly2', 7, 'reconstruct', 'w3').draft_precision == 'w3'
+    with pytest.raises(ValueError, match='DFly2'):
+        SpecConfig('dflash2', 7, 'reconstruct', 'w3')
 
 
 def test_packed_weight_owns_smaller_storage_and_zero_weights_have_finite_scale():

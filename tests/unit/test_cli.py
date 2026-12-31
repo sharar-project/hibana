@@ -303,6 +303,7 @@ def test_serve_passes_target_load_peak_to_check_host(home, monkeypatch):
     monkeypatch.setattr(preflight, "check_host",
                         lambda floor_kib=None, peak_kib=None: seen.append((floor_kib, peak_kib)) or {"gpu": "GB10", "memory": "128 GiB"})
     monkeypatch.setattr(run.guard, "start_thread", lambda **kw: None)
+    monkeypatch.setattr(run, "install_env", lambda env: None)
     monkeypatch.setattr(cli, "run_engine", lambda args, parser: 0)
     monkeypatch.setattr(service, "start", lambda unit, argv, log, description: None)
     monkeypatch.setattr(service, "follow_startup", lambda unit, log, url: 0)

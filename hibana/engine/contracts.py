@@ -23,6 +23,8 @@ class FeatureRequest:
     # an attention layer (Inkling: visit) whose queries the forward also returns, as it attends with them:
     # features["queries"], bf16 [T, heads x head_dim]
     queries: int | None = None
+    # sparse-attention layer IDs whose indexer top-k selections the forward returns in features[lid]: int32 [T, topk]
+    index_layers: tuple[int, ...] = ()
 
 
 class ForwardResult(TypedDict):
@@ -46,6 +48,7 @@ class Capabilities:
     short_drafts: bool = False      # propose(..., depth=d) drafts only the d tokens a shallower round verifies; capture_graphs(log, depths={d: buckets}) at the verify graphs' pairs
     batched_commit: bool = False    # a plain decode step commits its requests' rows through one accepted_batch call (width 1), not ingest_prefill a request at a time
     scored_drafts: bool = False     # ScoredDrafts: with score_drafts set, Proposal.acceptance gives each drafted position's probability of acceptance (a depth per request, engine/depth.RowBudget.allot)
+    shared_kv: bool = False         # SharedKv: proposer binds the target's KvPool directly (e.g. DFly2 shared sparse-MQA KV)
 
 
 @dataclass(frozen=True)
@@ -122,8 +125,13 @@ class ScoredDrafts(Protocol):
     score_drafts: bool  # set by the depth policy that reads Proposal.acceptance; scoring costs nothing otherwise
 
 
+@runtime_checkable
+class SharedKv(Protocol):
+    def bind_kv_pool(self, kv_pool) -> None: ...
+
+
 PROTOCOLS = {"device_feedback": DeviceFeedback, "checkpoint_cache": CheckpointCache, "stored_payload": StoredPayload,
-             "scored_drafts": ScoredDrafts}
+             "scored_drafts": ScoredDrafts, "shared_kv": SharedKv}
 
 
 def check_capabilities(proposer) -> None:

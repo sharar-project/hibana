@@ -50,10 +50,12 @@ class NemoChonkIndexer(nn.Module):
             )
             else 1
         )
+        snap_out = None if is_prefill or side.topk_snapshots is None else side.topk_snapshots.get(self.layer_id)
         return select_topk(
             q_fp8, w_scaled, page_aux, side.kv_indices, side.kv_indptr, side.row_seq, ctx.positions,
             topk=self.topk, max_len=side.max_len, output="local" if is_prefill else "pages",
-            scores_scratch=None if is_prefill else side.scores_scratch, out=None if is_prefill else side.topk_out,
+            scores_scratch=None if is_prefill else side.scores_scratch,
+            out=None if is_prefill else (snap_out if snap_out is not None else side.topk_out),
             verify_steps=verify_steps,
         )
 
@@ -67,6 +69,7 @@ class NemoChonkAttention(nn.Module):
         self.layer_id, self.hidden_size, self.num_heads, self.num_kv_heads, self.head_dim = layer_id, hidden_size, num_heads, num_kv_heads, head_dim
         self.sm_scale = head_dim ** -0.5
         self.wq = self.wk = self.wv = self.wqkv = self.wo = None
+        self._last_topk: torch.Tensor | None = None
         self.indexer = NemoChonkIndexer(layer_id=layer_id, hidden_size=hidden_size, n_heads=indexer_n_heads, head_dim=indexer_head_dim, topk=index_topk, eps=indexer_eps)
 
     def pack_fused_projections(self) -> Mxfp8Linear | None:
@@ -119,6 +122,13 @@ class NemoChonkAttention(nn.Module):
         write_fp8_kv_cache(k.squeeze(1), v.squeeze(1), kv_cache, slots)
 
         topk_indices, side = self.indexer(x, ctx, slots), ctx.extras
+        if ctx.feature_request.index_layers and self.layer_id in ctx.feature_request.index_layers:
+            if topk_indices is not None:
+                self._last_topk = topk_indices
+            elif side.topk_snapshots is not None and self.layer_id in side.topk_snapshots:
+                self._last_topk = side.topk_snapshots[self.layer_id][:t]
+            else:
+                self._last_topk = None
         if ctx.mode == "prefill":
             attn_out = sparse_mqa_prefill_fp8(
                 q, kv_cache, topk_indices=topk_indices, topk_kind="local",

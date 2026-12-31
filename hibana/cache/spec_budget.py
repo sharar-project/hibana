@@ -22,13 +22,15 @@ class SpecConfig:
             raise ValueError('unsupported proposer/depth')
         if self.state_strategy not in ('snapshots', 'reconstruct'):
             raise ValueError('unsupported verify state strategy')
-        if self.draft_dir is not None and self.name != 'dflash2':
+        if self.draft_dir is not None and self.name not in ('dflash2', 'dfly2'):
             raise ValueError('a draft directory applies to parallel drafts only')
-        if self.draft_precision not in ('bf16', 'fp8') or (self.draft_precision == 'fp8' and self.name != 'dflash2'):
+        if self.draft_precision not in ('bf16', 'fp8', 'w3') or (self.draft_precision == 'fp8' and self.name not in ('dflash2', 'dfly2')):
             raise ValueError('FP8 draft precision requires a parallel draft')
+        if self.draft_precision == 'w3' and self.name != 'dfly2':
+            raise ValueError('W3 draft precision requires DFly2')
 
 
-def tensor_bytes(snapshot, prefix=''):
+def tensor_bytes(snapshot, prefix='', *, exclude: tuple[str, ...] = ()):
     """Safetensors headers only: no tensor materialization or backend import."""
     total, largest = 0, 0
     shards = sorted(snapshot.glob('*.safetensors'))
@@ -38,7 +40,7 @@ def tensor_bytes(snapshot, prefix=''):
         with shard.open('rb') as stream:
             header = json.loads(stream.read(struct.unpack('<Q', stream.read(8))[0]))
         for name, value in header.items():
-            if name == '__metadata__' or not name.startswith(prefix):
+            if name == '__metadata__' or not name.startswith(prefix) or name in exclude:
                 continue
             left, right = value['data_offsets']
             total += right - left
@@ -116,6 +118,23 @@ def budget(spec, batch, *, cache_slots=96, target=None):
         cfg = json.loads((t.snapshot_dir() / 'config.json').read_text())['mtp_config']
         fixed += 256 * 2**20 + cache_slots * cfg['hidden_size'] * 2
         page_bytes = cfg['num_hidden_layers'] * 2 * cfg['num_key_value_heads'] * cfg['head_dim'] * 2
+    elif spec.name == 'dfly2':
+        # DFly2 reuses the target's FP8 528B sparse-MQA KV cache at target_kv_layers -> 0 extra bytes per KV page,
+        # and shares the target's tok_embeddings (stream-checked in 192 MiB chunks) instead of duplicating 1.61 GiB.
+        from hibana.proposers.factory import draft_snapshot
+        snapshot = draft_snapshot(spec.name, spec.draft_dir, t)
+        weights, largest = tensor_bytes(snapshot, exclude=('embed_tokens.weight',))
+        cfg = json.loads((snapshot / 'config.json').read_text())
+        layers = int(cfg['num_hidden_layers'])
+        topk = int(cfg.get('target_index_topk') or t.indexer_budget)
+        q_w = spec.depth if cfg.get('sample_from_anchor') else spec.depth + 1
+        reuse_w = ((topk + q_w + 31) // 32) * 32
+        state_bufs = (
+            (batch + 1) * cfg['hidden_size'] * 2  # last_hidden
+            + layers * (batch + 1) * topk * 4  # per-request top-k page IDs
+            + layers * batch * q_w * (reuse_w + topk) * 4  # shared reuse_topk + target topk_snapshots
+        )
+        fixed += weights + 2 * largest + state_bufs + 256 * 2**20
     # the model's own per-slot state after each verified row (`StatePool.aux`)
     fixed += batch * (spec.depth + 1) * t.slot_state_bytes
     # CUDA graphs, workspaces and cached activation blocks are counted once, by `ledger.after_plan_bytes`.

@@ -112,10 +112,10 @@ def download(cache: Path, repo: str, revision: str, log=print) -> None:
 
 
 def pinned_snapshots(s: Settings) -> list[tuple[Path, str, str]]:
-    """(cache, repo, revision) of the target's checkpoint and, for a parallel draft served from the pinned snapshot, its draft."""
+    """(cache, repo, revision) of the target's checkpoint and, for a parallel/DFly2 draft served from the pinned snapshot, its draft."""
     c = model_config(s.target)
     out = [(s.model_cache, c.MODEL_ID, c.MODEL_REVISION)]
-    if s.parallel_draft and s.draft_dir is None:
+    if s.has_pinned_draft and s.draft_dir is None:
         out.append((s.hf_cache, *c.DRAFT_PINS[s.proposer]))  # the target's own drafter
     return out
 
@@ -194,7 +194,7 @@ def summary(s: Settings, host: dict[str, str], w3: Path | None, tp: int = 1) -> 
         draft = "the checkpoint's bundled DSpark"
     elif s.draft_dir:
         draft = f"checkpoint {s.draft_dir}"
-    elif s.parallel_draft:
+    elif s.has_pinned_draft:
         _, repo, revision = pinned_snapshots(s)[-1]
         draft = f"pinned {repo}@{revision[:7]}"
     else:

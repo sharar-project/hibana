@@ -64,7 +64,7 @@ class AcceptGraphs:
         # The writes for the counts either decision graph decided, replayed right behind it: the host reads the counts
         # and prepares the next round while they run (`round`).
         self._writes: dict[int, torch.cuda.CUDAGraph] = {}
-        self.sampled = spec.device.type == "cuda" and spec.proposer.requirements.name == "mtp"  # MTP drafts
+        self.sampled = spec.device.type == "cuda" and spec.proposer.requirements.name in ("mtp", "dfly2")  # MTP / DFly2 drafts
         # HIBANA_MTP_SAMPLE: a sampled batch's drafts come with their law q [b, k, W] on candidates [b, k, W]
         self.q_width = spec.proposer.sample_width if self.sampled and getattr(spec.proposer, "sample", False) else 0
 

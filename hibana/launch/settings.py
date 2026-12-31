@@ -75,7 +75,7 @@ TARGET_SETTINGS = {
               # no published 3-bit copies yet: HIBANA_W3_DECODE=1 serves a calibration named by HIBANA_W3_CHECKPOINT
               # (or w3-checkpoints/qwen4-current), else the FP8 trunk and NVFP4 experts
               "w3_missing": "the FP8 trunk and the checkpoint's NVFP4 experts"},
-    "nemochonk": {"HIBANA_SERVICE": "hibana-nemochonk", "HIBANA_PORT": "30009", "HIBANA_PROPOSER": "mtp",
+    "nemochonk": {"HIBANA_SERVICE": "hibana-nemochonk", "HIBANA_PORT": "30009", "HIBANA_PROPOSER": "dfly2",
                   "HIBANA_VERIFY_STATE": "reconstruct", "recurrence": "gdp",
                   "w3_calibrated_only": True, "w3_required": True,
                   "w3_fallback": "HIBANA_W3_DECODE=0 to serve the FP8 trunk and MXFP4 experts instead",
@@ -115,7 +115,7 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
     if target == "nemotron":
         return nemotron_defaults(profile)
     if target == "nemochonk":
-        return nemochonk_defaults(profile)
+        return nemochonk_defaults(profile, proposer)
     if target == "muse":
         if profile not in PROFILE_NAMES:
             raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
@@ -354,10 +354,11 @@ def nemotron_defaults(profile: str) -> dict[str, str]:
     return p
 
 
-def nemochonk_defaults(profile: str) -> dict[str, str]:
-    """NemoChonk-Nano-95B-A7B-Preview profiles (one Spark, its in-checkpoint MTP head)."""
+def nemochonk_defaults(profile: str, proposer: str | None = None) -> dict[str, str]:
+    """NemoChonk-Nano-95B-A7B-Preview profiles (one Spark, in-checkpoint MTP or standalone DFly2)."""
     if profile not in PROFILE_NAMES:
         raise ValueError(f"unknown serving profile {profile!r} (choose from {', '.join(PROFILE_NAMES)})")
+    is_dfly2 = (proposer or "dfly2") == "dfly2"
     p = {
         "HIBANA_ACCEPT_DEFAULT": "off",
         "HIBANA_ACCEPT_SOFT": "0",
@@ -369,23 +370,29 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
         "HIBANA_NEMOCHONK_TRUNK": "nf12",
         # drafts only: every drafted token is still verified by the target (and exact rejection sampling preserves
         # the target distribution identically), so neither changes exact greedy or sampled output distributions
-        "HIBANA_DRAFT_HEAD": "w2",
+        "HIBANA_DRAFT_HEAD": "w3" if is_dfly2 else "w2",
         "HIBANA_MTP_SAMPLE": "1",
         "HIBANA_MAX_BATCH": "4",
+        # exact runs unshared MXFP4 MoE verify, where depth 3 keeps verify rows low (4/req) for both MTP and DFly2
         "HIBANA_SPEC": "3",
         "HIBANA_SSD": "1",
         "HIBANA_SSM_STATE": "fp32",
         "HIBANA_KV_FORMAT": "fp8",
         "HIBANA_STABLE_NUMERICS": "1",  # the exact arithmetic (model/nemochonk/config.py exact_arithmetic)
     }
+    if is_dfly2:
+        p["HIBANA_DRAFT"] = "pinned"
+        p["HIBANA_DRAFT_PRECISION"] = "w3"
     if profile == "exact":
         return p
     p.update(
         HIBANA_STABLE_NUMERICS="0",
-        HIBANA_SPEC="6",
-        HIBANA_SPEC_DEPTHS="2:5,4:4",
+        HIBANA_SPEC="7" if is_dfly2 else "6",
+        HIBANA_SPEC_DEPTHS="2:7,4:6" if is_dfly2 else "2:5,4:4",
         HIBANA_SPEC_STEP_COST="0.10",
         HIBANA_SPEC_ADAPTIVE_BATCH="8",
+        # Both MTP and DFly2 use a 2-bit shortlist head rescored on step 0 against the target MXFP8 lm_head rows
+        # (fused w3_linear_topk + indexed_kxk_step1; HIBANA_DRAFT_HEAD=fp8 reuses target lm_head_w3 with 0 extra bytes).
         HIBANA_DRAFT_HEAD="w2",
         HIBANA_DRAFT_HEAD_RESCORE="16",
         HIBANA_W3_DECODE="1",
@@ -394,8 +401,11 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
         HIBANA_DEVICE_ACCEPT="1",
         HIBANA_MTP_SAMPLE="1",
         HIBANA_ACCEPT_DEFAULT="2:0.5",
-        HIBANA_ACCEPT_SOFT="0.25",
-        HIBANA_ACCEPT_SOFT_GATE="3:2.0",
+        # DFly2 keeps sampled rejection exact (s=0): parallel drafting already beats relaxed MTP on C=1/4/16 (+5-10%)
+        # and greedy (+21%) without sampled relaxation, while matching exact LiveCodeBench v6 (2-seed 84.3%).
+        # MTP retains s=0.25 inside 3:2.0.
+        HIBANA_ACCEPT_SOFT="0" if is_dfly2 else "0.25",
+        HIBANA_ACCEPT_SOFT_GATE="off" if is_dfly2 else "3:2.0",
         # expert sharing (model/nemochonk/moe.py: each verify row keeps up to 6 experts, a call reads at most
         # min(128, 24 x requests) distinct experts across 512): paired LiveCodeBench v6 (175 problems, high,
         # min_p=0.005, C=8) scored 85.7% at cap=128 vs 86.9% exact bf16 (p=0.73, 0 compile errors), whereas
@@ -406,8 +416,9 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
     if profile == "throughput":
         p.update(
             HIBANA_MAX_BATCH="16",
-            HIBANA_SPEC_DEPTHS="2:5,4:4,8:4,16:3",
-            HIBANA_SPEC_ADAPTIVE_BATCH="16",
+            # 16:3 keeps B=16 verify at 64 rows (<= w3.NARROW_ROWS), staying on the calibrated 3-bit target kernels
+            HIBANA_SPEC_DEPTHS="2:7,4:6,8:5,16:3" if is_dfly2 else "2:5,4:4,8:4,16:3",
+            HIBANA_SPEC_ADAPTIVE_BATCH="8" if is_dfly2 else "16",
         )
     return p
 
@@ -535,6 +546,10 @@ class Settings:
     @property
     def parallel_draft(self) -> bool:
         return self.proposer == "dflash2" and self.spec > 0
+
+    @property
+    def has_pinned_draft(self) -> bool:
+        return self.proposer in ("dflash2", "dfly2") and self.spec > 0
 
     @property
     def w3_root(self) -> Path:
@@ -689,7 +704,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     model_cache = path(values.get("HIBANA_FLASHNEXT_CACHE") or hf_cache) if name == "flashnext" else hf_cache
 
     # validation (the engine checks the rest)
-    _check(values.get("HIBANA_DRAFT_PRECISION", "bf16") in ("bf16", "fp8"), "HIBANA_DRAFT_PRECISION must be bf16 or fp8")
+    _check(values.get("HIBANA_DRAFT_PRECISION", "bf16") in ("bf16", "fp8", "w3"), "HIBANA_DRAFT_PRECISION must be bf16, fp8 or w3")
     for key in ("HIBANA_W3_DECODE", "HIBANA_DEVICE_ACCEPT", "HIBANA_MTP_SAMPLE"):
         _check(values.get(key, "0") in ("0", "1"), f"{key} must be 0 or 1")
     _check(_finite_nonnegative(values.get("HIBANA_ACCEPT_SOFT", "0")), "HIBANA_ACCEPT_SOFT must be a finite number >= 0 (0: exact)")
@@ -740,7 +755,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     _check(values.get("HIBANA_TRACES_MAX_MIB", "32768").isdigit() and int(values.get("HIBANA_TRACES_MAX_MIB", "32768")) > 0,
            "HIBANA_TRACES_MAX_MIB must be a positive integer")
     if not {**user, **(overrides or {})}.get("HIBANA_DRAFT_PRECISION") and not (
-            int(values.get("HIBANA_SPEC", "15")) and values["HIBANA_PROPOSER"] == "dflash2"):
+            int(values.get("HIBANA_SPEC", "15")) and values["HIBANA_PROPOSER"] in ("dflash2", "dfly2")):
         values["HIBANA_DRAFT_PRECISION"] = "bf16"  # the target's FP8 draft applies when its parallel draft runs
     precision, proposer, spec = values.get("HIBANA_DRAFT_PRECISION"), values["HIBANA_PROPOSER"], int(values.get("HIBANA_SPEC", "15"))
     if name == "inkling":
@@ -754,7 +769,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
                "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
     if name == "nemochonk":
-        _check(spec == 0 or proposer == "mtp", "NemoChonk drafts with its in-checkpoint MTP head (HIBANA_PROPOSER=mtp) or HIBANA_SPEC=0")
+        _check(spec == 0 or proposer in ("mtp", "dfly2"),
+               "NemoChonk drafts with its in-checkpoint MTP head (HIBANA_PROPOSER=mtp), DFly2 (HIBANA_PROPOSER=dfly2), or HIBANA_SPEC=0")
         _check(values.get("HIBANA_DRAFT_VOCAB", "0") == "0",
                "NemoChonk has no reduced draft vocabulary (HIBANA_DRAFT_VOCAB): its snapshot has no tokenizer.json to rank the ids by")
     if name == "muse":
@@ -764,10 +780,12 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(kv_format in ("nvfp4", "fp8", "sim-bf16"), "Muse Glimmer supports NVFP4, FP8 or BF16 (sim-bf16) KV in its full layers")
         _check(values.get("HIBANA_W3_DECODE", "0") == "0", "Muse Glimmer has no 3-bit copies (HIBANA_W3_DECODE=0)")
         _check(tp == 1, "Muse Glimmer serves on one Spark")
-    _check(proposer in ("mtp", "dflash2", "dspark"), f"HIBANA_PROPOSER must be mtp, dflash2 or dspark (got {proposer!r})")
+    _check(proposer in ("mtp", "dflash2", "dspark", "dfly2"), f"HIBANA_PROPOSER must be mtp, dflash2, dspark or dfly2 (got {proposer!r})")
     _check(proposer != "dspark" or name == "inkling", "HIBANA_PROPOSER=dspark is Inkling's bundled drafter")
+    _check(proposer != "dfly2" or name == "nemochonk", "HIBANA_PROPOSER=dfly2 is NemoChonk's DFly2 drafter")
     _check(proposer != "mtp" or name != "inkling", "Inkling has no MTP head: HIBANA_PROPOSER=dspark or dflash2")
-    _check(precision != "fp8" or (spec and proposer == "dflash2"), "FP8 draft precision requires enabled DFlash2 speculation")
+    _check(precision != "fp8" or (spec and proposer in ("dflash2", "dfly2")), "FP8 draft precision requires enabled DFlash2 or DFly2 speculation")
+    _check(precision != "w3" or (spec and proposer == "dfly2"), "W3 draft precision requires enabled DFly2 speculation")
     if values.get("HIBANA_SPEC_POLICY") == "budget":
         _check(name in ("qwen38", "muse") and spec and proposer == "dflash2",
                "HIBANA_SPEC_POLICY=budget (adaptive verification) serves the 27B's and Muse Glimmer's DFlash2 with HIBANA_SPEC above 0; "
@@ -794,14 +812,14 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "Flash-Next serves DFlash2 on one Spark: serve MTP tensor-parallel")
         _check(values.get("HIBANA_DRAFT_VOCAB", "0") == "0", "a reduced draft vocabulary (HIBANA_DRAFT_VOCAB) is not served tensor-parallel")
 
-    # the draft: the pinned publisher draft, or a DFlash2 checkpoint directory
+    # the draft: the pinned publisher draft, or a DFlash2/DFly2 checkpoint directory
     draft_value = values.get("HIBANA_DRAFT", "")
     draft_dir = None
     if draft_value and draft_value != "pinned":
         draft_dir = path(draft_value).resolve()
         _check((draft_dir / "config.json").is_file() and (draft_dir / "model.safetensors").is_file(),
                f"HIBANA_DRAFT={draft_dir} needs config.json and model.safetensors")
-        _check(proposer == "dflash2" and spec > 0, "a draft checkpoint requires enabled DFlash2 speculation")
+        _check(proposer in ("dflash2", "dfly2") and spec > 0, "a draft checkpoint requires enabled DFlash2 or DFly2 speculation")
 
     trace_value = values.get("HIBANA_TRACES", "")
     trace_dir = None

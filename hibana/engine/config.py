@@ -174,6 +174,7 @@ class EngineConfig:
     draft_vocab: int = 0                      # HIBANA_DRAFT_VOCAB: reduced MTP draft vocabulary rows (0: full)
     draft_head: str = "fp8"                   # HIBANA_DRAFT_HEAD: fp8 (the target's head), w3 or w2
     draft_head_rescore: int = 8               # HIBANA_DRAFT_HEAD_RESCORE (default 8, 16 for w2)
+    dfly_hc_topk: int = 64                    # HIBANA_DFLY_HC_TOPK: KxK hidden-correction candidate width for DFly2 (0: sequential)
     device_accept: bool = False               # HIBANA_DEVICE_ACCEPT
     mtp_sample: bool = False                  # HIBANA_MTP_SAMPLE: sampled requests draft from the MTP head's law on its rescored candidates instead of its argmax, verified against that law
     accept_default: str = "off"               # HIBANA_ACCEPT_DEFAULT: K:M for greedy requests that set neither field (off: exact)
@@ -229,6 +230,8 @@ class EngineConfig:
             raise ValueError(f"HIBANA_MAX_QUEUED={self.max_queued}: must be a non-negative integer")
         if self.spec_adaptive_batch < 0:
             raise ValueError(f"HIBANA_SPEC_ADAPTIVE_BATCH={self.spec_adaptive_batch}: must be a non-negative integer")
+        if self.dfly_hc_topk < 0:
+            raise ValueError(f"HIBANA_DFLY_HC_TOPK={self.dfly_hc_topk}: must be a non-negative integer")
         for name, v in (("HIBANA_HIDRAFT_POOL_GIB", self.hidraft_pool_gib), ("HIBANA_HIDRAFT_SSD_GIB", self.hidraft_ssd_gib)):
             if v < 0:
                 raise ValueError(f"{name}={v}: must be non-negative")
@@ -295,6 +298,7 @@ class EngineConfig:
             draft_vocab=_int(e, "HIBANA_DRAFT_VOCAB", 0),
             draft_head=_str(e, "HIBANA_DRAFT_HEAD", "fp8"),
             draft_head_rescore=_int(e, "HIBANA_DRAFT_HEAD_RESCORE", 16 if e.get("HIBANA_DRAFT_HEAD") == "w2" else 8),
+            dfly_hc_topk=_int(e, "HIBANA_DFLY_HC_TOPK", 64),
             device_accept=_flag(e, "HIBANA_DEVICE_ACCEPT"),
             mtp_sample=_flag(e, "HIBANA_MTP_SAMPLE"),
             accept_default=e.get("HIBANA_ACCEPT_DEFAULT", "off"),

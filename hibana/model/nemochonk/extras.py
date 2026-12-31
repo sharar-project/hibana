@@ -22,6 +22,7 @@ class NemoChonkSideInputs:
     max_len: int = 0
     selecting: bool = False
     topk_out: torch.Tensor | None = None
+    topk_snapshots: dict[int, torch.Tensor] | None = None
     scores_scratch: torch.Tensor | None = None
     splitk_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
     splits: int = 0
@@ -39,8 +40,14 @@ class NemoChonkExtras:
         self.num_q_heads = t.num_attention_heads
         self._scores_scratch: torch.Tensor | None = None
         self._topk_buf: torch.Tensor | None = None
+        self._index_layers: tuple[int, ...] = ()
+        self._topk_snapshots_buf: torch.Tensor | None = None
         self._splitk_o_buf: torch.Tensor | None = None
         self._splitk_lse_buf: torch.Tensor | None = None
+
+    def set_index_layers(self, layers: tuple[int, ...]) -> None:
+        """Reserve dedicated static top-k snapshot buffers for the requested target attention layers."""
+        self._index_layers = tuple(dict.fromkeys(layers))
 
     def variant(self, seqs) -> str:
         """Use 'dense' while every sequence's KV length fits within index_topk, else 'selecting'."""
@@ -81,6 +88,16 @@ class NemoChonkExtras:
         if self._topk_buf is None or self._topk_buf.numel() < need_topk:
             self._topk_buf = torch.full((need_topk,), -1, dtype=torch.int32, device=d)
         topk_out = self._topk_buf[:need_topk].view(rows, self.topk)
+        topk_snapshots = None
+        if self._index_layers:
+            n_snap = len(self._index_layers)
+            if (
+                self._topk_snapshots_buf is None
+                or self._topk_snapshots_buf.shape[0] < n_snap
+                or self._topk_snapshots_buf.shape[1] < rows
+            ):
+                self._topk_snapshots_buf = torch.full((n_snap, rows, self.topk), -1, dtype=torch.int32, device=d)
+            topk_snapshots = {lid: self._topk_snapshots_buf[j, :rows] for j, lid in enumerate(self._index_layers)}
         ws = None
         if d.type == "cuda":
             need_o = rows * splits * self.num_q_heads * HEAD_DIM
@@ -93,7 +110,7 @@ class NemoChonkExtras:
                 self._splitk_o_buf[:need_o].view(rows, splits, self.num_q_heads, HEAD_DIM),
                 self._splitk_lse_buf[:need_lse].view(rows, splits, self.num_q_heads),
             )
-        return NemoChonkSideInputs(topk_out=topk_out, splitk_workspace=ws, splits=splits)
+        return NemoChonkSideInputs(topk_out=topk_out, topk_snapshots=topk_snapshots, splitk_workspace=ws, splits=splits)
 
     def fill(self, side: NemoChonkSideInputs, reqs, drafts: torch.Tensor | None, seqs, rows: int, columns=None) -> None:
         return None

@@ -155,7 +155,9 @@ class VerifyGraphs:
         st["selecting_queries"] = (out.get("features") or {}).get("queries")
         st["norm"].copy_(out["norm"])
         for lid, rows in (out.get("features") or {}).items():
-            st["features"][lid].copy_(rows)
+            dst = st["features"][lid]
+            if rows.data_ptr() != dst.data_ptr():
+                dst.copy_(rows)
         if (into := getattr(self.ex.model, "logits_into", None)) is not None:
             into(out["norm"], st["logits"])
             st["argmax"].copy_(st["logits"].argmax(-1))

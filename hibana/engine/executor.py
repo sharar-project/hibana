@@ -262,13 +262,17 @@ class Executor:
             raise ValueError("unsupported proposal width")
         if any(type(i) is not int or not 0 <= i < self.target.num_layers for i in proposer.requirements.features.layers):
             raise ValueError("invalid target feature layer")
+        if any(type(i) is not int or not 0 <= i < self.target.num_layers for i in proposer.requirements.features.index_layers):
+            raise ValueError("invalid target index feature layer")
         from hibana.engine.contracts import check_capabilities
         check_capabilities(proposer)
         caps = proposer.requirements.capabilities
         if caps.checkpoint_cache and self.cache is not None:
             proposer.bind_checkpoint_cache(self.state_pool)
-        if getattr(proposer, "pages", False):  # HiDraft ranks its pages against the target's cached keys
+        if caps.shared_kv or getattr(proposer, "pages", False):  # DFly2 shares target KV; HiDraft ranks pages against target keys
             proposer.bind_kv_pool(self.kv_pool)
+        if proposer.requirements.features.index_layers and self.extras is not None and hasattr(self.extras, "set_index_layers"):
+            self.extras.set_index_layers(proposer.requirements.features.index_layers)
         self.spec = SpecDecoder(self, proposer, state_strategy)
 
     def variant(self, seqs) -> str:
