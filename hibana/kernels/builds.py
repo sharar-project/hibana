@@ -73,6 +73,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
         from hibana.model.flashnext import ple
         if cfg.flashnext_trunk == "fp8":  # the FP8 trunk's decode and verify rows (`small_rows`), the MTP head's decode rows
             loaders += [inkling._module, fp8_gemv_cuda._module]
+        if cfg.hyper_mix_cuda:
+            from hibana.kernels import hyper_mix_cuda
+            loaders += [hyper_mix_cuda._small_module, hyper_mix_cuda._tc_module]
         if not ple.resident_on(cfg.ple_resident, tp_size):  # a table in device memory never reads the host maps
             loaders.append(ple._native)
     if spec:
