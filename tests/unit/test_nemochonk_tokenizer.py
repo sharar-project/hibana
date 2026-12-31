@@ -517,3 +517,13 @@ def test_real_cached_xgrammar_if_present(real_tok: TekkenTokenizer):
     assert all(tc_auto.accept(t) for t in real_tok.encode('[TOOL_CALLS]search[ARGS]{"q": "café 日本語"}[TOOL_CALLS]sum_nums[ARGS]{"vals": [10, 20]}')) and tc_auto.accept(real_tok.eos_token_id)
     tc_named = GrammarState(g.tool_call(tools, "search", armed=True))
     assert all(tc_named.accept(t) for t in real_tok.encode('[TOOL_CALLS]search[ARGS]{"q": "test"}')) and tc_named.accept(real_tok.eos_token_id)
+
+
+@pytest.mark.parametrize("content", ['T = ("<tool_call>", "</tool_call>")\n', "<function=f>a</function>"])
+def test_mistral_tool_call_keeps_arguments_that_contain_tool_call_tags(content):
+    parser = MistralParser(tools=True)
+    parser.feed("Adding it.[TOOL_CALLS]write[ARGS]" + json.dumps({"path": "config.py", "content": content}))
+    parser.finish()
+    text, calls = parse_tool_calls(parser.content, [{"type": "function", "function": {"name": "write"}}])
+    assert text == "Adding it." and len(calls) == 1
+    assert json.loads(calls[0]["function"]["arguments"]) == {"path": "config.py", "content": content}
