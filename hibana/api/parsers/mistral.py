@@ -35,7 +35,9 @@ def _tool_block(name: str, args_json: str) -> str | None:
             return None
     if not isinstance(args, dict):
         return None
-    return f"<tool_call>\n{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}\n</tool_call>"
+    # `<` only occurs inside JSON strings: escaped, an argument that contains `</tool_call>` cannot end the block early
+    body = json.dumps({"name": name, "arguments": args}, ensure_ascii=False).replace("<", "\\u003c")
+    return f"<tool_call>\n{body}\n</tool_call>"
 
 
 class MistralParser:
