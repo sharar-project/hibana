@@ -319,6 +319,7 @@ SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
     (14336, 5120, 16): 1, (14336, 5120, 32): 1, (14336, 5120, 64): 1,
     (4096, 5120, 16): 4, (4096, 5120, 32): 4, (4096, 5120, 64): 2,
     (5120, 4096, 16): 4, (5120, 4096, 32): 1, (5120, 4096, 64): 2,
+    (13312, 2560, 16): 4,  # Flash-Next's trunk at decode and verify widths
     # Flash-Next GDN fused in_qkvz at TP=4: 4 splits matches the separate projections' K-split and is faster at 64 rows
     (4096, 2560, 64): 4,
     # Inkling's attention copies: q|k|v|gate, q|gate, k or v, o
