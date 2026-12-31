@@ -96,7 +96,8 @@ else used the GPU keeps that noise). The server reads the resolved settings once
 | Setting | Launcher default | Override |
 |---|---|---|
 | Target | the one named on `serve` (`27b`, `flashnext`, `nemotron`, `inkling`, `qwen4`, `nemochonk`, `glm54` or `muse`) | `HIBANA_TARGET`; Flash-Next reads its model from `HIBANA_FLASHNEXT_CACHE` and takes `HIBANA_FLASHNEXT_TRUNK=fp8\|bf16\|nvfp4` (Qwen4 too; `nvfp4` quantizes the large trunk matrices and the head at load, changes the arithmetic and keeps its own SSD prefixes; not with calibrated 3-bit copies, so Flash-Next's `fast` and `throughput` need `HIBANA_W3_DECODE=0` with it); Inkling takes `HIBANA_INKLING_TRUNK=bf16\|nf12\|fp8\|w3` (nf12: the BF16 trunk, decode reading its lossless 12-bit copies, the same outputs; w3: the 3-bit checkpoint's attention copies in decode, with `HIBANA_W3_DECODE=1`; [Inkling](inkling.md#3-bit-checkpoint)); NemoChonk takes `HIBANA_NEMOCHONK_TRUNK=nf12\|fp8\|bf16` (`nf12` in `exact`, `fp8` with calibrated `HIBANA_W3_DECODE=1` W3-GPTQ mixers + MoE experts in `fast` and `throughput`; `bf16` option) and `HIBANA_NEMOCHONK_LM_HEAD=bf16\|fp8\|w3` (`bf16` in `exact`, `w3` 3-bit decode + MXFP8 prefill in `fast` and `throughput`, `fp8` MXFP8 option; [NemoChonk](nemochonk.md)) |
-| Serving profile | `exact` for GLM-5.4, `fast` for other models | `hibana serve --exact\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
+| Engine | the shared one | `HIBANA_ENGINE=v1`: NemoChonk with its own engine under `hibana/v1/models` ([`matched` only](nemochonk.md#the-v1-engine)) |
+| Serving profile | `exact` for GLM-5.4, `matched` for NemoChonk's v1 engine, `fast` for other models | `hibana serve --exact\|--matched\|--fast\|--throughput` or `HIBANA_PROFILE` ([below](#serving-profiles)) |
 | Proposer / draft proposals | 27B: DFlash2, 15 (16 verify rows); Flash-Next: MTP, 4 (`fast`: up to 8, adaptive, below), or with `HIBANA_PROPOSER=dflash2` (one Spark) DFlash2, 9 (`exact`: 7, `throughput`: 4); Inkling: DFlash2, 7 (`HIBANA_PROPOSER=dspark`: its bundled DSpark, 7, of which 3 are verified); Muse Glimmer: DFlash2, 15; NemoChonk: MTP, 3 in `exact` (`fast`/`throughput`: up to 6, adaptive, 2-bit draft head `HIBANA_DRAFT_HEAD=w2` with top-16 rescore) | `HIBANA_PROPOSER`, `HIBANA_SPEC` (0 = plain decode; with adaptive depth, the cap) |
 | Draft precision | 27B: FP8; Flash-Next: BF16 (MTP), FP8 (DFlash2) | `HIBANA_DRAFT_PRECISION=bf16` for the 27B publisher's precision |
 | Draft checkpoint | the publisher's pinned draft | `hibana serve --draft DIR` or `HIBANA_DRAFT=/dir`: a DFlash2 checkpoint of the same architecture, trained on the served target's features |
@@ -132,6 +133,8 @@ Further settings, for tuning, diagnostics and the tools (defaults from `engine/c
 | `HIBANA_GDN_PREFILL` | `auto` | GDN prefill kernels: `auto` (CuTe on SM12x where supported), `cute` or `triton` |
 | `HIBANA_TRUNK_KEEP_BF16` | unset | A diagnostic: a regex of Flash-Next trunk projections kept in BF16 |
 | `HIBANA_W3_READ_AHEAD_GIB` | `6` | NemoChonk: the 3-bit copies' files are read and checked (SHA-256 against the manifest) on the read pool's four threads from the start of the load, beside the trunk, in the order they are attached, at most this many GiB of them read or being read and not yet attached. It adds up to this much host memory while the trunk loads; the load's peak stays where it was (during the attach the window holds only files not yet copied to the device). `0`: each file is read on the main thread when it is attached |
+| `HIBANA_NEMOCHONK_UNCENSORED` | `0` | With `HIBANA_ENGINE=v1`: `1` serves NemoChonk's [uncensored checkpoint](nemochonk.md#the-uncensored-checkpoint), as `hibana serve nemochonk --uncensored` does |
+| `HIBANA_NEMOCHONK_REQUANT_DIR` | unset | With `HIBANA_ENGINE=v1`: a directory with `gdp5.safetensors` and `mxfp6.safetensors`, the [smaller copies](nemochonk.md#the-v1-engine) decode and verification read; unset, they read 8-bit ones |
 | `HIBANA_DEBUG_SYNC` | off | `1` synchronizes after each phase, so an asynchronous CUDA fault names the phase and batch that launched it |
 | `HIBANA_EXIT_ON_FAILURE` | off | `1` ends the process when the engine fails (a CUDA error, say), so a supervisor (Docker's restart policy, systemd's `Restart=`) can start it again; off, the server stays up and `/health` answers 503 until restarted by hand. On two Sparks a failure always ends it. A stop whose engine drain passes its 5 s deadline is not a failure: the requests still active are cancelled and cached as any cancelled request, and the SSD tier's persist still runs |
 | `HIBANA_SHUTDOWN_GRACE_S` | `30` | Seconds a stopping server (SIGTERM, `hibana stop`, the memory guard) gives in-flight HTTP requests to finish before it cancels them (`0`: at once). A cancelled request's prompt and partial reply still enter the prefix cache; its client sees the response cut off (a stream ends without its final event, a response not yet started is an HTTP 500) and has to send it again. The engine's drain (up to 5 s) and the SSD tier's persist come after the grace; a stop with its own deadline (the memory guard ends the process 15 s after its SIGTERM, systemd after `TimeoutStopSec`) skips them unless the grace leaves them time |
@@ -249,6 +252,10 @@ redundant draft weights (`GLM54_DRAFT_COMPACT=1`). The launcher keeps the full w
 path needs them. Prefill processes up to 4,096 rows at a time (`GLM54_PREFILL_GROUP=4096`), leaving
 room for the cached verification graphs without shortening the 17,408-token context.
 
+**`matched` is NemoChonk's v1 engine only** (`HIBANA_ENGINE=v1 hibana serve nemochonk --matched`). Every draft is accepted
+exactly, as in `exact`, but decode and verification read [smaller lossy copies](nemochonk.md#the-v1-engine) of some
+weights, so the output is close to the published model's and not equal to it.
+
 The following table covers the other models.
 
 | Knob | exact | fast (default) | throughput |
@@ -263,7 +270,7 @@ The following table covers the other models.
 | Budgeted expert selection (`HIBANA_MOE_KEEP`, `HIBANA_MOE_BUDGET`) | off | Flash-Next: keep 4, budget 12:64; Nemotron: keep 12, budget 48:128; Inkling: keep 4, budget 12:48; NemoChonk: keep 6, budget 24:128 | as fast |
 | Optimized QSA prefill kernels (`HIBANA_QSA_PREFILL_BACKEND`) | off (original) | Flash-Next: auto (where eligible: SM121 and SM110, TP=1/2/4, through 32K) | as fast |
 | Requests decoded together (`HIBANA_MAX_BATCH`) | 4; Inkling 32 | Qwen4 8; Inkling 32; else 4 | 27B and NemoChonk 16; Inkling 64; Flash-Next 128 (64 with NVFP4 experts) |
-| Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; NemoChonk FP32 |
+| Reduced recurrent state (`HIBANA_SSM_STATE`) | off (FP32) | Nemotron: FP16 with stochastic rounding; else FP32 | 8-bit GDN state; Nemotron FP16 with stochastic rounding; NemoChonk FP32 (its v1 engine's `matched`: FP16 with stochastic rounding) |
 
 Relaxed acceptance for greedy requests accepts a drafted token the target ranks within its top-k and within a logit
 margin of its argmax, so outputs are no longer the target's exact greedy continuation; a request can pin exact
@@ -308,7 +315,8 @@ Four of the knobs take more than the table shows:
   saving pays with many requests (on one Spark the 27B decodes 30% faster at 16) but not at one, where it also
   delays a long prompt's first token, so `fast` keeps FP32. Nemotron's Mamba-2 state also takes `fp16_sr` (stochastic
   rounding keyed on token position and layer): half of FP32's state traffic, and in `fast` with expert sharing; its
-  `int8` and `int4` (65 and 53 MiB a slot against FP16's 82) are ungated.
+  `int8` and `int4` (65 and 53 MiB a slot against FP16's 82) are ungated. NemoChonk's v1 engine takes `fp16_sr` only, rounded
+  by the stored values and the layer.
 - **`HIBANA_QSA_PREFILL_BACKEND=original|auto|optimized`** (Flash-Next): `auto` runs the optimized SM121 sparse
   eager prefill through 32K where eligible and the original elsewhere; `optimized` requires it. Its score
   arithmetic and tie order differ, so `exact` keeps `original`; it makes 8K and 32K prefill 3-4% faster with

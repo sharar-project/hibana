@@ -114,6 +114,61 @@ The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/laun
 | `fast` | `HIBANA_SPEC=6`, `HIBANA_SPEC_DEPTHS=2:5,4:4`, `HIBANA_SPEC_STEP_COST=0.10`, `HIBANA_SPEC_ADAPTIVE_BATCH=8` (adaptive drafting up to 6 at batch 1, capped at 5 for batch 2 and 4 for batch 3-8), `HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`, `HIBANA_NEMOCHONK_LM_HEAD=w3`, `HIBANA_NEMOCHONK_TRUNK=fp8`, `HIBANA_W3_DECODE=1`, `HIBANA_DEVICE_ACCEPT=1`, `HIBANA_MTP_SAMPLE=1`, `HIBANA_ACCEPT_DEFAULT=2:0.5`, `HIBANA_ACCEPT_SOFT=0.25`, `HIBANA_ACCEPT_SOFT_GATE=3:2.0`, `HIBANA_MOE_KEEP=6`, `HIBANA_MOE_BUDGET=24:128`, `HIBANA_MAX_BATCH=4` |
 | `throughput` | `fast` with `HIBANA_MAX_BATCH=16`, `HIBANA_SPEC_DEPTHS=2:5,4:4,8:4,16:3`, and `HIBANA_SPEC_ADAPTIVE_BATCH=16` (adaptive through batch 16, capped at 4 for batch 3-8 and 3 for batch 9-16) |
 
+## The v1 engine
+
+`HIBANA_ENGINE=v1 hibana serve nemochonk` runs the model's own engine
+([hibana/v1/models/nemochonk](../hibana/v1/models/nemochonk/PORTS.md)) instead of the shared one described above. It serves one
+profile, `matched`, and refuses the shared engine's trunk, 3-bit, expert-sharing and relaxed-acceptance settings.
+
+- **Weights.** Prompt chunks read the published formats. Steps of a few rows a layer read smaller copies made at load:
+  lossless ones, 8-bit groups with their own range for the recurrent projections, and a 2-bit first pass of the output
+  head. That pass picks 256 tokens per row, their logits come from the BF16 rows, and every other token has probability
+  0, so a sampling law that would keep more than 256 tokens is cut there. The output is
+  close to the published weights' and not equal bit for bit, and a prompt row and a written row of the same text differ
+  slightly.
+- **Smaller copies (optional).** `HIBANA_NEMOCHONK_REQUANT_DIR` names a directory with `gdp5.safetensors` (5-bit GPTQ
+  recurrent projections) and `mxfp6.safetensors` (6-bit GPTQ feed-forward and, in newer files, attention projections). The
+  steps of up to 16 and 8 rows read them in place of the 8-bit ones; a matrix a file has no copy of keeps its 8-bit one.
+  They are published under the model's license, 2.3 GB together:
+
+  ```bash
+  R=https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark/releases/download
+  mkdir -p ~/nemochonk-copies
+  curl -L -o ~/nemochonk-copies/gdp5.safetensors $R/v1.4.0/gdp5.safetensors
+  curl -L -o ~/nemochonk-copies/mxfp6.safetensors $R/v1.5.0/mxfp6.safetensors
+  HIBANA_ENGINE=v1 HIBANA_NEMOCHONK_REQUANT_DIR=~/nemochonk-copies hibana serve nemochonk
+  ```
+- **Recurrent state.** A slot's state is FP16 (`HIBANA_SSM_STATE=fp16_sr`), each store rounded up or down at random in
+  proportion so small updates survive on average; equal states round alike, so a repeated prompt leaves the same one.
+  Prompts compute in FP32. A round verifies from the committed state and then replays the accepted rows
+  (`HIBANA_VERIFY_STATE=reconstruct`).
+- **Drafts.** The MTP layer drafts 3 tokens for one request and 1 for more, at most 2 once a request
+  passes 8,192 tokens; a single sampled request stops earlier when its drafts' joint probability falls. A single request that repeats its own text gets 8
+  copied tokens instead. `HIBANA_SPEC_DEPTHS` replaces the depths; every draft is accepted by the exact rule.
+
+### The uncensored checkpoint
+
+```bash
+hibana serve nemochonk --uncensored   # downloads its own 63 GB on first launch
+```
+
+This serves [synthetic0x/NemoChonk-Nano-95B-A7B-Heretic](https://huggingface.co/synthetic0x/NemoChonk-Nano-95B-A7B-Heretic),
+the published model with 73 of its tensors edited so it seldom refuses a request. The edit is synthetic0x's, not
+Mistral's, and stays under Mistral's license (`LICENSE.md` in both repositories). It runs on the v1 engine with the
+same settings, port and API; `/v1/models` names the repository served. `HIBANA_NEMOCHONK_UNCENSORED=1` with
+`HIBANA_ENGINE=v1` is the same choice for a config file, and `hibana fetch nemochonk --uncensored` only downloads.
+
+The optional [smaller copies](#the-v1-engine) work here too, with this checkpoint's own 6-bit file (the launcher refuses
+the other one's):
+
+```bash
+R=https://github.com/prestonlogan/Mistral5-NemoChonk-Nano-Single-DGX-Spark/releases/download
+mkdir -p ~/nemochonk-uncensored-copies
+curl -L -o ~/nemochonk-uncensored-copies/gdp5.safetensors $R/v1.4.0/gdp5.safetensors
+curl -L -o ~/nemochonk-uncensored-copies/mxfp6.safetensors $R/v1.5.0/mxfp6-uncensored.safetensors
+HIBANA_NEMOCHONK_REQUANT_DIR=~/nemochonk-uncensored-copies hibana serve nemochonk --uncensored
+```
+
 ## Tokenizer, chat format, and vision
 
 `TekkenTokenizer` ([hibana/model/nemochonk/tokenizer.py](../hibana/model/nemochonk/tokenizer.py)) loads `tekken.json`

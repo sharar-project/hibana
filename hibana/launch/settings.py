@@ -87,8 +87,8 @@ TARGET_SETTINGS = {
     **{name: registry.settings(name).DEFAULTS for name in registry.ENGINES},
 }
 # The recurrent-state formats each recurrence stores (HIBANA_SSM_STATE, cache/ssm_format.py): the per-window integer
-# formats on GDN and Mamba-2, Mamba-2's FP16 with stochastic rounding, and FP32 on GDP.
-SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4"), "gdp": ("fp32",)}
+# formats on GDN and Mamba-2, and FP16 with stochastic rounding on Mamba-2 and in GDP's v1 engine.
+SSM_STATES = {"gdn": ("fp32", "int8", "int4"), "mamba2": ("fp32", "fp16_sr", "int8", "int4"), "gdp": ("fp32", "fp16_sr")}
 
 # The serving profiles: the default of every speed/fidelity knob a setting does not fix.
 #   exact     the target's own distribution: exact acceptance, no lossy weight copies (benchmarks)
@@ -109,12 +109,12 @@ PROFILE_NAMES = ("exact", "fast", "throughput")
 
 
 def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", tp: int = 1,
-                     proposer: str | None = None) -> dict[str, str]:
-    """The profile's value for each knob it sets, as HIBANA_* settings, for one Spark or `tp` of them and the drafter
-    `proposer` (None: the target's own)."""
+                     proposer: str | None = None, engine: str | None = None) -> dict[str, str]:
+    """The profile's value for each knob it sets, as HIBANA_* settings, for one Spark or `tp` of them, the drafter
+    `proposer` (None: the target's own) and the engine HIBANA_ENGINE names."""
     if target == "nemotron":
         return nemotron_defaults(profile)
-    if target == "nemochonk":
+    if target == "nemochonk" and engine != "v1":
         return nemochonk_defaults(profile)
     if target == "muse":
         if profile not in PROFILE_NAMES:
@@ -128,7 +128,7 @@ def profile_defaults(profile: str, target: str, flashnext_experts: str = "w3", t
             # with 15 drafts, 232.9 / 223.3 with 7, 223.8 / 218.3 with 5; at 16 284.7 / 280.9, 391.9 / 371.5, 383.5 / 364.1
             p.update(HIBANA_MAX_BATCH="16", HIBANA_SPEC_DEPTHS="8:7,16:7")
         return p
-    if target in registry.ENGINES:
+    if registry.serves(target, engine):
         return registry.profile(target, profile, experts=flashnext_experts, tp=tp, proposer=proposer)
     if target == "inkling":
         if profile not in PROFILE_NAMES:
@@ -422,6 +422,14 @@ def target_name(name: str | None) -> str:
         raise ValueError(f"unknown target {name!r} (choose 27b, flashnext, nemotron, inkling, qwen4, nemochonk, glm54 or muse)") from None
 
 
+def checkpoint(s: "Settings") -> tuple[str, str]:
+    """The (repository, revision) served."""
+    c = model_config(s.target)
+    if s.get("HIBANA_NEMOCHONK_UNCENSORED") == "1":
+        return c.UNCENSORED_ID, c.UNCENSORED_REVISION
+    return c.MODEL_ID, c.MODEL_REVISION
+
+
 def model_config(name: str):
     """The target's pinned-checkpoint module (MODEL_ID, MODEL_REVISION, DRAFT_PINS when it has drafters); torch-free."""
     if name == "flashnext":
@@ -650,6 +658,12 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     tp = tp if tp is not None else TARGET_SETTINGS[name].get("default_tp", 1)
     values: dict[str, str] = {}
     values.update({k: v for k, v in TARGET_SETTINGS[name].items() if k.startswith(("HIBANA_", "GLM54_"))})
+    engine = {**user, **(overrides or {})}.get("HIBANA_ENGINE") or "stock"
+    v1 = registry.serves(name, engine)
+    _check(name == "nemochonk" or "HIBANA_NEMOCHONK_UNCENSORED" not in (overrides or {}), "--uncensored is NemoChonk's: hibana serve nemochonk --uncensored")
+    _check(engine == "stock" or (engine == "v1" and v1), "HIBANA_ENGINE must be stock, or v1 for " + ", ".join(registry.OPTIONAL))
+    if v1:
+        values.update({k: v for k, v in registry.settings(name).DEFAULTS.items() if k.startswith(("HIBANA_", "GLM54_"))})
     values.update(overrides or {})
     values.update({k: v for k, v in user.items() if v != "" and k not in (overrides or {})})
     values["HIBANA_TARGET"] = name
@@ -657,7 +671,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     chosen = {**user, **(overrides or {})}.get("HIBANA_PROPOSER")
     if not chosen and TARGET_SETTINGS[name].get("proposer_by_profile"):  # the profile's own drafter (Qwen4)
         values["HIBANA_PROPOSER"] = TARGET_SETTINGS[name]["proposer_by_profile"].get(profile, values["HIBANA_PROPOSER"])
-    defaults = profile_defaults(profile, name, values.get("HIBANA_FLASHNEXT_EXPERTS", "w3"), tp, values["HIBANA_PROPOSER"])
+    defaults = profile_defaults(profile, name, values.get("HIBANA_FLASHNEXT_EXPERTS", "w3"), tp, values["HIBANA_PROPOSER"], engine)
     for k, v in defaults.items():
         if k == "HIBANA_SSM_STATE" and values.get("HIBANA_VERIFY_STATE", "reconstruct") != "reconstruct":
             continue  # the quantized state commits through the verify ring: other accepted states keep FP32
@@ -677,7 +691,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     if defaults.get("HIBANA_SPEC_POLICY") == values.get("HIBANA_SPEC_POLICY") == "budget" and values.get("HIBANA_SPEC") == "0" \
             and "HIBANA_SPEC_POLICY" not in {**user, **(overrides or {})}:
         values.pop("HIBANA_SPEC_POLICY")  # plain decode: the profile's adaptive verification has nothing to verify
-    if name in registry.ENGINES:
+    if v1:
         registry.settings(name).apply_defaults(values, {**user, **(overrides or {})})
     values["HIBANA_PROFILE"] = profile
 
@@ -718,7 +732,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
     # (model/qwen4/config.py), and Flash-Next's does not fit beside its experts on one Spark
     _check(values.get("HIBANA_PLE_RESIDENT") != "1" or tp > 1 or name == "qwen4",
            "HIBANA_PLE_RESIDENT=1 holds the whole PLE table on one Spark for Qwen4 only")
-    ssm_states = SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
+    ssm_states = ("fp32",) if name == "nemochonk" and not v1 else SSM_STATES[TARGET_SETTINGS[name].get("recurrence", "gdn")]
     ssm_choices = ", ".join(ssm_states[:-1]) + " or " + ssm_states[-1] if len(ssm_states) > 1 else ssm_states[0]
     _check(values.get("HIBANA_SSM_STATE", "fp32") in ssm_states, "HIBANA_SSM_STATE must be " + ssm_choices)
     _check(values.get("HIBANA_NEMOCHONK_LM_HEAD", "bf16") in ("bf16", "fp8", "w3"), "HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3")
@@ -760,6 +774,8 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(values.get("HIBANA_INKLING_TRUNK") != "w3" or values.get("HIBANA_W3_DECODE") == "1",
                "HIBANA_INKLING_TRUNK=w3 reads the 3-bit checkpoint's attention copies: set HIBANA_W3_DECODE=1")
     if name == "nemochonk":
+        _check(v1 or values.get("HIBANA_NEMOCHONK_UNCENSORED", "0") == "0",
+               "the uncensored checkpoint runs on the v1 engine: hibana serve nemochonk --uncensored, or set HIBANA_ENGINE=v1 too")
         _check(spec == 0 or proposer == "mtp", "NemoChonk drafts with its in-checkpoint MTP head (HIBANA_PROPOSER=mtp) or HIBANA_SPEC=0")
         _check(values.get("HIBANA_DRAFT_VOCAB", "0") == "0",
                "NemoChonk has no reduced draft vocabulary (HIBANA_DRAFT_VOCAB): its snapshot has no tokenizer.json to rank the ids by")
@@ -786,7 +802,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "each other: the budget decides each request's depth itself")
     max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
     _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
-    if name in registry.ENGINES:
+    if v1:
         found = list(registry.settings(name).problems(values, tp=tp))
         _check(not found, "; ".join(found))
     if tp > 1:
