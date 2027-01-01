@@ -15,7 +15,7 @@ behavior, update its page in the same pull request (`python3 tools/check_links.p
 | [Nemotron](nemotron.md) | Nemotron 3.5 Super: the Mamba-2 and latent-MoE model as served, formats, its MTP draft |
 | [Inkling 2 Mini](inkling.md) | The looped MoE model as served: layer visits, state, the decode kernels, chat format |
 | [Qwen4-35B-A3B](qwen4.md) | Flash-Next's architecture at 35B: the geometry, tokenizer and template, drafters and profiles |
-| [NemoChonk](nemochonk.md) | NemoChonk-Nano-95B: GDP, Sparse MQA, Shortcut Latent MoE, native SM121 kernels, MTP head |
+| [NemoChonk](nemochonk.md) | NemoChonk-Nano-95B: GDP, Sparse MQA, Shortcut Latent MoE, native SM121 kernels, DFly2 and MTP drafters |
 | [Muse Glimmer](muse.md) | Muse Glimmer 1.5 30B: the dense sliding-window model as served, formats, its DFlash2 draft, speed |
 | [Tensor parallel](tensor-parallel.md) | Two or four Sparks: setup, sharding, the RDMA all-reduce, limits |
 | [Data parallel](data-parallel.md) | A copy on each Spark behind one endpoint: setup, cache-aware routing, limits |

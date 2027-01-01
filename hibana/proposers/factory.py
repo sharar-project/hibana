@@ -2,16 +2,16 @@
 
 from hibana.target import DEFAULT_TARGET
 
-MAX_DEPTHS = {"mtp": 8, "dflash2": 15, "dspark": 7}
+MAX_DEPTHS = {"mtp": 8, "dflash2": 15, "dspark": 7, "dfly2": 16}
 
 
 def draft_snapshot(proposer, draft_dir=None, target=None):
-    """The target's pinned publisher snapshot, or a DFlash2 checkpoint directory (`--draft DIR`)."""
+    """The target's pinned publisher snapshot, or a DFlash2/DFly2 checkpoint directory (`--draft DIR`)."""
     import json
     from pathlib import Path
     target = target or DEFAULT_TARGET
-    name, revision = target.draft_pin(proposer)
     if draft_dir is None:
+        name, revision = target.draft_pin(proposer)
         # In the target's cache or its hub/, where the launcher downloads it (launch/preflight.py checks both)
         root = target.cache_root()
         snapshots = [base / ("models--" + name.replace("/", "--")) / "snapshots" / revision for base in (root, root / "hub")]
@@ -19,7 +19,7 @@ def draft_snapshot(proposer, draft_dir=None, target=None):
     directory = Path(draft_dir)
     if not (directory / "config.json").is_file() or not (directory / "model.safetensors").is_file():
         raise FileNotFoundError(f"draft directory {directory} needs config.json and model.safetensors")
-    wanted = ("DFlash2DraftModel",)
+    wanted = ("DFly2DraftModel",) if proposer == "dfly2" else ("DFlash2DraftModel",)
     architectures = json.loads((directory / "config.json").read_text()).get("architectures")
     if not architectures or len(architectures) != 1 or architectures[0] not in wanted:
         raise ValueError(f"draft directory {directory} holds {architectures}, expected one of {wanted} for {proposer}")
@@ -95,6 +95,20 @@ def create(proposer, k, model, context, num_pages, *, draft_precision='bf16', dr
         if draft is None:
             raise ValueError("DSpark serves Inkling's bundled drafter, loaded with the model when HIBANA_SPEC is not 0")
         adapter = DSparkProposer(draft, context, k, model.state_slots)
+    elif proposer == "dfly2":
+        if model.target.family != "nemochonk":
+            raise ValueError(f"DFly2 requires a nemochonk target, got {model.target.name!r}")
+        from hibana.engine.config import current
+        from hibana.model.nemochonk.dfly2 import NemoChonkDFly2Model
+        from hibana.proposers.dfly2 import DFly2Proposer
+        snapshot = draft_snapshot(proposer, draft_dir, model.target)
+        draft = NemoChonkDFly2Model(snapshot, model, context.device, precision=draft_precision)
+        cfg = current()
+        if cfg.draft_vocab:
+            raise ValueError("HIBANA_DRAFT_VOCAB is not supported for nemochonk (tekken.json)")
+        if cfg.draft_head != "fp8":
+            draft.set_draft_head(None, cfg.draft_head, cfg.draft_head_rescore)
+        adapter = DFly2Proposer(draft, context, k)
     else:
         raise ValueError(f"unknown proposer {proposer!r}")
     return adapter

@@ -319,6 +319,17 @@ class NemoChonk(nn.Module):
             if capture:
                 out["layers"].append((streams, None))
         out["norm"] = normed_out
+        if ctx.feature_request.index_layers:
+            feats = {}
+            for lid in ctx.feature_request.index_layers:
+                mixer = self.layers[lid].mixer
+                tk = getattr(mixer, "_last_topk", None)
+                if hasattr(mixer, "_last_topk"):
+                    mixer._last_topk = None
+                if tk is not None:
+                    feats[lid] = tk
+            if feats:
+                out["features"] = feats
         return out
 
     @torch.inference_mode()

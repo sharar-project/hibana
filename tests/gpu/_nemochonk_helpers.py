@@ -196,6 +196,81 @@ def make_mtp_weights(target, *, seed: int = 42, scale: float = 0.04) -> dict[str
     return w
 
 
+def make_dfly2_checkpoint(target, model, dst_dir: Path, *, seed: int = 99, kv_layers: list[int] | None = None) -> Path:
+    """Create a synthetic DFly2 safetensors checkpoint directory compatible with `target` and `model`."""
+    import json
+    from safetensors.torch import save_file
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    attn_layers = list(target.attention_layer_ids)
+    kv = list(kv_layers if kv_layers is not None else attn_layers)
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    h, inter = target.hidden_size, target.intermediate_size or target.hidden_size * 2
+    nq, nkv = target.num_attention_heads * target.head_dim, target.num_kv_heads * target.head_dim
+    bf = lambda sh, s=0.04: (torch.randn(sh, generator=g) * s).to(torch.bfloat16)  # noqa: E731
+    nw = lambda d: (1.0 + torch.randn(d, generator=g) * 0.05).to(torch.bfloat16)  # noqa: E731
+
+    tensors: dict[str, torch.Tensor] = {
+        "embed_tokens.weight": model.tok_embeddings.detach().cpu().clone(),
+        "final_norm.weight": nw(h),
+        "mtp_fusion.enorm.weight": nw(h),
+        "mtp_fusion.hnorm.weight": nw(h),
+        "mtp_fusion.eh_proj.weight": bf((h, 2 * h)),
+        "mtp_fusion.gate": bf((h,), 0.05),
+        "hidden_correction.hidden_norm.weight": nw(h),
+        "hidden_correction.embed_norm.weight": nw(h),
+        "hidden_correction.gate_proj.weight": bf((h, 2 * h)),
+        "hidden_correction.up_proj.weight": bf((h, 2 * h)),
+        "hidden_correction.down_proj.weight": bf((h, h)),
+        "confidence_head.proj.weight": bf((1, h)),
+        "confidence_head.proj.bias": bf((1,)),
+    }
+    for i in range(len(kv)):
+        tensors.update({
+            f"layers.{i}.input_layernorm.weight": nw(h),
+            f"layers.{i}.post_attention_layernorm.weight": nw(h),
+            f"layers.{i}.self_attn.q_proj.weight": bf((nq, h)),
+            f"layers.{i}.self_attn.k_proj.weight": bf((nkv, h)),
+            f"layers.{i}.self_attn.v_proj.weight": bf((nkv, h)),
+            f"layers.{i}.self_attn.o_proj.weight": bf((h, nq)),
+            f"layers.{i}.mlp.gate_proj.weight": bf((inter, h)),
+            f"layers.{i}.mlp.up_proj.weight": bf((inter, h)),
+            f"layers.{i}.mlp.down_proj.weight": bf((h, inter)),
+        })
+    cfg = {
+        "architectures": ["DFly2DraftModel"],
+        "model_type": "dfly2",
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": len(kv),
+        "num_attention_heads": target.num_attention_heads,
+        "num_key_value_heads": target.num_kv_heads,
+        "head_dim": target.head_dim,
+        "vocab_size": target.vocab_size,
+        "max_position_embeddings": target.max_position_embeddings,
+        "rms_norm_eps": target.rms_norm_eps,
+        "hidden_act": "silu",
+        "tie_word_embeddings": False,
+        "target_hidden_size": h,
+        "target_num_hidden_layers": target.num_layers,
+        "target_layer_ids": [lid - 1 for lid in kv],
+        "mask_token_id": min(999, target.vocab_size - 1),
+        "target_kv_layers": kv,
+        "target_index_layer": kv,
+        "target_index_topk": target.indexer_budget,
+        "attention_type": "mistral5_mqa",
+        "draft_mlp_type": "dense",
+        "mtp_fusion": "slot0",
+        "enable_hidden_correction": True,
+        "hidden_correction_intermediate_size": h,
+        "enable_confidence_head": True,
+        "markov_rank": 0,
+    }
+    (dst_dir / "config.json").write_text(json.dumps(cfg))
+    save_file(tensors, str(dst_dir / "model.safetensors"))
+    return dst_dir
+
+
 def nemochonk_snapshot_or_skip() -> tuple[object, Path]:
     try:
         target = targets.get("nemochonk")

@@ -950,6 +950,10 @@ def serve(host: str, port: int, log=print, spec: int = 0, proposer: str = "mtp",
                     or taps[-1] > served.num_layers):
                 raise ValueError(f"the DFlash2 draft (hidden {draft['hidden_size']}, taps {taps}) "
                                  f"was not trained on {served.name} (hidden {served.hidden_size}, {served.num_layers} layers)")
+        elif proposer == 'dfly2':  # fail before loading the target
+            from hibana.model.nemochonk.dfly2 import validate_dfly2_config
+            draft = json.loads((draft_snapshot(proposer, draft_dir, served) / 'config.json').read_text())
+            validate_dfly2_config(draft, served)
 
     from hibana.engine.executor import Executor
     from hibana.engine.scheduler import SchedulerConfig

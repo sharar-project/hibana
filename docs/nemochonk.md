@@ -7,8 +7,9 @@ port `30009` (`nemochonk-95b` is an alias; service `hibana-nemochonk`). The chec
 [hibana/launch/settings.py](../hibana/launch/settings.py).
 
 ```bash
-hibana fetch nemochonk --w3-only   # optional: pre-download & import the calibrated 3-bit copy
-hibana serve nemochonk             # auto-downloads model + 3-bit copy on first launch
+hibana fetch nemochonk --w3-only        # optional: pre-download & import the calibrated 3-bit copy
+hibana serve nemochonk                  # auto-downloads model + DFly2 drafter + 3-bit copy on first launch
+hibana serve nemochonk --proposer mtp   # use the bundled in-checkpoint MTP drafter instead of DFly2
 hibana serve nemochonk --exact
 hibana chat nemochonk
 ```
@@ -38,6 +39,12 @@ hibana chat nemochonk
 - **In-checkpoint MTP head (`mtp_`)**: `mtp_linear` (`6144 -> 3072`, MXFP8) over normalized token embedding and target
   hidden state, followed by one single-stream decoder layer (`mtp_layers.0`: BF16 Sparse MQA + 132 B/tok FP8 indexer +
   Shortcut Latent MXFP4 MoE) sharing the target vocabulary head.
+- **Standalone DFly2 drafter (`HIBANA_PROPOSER=dfly2`)**: 4-layer NoPE Sparse MQA dense-FFN block drafter
+  (`sharar-project/NemoChonk-Nano-95B-A7B-DFly2`, pinned in `DRAFT_PINS["dfly2"]`, or local `--draft DIR`), sharing
+  the target's token embeddings, 528 B/tok FP8 KV cache at `target_kv_layers` (`22, 27, 32, 36`), and target indexer
+  top-2048 physical page selections at `target_index_layer`, adding `0 B/tok` of draft KV memory. Uses MTP input fusion,
+  split `W_h`/`W_e` SwiGLU hidden correction with parallel `K×K` vocab-only candidate selection (`HIBANA_DFLY_HC_TOPK`,
+  default `64`) for greedy decoding, and conditional candidate lattices for sampled decoding.
 
 The consolidated loader ([hibana/weights/mistral.py](../hibana/weights/mistral.py)) streams one shard at a time and
 calls `posix_fadvise(POSIX_FADV_DONTNEED)` immediately after each shard closes so page-cache growth stays bounded on
@@ -57,6 +64,7 @@ beside the trunk, in the order the attach takes them and at most `HIBANA_W3_READ
 | `moe.py` | `NemoChonkDenseFfn` and `NemoChonkShortcutMoe` (MXFP4 experts + `route_budget` sharing) |
 | `extras.py` | `NemoChonkExtras`: static graph page tables (`kv_indices`, `kv_indptr`, `row_seq`) for `dense` and `selecting` |
 | `mtp.py` | `NemoChonkMtpHead`: BF16 Sparse MQA + FP8 indexer `page_aux` + single-stream Shortcut MoE |
+| `dfly2.py` | `NemoChonkDFly2Model`: shared-KV 4-layer DFly2 backbone, MTP fusion, split `W_h`/`W_e` hidden correction, `K×K` & lattice selectors |
 | `tokenizer.py` | `TekkenTokenizer` (Tekken v15, `xgrammar` adapter) and `MistralChatTemplate` |
 | `vision.py` | `PixtralVision`: optional Pixtral vision encoder (`HIBANA_VISION=1`) |
 
@@ -74,24 +82,33 @@ beside the trunk, in the order the attach takes them and at most `HIBANA_W3_READ
   (`idx.0`). `MtpProposer.stored_pages()` exports `draft.0.k`, `draft.0.v`, and `draft.paux.idx.0`, while `SsdTier`
   skips `None` target `v` pools, so cached prefixes past `2,048` tokens restore both target and MTP indexer state from
   SSD bit-for-bit.
+- **DFly2 shared KV**: `DFly2Proposer` (`hibana/proposers/dfly2.py`, `hibana/proposers/dfly2_graphs.py`) declares
+  `Capabilities.shared_kv` and binds directly to the target `KvPool` (`0 B/tok` extra KV). Verification snapshots
+  the target indexer's physical page IDs into zero-copy static buffers (`NemoChonkExtras.set_index_layers`), so DFly2
+  attends over `[target_topk_pages | causal_draft_pages]` directly inside captured `dense` and `selecting` CUDA graphs.
 
 ## Native GB10 kernels
 
 NemoChonk's native SM 12.1 kernels live in `hibana/kernels/` and `hibana/kernels/csrc/`:
 
 - **Wide residuals (`wide_residual.cu`)**: fused write + dual read + RMSNorm + MXFP8 quantization.
-- **GDP (`gdp.cu`, `gdp_prefill.py`)**: row-major fused causal `conv1d + SiLU + split`, decode/verify/commit recurrence (`num_householder = 3`), and chunked prefill with FP32 interior checkpoints.
+- **GDP (`gdp.cu`, `gdp_prefill.py`)**: row-major fused causal `conv1d + SiLU + split`, decode/verify/commit recurrence (`num_householder = 3`, with fused `rms_norm_gated_w3` epilogue), and chunked prefill with FP32 interior checkpoints.
 - **Sparse MQA & DSA indexer (`dsa_indexer.cu`, `sparse_mqa.cu`)**: UE8M0 FP8 top-2048 indexer and direct-FP8 Sparse MQA decode/prefill.
 - **MXFP8 / NF12 / W3 linear & MoE (`mxfp8.py`, `nf12.py`, `mxfp4_moe.cu`, `mxfp4_moe.py`, `w3_moe.py`, `w3_gemm.cu`)**: lossless 12-bit NF12 decode in `exact`, calibrated 3-bit (`W3-GPTQ`) decode/verify mixers, LM head, and per-expert routed MoE copies in `fast` and `throughput`, and MXFP8/MXFP4 prefill.
+- **DFly2 drafting (`dfly2_ops.cu`, `dfly2_ops.py`)**: native SM 12.1 CUDA kernels covering the entire greedy and sampled DFly2 draft path (zero Triton): fused anchor/state gather + dual RMSNorm (`prep_fusion_in`) and slot-0 gated block scatter (`build_fused_blocks`), vectorized `int4` sparse KV reuse assembly (`build_dfly_reuse_topk`), fused residual-add + RMSNorm (+ MXFP8 or W3 quant with PDL), fused SwiGLU (+ MXFP8 or W3 quant with PDL), single-pass fused final RMSNorm + step slice + hidden-correction norm (`final_norm_and_hc_quant`), fused step-0 HC residual add + pack + W3 quant (`pack_hc0_and_quant_w3`), fused 3-bit/2-bit LM-head GEMM + exact online BF16 top-R (`w3_gemm_topk`, zero logits materialization with global monotonic pruning), fused embedding gather + RMSNorm (`embed_rmsnorm`), split `W_h`/`W_e` broadcast SwiGLU & residual add (`hc_add_silu_mul`, `hc_add_residual`), Tensor-Core (`mma.m16n8k16`) indexed `K×K` LM-head logits (BF16 / MXFP8, zero `[B, N-1, K, D]` FP32 materialization), and single-kernel warp-parallel `kxk_chain_walk`.
 
-## Serving profiles and MTP
+## Serving profiles, MTP, and DFly2
 
-NemoChonk enables speculative decoding by default with its in-checkpoint MTP head (`HIBANA_PROPOSER=mtp`, `HIBANA_SPEC=6`
-in `fast` and `throughput`, `HIBANA_SPEC=3` in `exact`) and, in every profile, a 2-bit shortlist draft head
-(`HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`: rescoring the top 16 candidates against the target's `output`
-rows in FP32; `HIBANA_DRAFT_HEAD=w3` with top-8 rescore is supported in all profiles). In `exact`, GDP decode and
-verification use lossless 12-bit weight copies (`HIBANA_NEMOCHONK_TRUNK=nf12`, covering up to `nf12.MAX_ROWS=48` rows
-via `kernels/nf12.py` while keeping BF16 copies for prefill and larger batches; `HIBANA_NEMOCHONK_TRUNK=bf16` is also supported).
+NemoChonk enables speculative decoding by default with the standalone DFly2 block drafter (`HIBANA_PROPOSER=dfly2`,
+`HIBANA_SPEC=7` in `fast` and `throughput`, `HIBANA_SPEC=3` in `exact`, `HIBANA_DRAFT=pinned`,
+`HIBANA_DRAFT_PRECISION=w3` hybrid 3-bit MLPs + MXFP8 attention/fusion/hidden-correction, `HIBANA_DFLY_HC_TOPK=64`,
+zero extra KV cache; `--proposer mtp` remains available for the bundled in-checkpoint MTP head). In `fast` and
+`throughput`, both drafters use a 2-bit shortlist draft head (`HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`:
+rescoring top-16 step-0 candidates against the target's MXFP8 `output` rows; `HIBANA_DRAFT_HEAD=fp8` reuses the target's
+calibrated 3-bit `lm_head_w3` with zero extra bytes, and `HIBANA_DRAFT_HEAD=w3` with top-8 rescore is supported in all
+profiles). In `exact`, DFly2 uses `HIBANA_DRAFT_HEAD=w3` (MTP uses `w2`) and GDP decode/verification use lossless
+12-bit weight copies (`HIBANA_NEMOCHONK_TRUNK=nf12`, covering up to `nf12.MAX_ROWS=48` rows via `kernels/nf12.py` while
+keeping BF16 copies for prefill and larger batches; `HIBANA_NEMOCHONK_TRUNK=bf16` is also supported).
 In `fast` and `throughput`, `HIBANA_NEMOCHONK_TRUNK=fp8` runs MXFP8 prefill while `HIBANA_W3_DECODE=1` requires and serves
 calibrated 3-bit (`W3-GPTQ`) copies for `<=64`-row decode/verify (auto-fetched and imported on first serve from
 `shadowpa0327/NemoChonk-Nano-95B-A7B-W3-GPTQ`, ~36 GiB packed: all 40 mixers, all 28 routed MoE layers / 14,336 experts
@@ -108,11 +125,17 @@ routed experts while keeping at least 6 guaranteed experts per token whenever th
 
 The profiles (`nemochonk_defaults` in [hibana/launch/settings.py](../hibana/launch/settings.py)):
 
-| Profile | Settings |
+| Profile | Settings (default `HIBANA_PROPOSER=dfly2`) |
 |---|---|
-| `exact` | `HIBANA_SPEC=3`, `HIBANA_DRAFT_HEAD=w2`, `HIBANA_MTP_SAMPLE=1`, `HIBANA_NEMOCHONK_TRUNK=nf12`, `HIBANA_MAX_BATCH=4`, `HIBANA_NEMOCHONK_LM_HEAD=bf16`, `HIBANA_ACCEPT_DEFAULT=off`, `HIBANA_ACCEPT_SOFT=0`, `HIBANA_DEVICE_ACCEPT=0`, `HIBANA_MOE_KEEP=0`, `HIBANA_MOE_BUDGET=0`, `HIBANA_SSM_STATE=fp32`, `HIBANA_KV_FORMAT=fp8`, `HIBANA_SSD=1` |
-| `fast` | `HIBANA_SPEC=6`, `HIBANA_SPEC_DEPTHS=2:5,4:4`, `HIBANA_SPEC_STEP_COST=0.10`, `HIBANA_SPEC_ADAPTIVE_BATCH=8` (adaptive drafting up to 6 at batch 1, capped at 5 for batch 2 and 4 for batch 3-8), `HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`, `HIBANA_NEMOCHONK_LM_HEAD=w3`, `HIBANA_NEMOCHONK_TRUNK=fp8`, `HIBANA_W3_DECODE=1`, `HIBANA_DEVICE_ACCEPT=1`, `HIBANA_MTP_SAMPLE=1`, `HIBANA_ACCEPT_DEFAULT=2:0.5`, `HIBANA_ACCEPT_SOFT=0.25`, `HIBANA_ACCEPT_SOFT_GATE=3:2.0`, `HIBANA_MOE_KEEP=6`, `HIBANA_MOE_BUDGET=24:128`, `HIBANA_MAX_BATCH=4` |
-| `throughput` | `fast` with `HIBANA_MAX_BATCH=16`, `HIBANA_SPEC_DEPTHS=2:5,4:4,8:4,16:3`, and `HIBANA_SPEC_ADAPTIVE_BATCH=16` (adaptive through batch 16, capped at 4 for batch 3-8 and 3 for batch 9-16) |
+| `exact` | `HIBANA_SPEC=3`, `HIBANA_DRAFT=pinned`, `HIBANA_DRAFT_PRECISION=w3`, `HIBANA_DRAFT_HEAD=w3`, `HIBANA_NEMOCHONK_TRUNK=nf12`, `HIBANA_MAX_BATCH=4`, `HIBANA_NEMOCHONK_LM_HEAD=bf16`, `HIBANA_ACCEPT_DEFAULT=off`, `HIBANA_ACCEPT_SOFT=0`, `HIBANA_DEVICE_ACCEPT=0`, `HIBANA_MOE_KEEP=0`, `HIBANA_MOE_BUDGET=0`, `HIBANA_SSM_STATE=fp32`, `HIBANA_KV_FORMAT=fp8`, `HIBANA_SSD=1` |
+| `fast` | `HIBANA_SPEC=7`, `HIBANA_SPEC_DEPTHS=2:7,4:6`, `HIBANA_SPEC_STEP_COST=0.10`, `HIBANA_SPEC_ADAPTIVE_BATCH=8`, `HIBANA_DRAFT=pinned`, `HIBANA_DRAFT_PRECISION=w3`, `HIBANA_DRAFT_HEAD=w2`, `HIBANA_DRAFT_HEAD_RESCORE=16`, `HIBANA_NEMOCHONK_LM_HEAD=w3`, `HIBANA_NEMOCHONK_TRUNK=fp8`, `HIBANA_W3_DECODE=1`, `HIBANA_DEVICE_ACCEPT=1`, `HIBANA_ACCEPT_DEFAULT=2:0.5`, `HIBANA_ACCEPT_SOFT=0`, `HIBANA_MOE_KEEP=6`, `HIBANA_MOE_BUDGET=24:128`, `HIBANA_MAX_BATCH=4` |
+| `throughput` | `fast` with `HIBANA_MAX_BATCH=16` and `HIBANA_SPEC_DEPTHS=2:7,4:6,8:5,16:3` |
+
+When serving with `--proposer mtp` (`HIBANA_PROPOSER=mtp`), the profiles fall back to the bundled MTP head
+(`HIBANA_SPEC=6`, `HIBANA_SPEC_DEPTHS=2:5,4:4` in `fast` and `2:5,4:4,8:4,16:3` with `HIBANA_SPEC_ADAPTIVE_BATCH=16`
+in `throughput`, `HIBANA_ACCEPT_SOFT=0.25`, `HIBANA_ACCEPT_SOFT_GATE=3:2.0`, `HIBANA_MTP_SAMPLE=1`, `HIBANA_DRAFT_HEAD=w2`
+in all profiles). DFly2 keeps exact sampled rejection (`HIBANA_ACCEPT_SOFT=0`) by default and exposes
+`HIBANA_DFLY_HC_TOPK=64` (`0` for exact sequential hidden correction) and `HIBANA_DRAFT_PRECISION=w3|fp8|bf16`.
 
 ## Tokenizer, chat format, and vision
 

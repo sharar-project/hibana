@@ -18,7 +18,7 @@ from hibana.engine.executor import Executor
 from hibana.engine.sampler import SamplingParams
 from hibana.kernels.mxfp8 import e8m0_to_f32, quantize_mxfp8
 from hibana.target import Target
-from tests.gpu._nemochonk_helpers import init_random_nemochonk, make_small_target, pack_mxfp4
+from tests.gpu._nemochonk_helpers import init_random_nemochonk, make_dfly2_checkpoint, make_small_target, pack_mxfp4
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
@@ -235,5 +235,109 @@ def test_nemochonk_ssd_tier_store_and_restore_past_2048(synth_env, tmp_path):
                 ex.ledger.check_floor()
             finally:
                 del ex
+                gc.collect()
+                torch.cuda.empty_cache()
+
+
+def test_nemochonk_dfly2_dense_sparse_graphs_device_accept_and_parity(synth_env, tmp_path):
+    """End-to-end DFly2 on NemoChonk: exact bit-identical greedy parity (eager + CUDA graphs, dense <=2048 & sparse >2048),
+    mixed short+long batch, sampled + device-resident acceptance, adaptive depth, and zero KV page overhead."""
+    target, model, snap = synth_env
+    draft_dir = make_dfly2_checkpoint(target, model, tmp_path / "dfly2_ckpt", seed=505)
+    prompt_short = [((i * 17 + 5) % (target.vocab_size - 10)) + 10 for i in range(28)]
+    prompt_long = [((i * 23 + 11) % (target.vocab_size - 10)) + 10 for i in range(2100)]
+
+    with patch.object(Target, "snapshot_dir", return_value=snap):
+        with config.using(config.current().replace(target="nemochonk", kv_format="fp8", ssd=False, dfly_hc_topk=32)):
+            # Baseline greedy tokens (short and sparse > 2048).
+            ex_base = Executor(model, num_pages=2400, num_slots=6, max_batch=2, max_context=2250, spec_config=None)
+            try:
+                base_short = _generate_greedy(ex_base, prompt_short, 16)
+                base_long = _generate_greedy(ex_base, prompt_long, 12)
+            finally:
+                del ex_base
+                gc.collect()
+                torch.cuda.empty_cache()
+
+            # Exact DFly2 (shared KV, zero extra page bytes): eager and CUDA graphs match baseline bit-for-bit.
+            from hibana.cache.spec_budget import budget as compute_budget
+            _, page_bytes = compute_budget(SpecConfig("dfly2", 5, "reconstruct", "bf16", str(draft_dir)), 2, target=target)
+            assert page_bytes == 0
+
+            ex = Executor(
+                model, num_pages=2600, num_slots=6, max_batch=2, max_context=2250,
+                spec_config=SpecConfig("dfly2", 5, "reconstruct", "bf16", str(draft_dir)),
+            )
+            try:
+                assert not ex.spec.proposer.model.own_embed_tokens  # bitwise-identical embed_tokens shared with target
+                before = (ex.kv_pool.free_count, ex.state_pool.free_count)
+                assert _generate_greedy(ex, prompt_short, 16) == base_short
+                assert _generate_greedy(ex, prompt_long, 12) == base_long
+                assert (ex.kv_pool.free_count, ex.state_pool.free_count) == before
+
+                ex.capture_graphs(log=None)
+                assert _generate_greedy(ex, prompt_short, 16) == base_short
+                assert _generate_greedy(ex, prompt_long, 12) == base_long
+                assert (ex.kv_pool.free_count, ex.state_pool.free_count) == before
+
+                # Mixed short (<=2048) + long (>2048) batch inside sparse selecting CUDA graph.
+                r_short = ex.admit(list(prompt_short), SamplingParams(max_new_tokens=10, ignore_eos=True))
+                r_long = ex.admit(list(prompt_long), SamplingParams(max_new_tokens=10, ignore_eos=True))
+                try:
+                    ex.prefill(r_short)  # dense prefill alone -> has_topk=False
+                    ex.prefill(r_long)   # sparse prefill -> has_topk=True
+                    while not (r_short.finished and r_long.finished):
+                        active = [r for r in (r_short, r_long) if not r.finished]
+                        ex.decode_step(active)
+                    assert list(r_short.output_ids) == base_short[:10]
+                    assert list(r_long.output_ids) == base_long[:10]
+                finally:
+                    ex.release(r_short)
+                    ex.release(r_long)
+                    ex.flush_cache()
+                assert (ex.kv_pool.free_count, ex.state_pool.free_count) == before
+            finally:
+                del ex
+                gc.collect()
+                torch.cuda.empty_cache()
+
+        # Device-resident acceptance (greedy + sampled), ShortlistHead w2, adaptive depth, and FP8 draft precision.
+        fast_cfg = config.current().replace(
+            target="nemochonk", kv_format="fp8", ssd=False, draft_head="w2", draft_head_rescore=16,
+            device_accept=True, accept_default="2:0.5", accept_soft=0.25, accept_soft_gate="3:2.0",
+            spec_depths="2:4", spec_step_cost=0.10, dfly_hc_topk=32,
+        )
+        with config.using(fast_cfg):
+            ex_fast = Executor(
+                model, num_pages=2600, num_slots=6, max_batch=2, max_context=2250,
+                spec_config=SpecConfig("dfly2", 5, "reconstruct", "fp8", str(draft_dir)),
+            )
+            try:
+                assert isinstance(ex_fast.spec.depth_policy, AcceptanceDepth)
+                assert ex_fast.spec.proposer.head.draft_head.w3 is not None
+                ex_fast.capture_graphs(log=None)
+                before = (ex_fast.kv_pool.free_count, ex_fast.state_pool.free_count)
+                for sampled in (False, True):
+                    reqs = [
+                        ex_fast.admit(
+                            list(prompt_short if idx == 0 else prompt_long),
+                            SamplingParams(max_new_tokens=10, temperature=0.8, top_k=16, top_p=0.95, seed=7 + idx, ignore_eos=True)
+                            if sampled else SamplingParams(max_new_tokens=10, ignore_eos=True),
+                        )
+                        for idx in range(2)
+                    ]
+                    try:
+                        for r in reqs:
+                            ex_fast.prefill(r)
+                        while any(not r.finished for r in reqs):
+                            ex_fast.decode_step([r for r in reqs if not r.finished])
+                    finally:
+                        for r in reqs:
+                            ex_fast.release(r)
+                        ex_fast.flush_cache()
+                    assert (ex_fast.kv_pool.free_count, ex_fast.state_pool.free_count) == before
+                assert ex_fast.spec.rounds > 0
+            finally:
+                del ex_fast
                 gc.collect()
                 torch.cuda.empty_cache()

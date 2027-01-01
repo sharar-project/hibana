@@ -544,6 +544,7 @@ def _nemochonk() -> Target:
         kv_formats=("fp8",), chat_format="mistral",
         kv_row_bytes=c.PACKED_KV_ROW_BYTES, index_row_bytes=c.PAGE_AUX_BYTES, use_flashinfer=False,
         w3_repo=c.W3_REPO, w3_revision=c.W3_REVISION,
+        draft_pins=tuple((name, *pin) for name, pin in c.DRAFT_PINS.items()),
         template_efforts=tuple(c.TEMPLATE_EFFORTS.items()), text_tokens=c.TEXT_TOKENS,
     )
 

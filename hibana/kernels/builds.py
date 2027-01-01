@@ -61,6 +61,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
                     sparse_mqa._module, dsa_indexer._module, wide_residual._module]
         if cfg.nemochonk_trunk == "nf12":
             loaders.append(nf12._module)
+        if spec and cfg.proposer == "dfly2":
+            from hibana.kernels import dfly2_ops
+            loaders.append(dfly2_ops._module)
     if target.name == "nemotron":
         loaders.append(nemotron_moe._module)
         if not cfg.w3_decode or (spec and cfg.proposer == "mtp"):  # the FP8 trunk's decode rows, or the MTP layer's
@@ -79,9 +82,9 @@ def needed(target, cfg, tp_size: int = 1) -> list:
             loaders.append(ple._native)
     if spec:
         loaders.append(accept_match._module)
-    if cfg.w3_decode or (spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8"):  # 3-bit decode, or an MTP 2/3-bit draft head
+    if cfg.w3_decode or (spec and cfg.proposer in ("mtp", "dfly2") and (cfg.draft_head != "fp8" or cfg.draft_precision == "w3")):
         loaders.append(w3._module)
-    if spec and cfg.proposer == "mtp" and cfg.draft_head != "fp8":
+    if spec and cfg.proposer in ("mtp", "dfly2") and cfg.draft_head != "fp8":
         loaders.append(shortlist_rescore._module)
     if target.family == "qwen38" and cfg.ssm_state == "fp32" and spec:
         loaders.append(gdn_verify.module)

@@ -42,9 +42,9 @@ def add_engine_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--target", default=None, help="pinned serving target (default: HIBANA_TARGET, else qwen38)")
     p.add_argument("--host", default=None, help="default: 127.0.0.1")
     p.add_argument("--port", type=int, default=None, help="default: the target's, as `hibana serve` (27B 30001, Flash-Next 30004, Nemotron 30005, Inkling 30007, Qwen4 30008, NemoChonk 30009, GLM-5.4 30010, Muse Glimmer 30012)")
-    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help="default: the target's (27B, Inkling, GLM-5.4 and Muse Glimmer dflash2; Flash-Next, Super and NemoChonk mtp)")
+    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark", "dfly2"), default=None, help="default: the target's (27B, Inkling, GLM-5.4 and Muse Glimmer dflash2; NemoChonk dfly2; Flash-Next and Super mtp)")
     p.add_argument("--verify-state", choices=("snapshots", "reconstruct"), default=None, help="default: the target's (Inkling snapshots, else reconstruct)")
-    p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help="parallel draft matrix precision (default: the target's)")
+    p.add_argument("--draft-precision", choices=("bf16", "fp8", "w3"), default=None, help="parallel draft matrix precision (default: the target's)")
     p.add_argument("--spec", type=int, default=None, help="draft tokens per round (0 = off; default: HIBANA_SPEC, else the proposer's validated depth)")
     p.add_argument("--draft", default=None, help="DFlash2 checkpoint directory to serve instead of the pinned draft (default: HIBANA_DRAFT)")
     p.add_argument("--traces", default=None, help="directory for opt-in request traces (default: HIBANA_TRACES; unset disables recording)")
@@ -136,12 +136,14 @@ def run_engine(args, parser) -> int:
                 setattr(args, attr, rehome(getattr(args, attr), primary_home, home))
     if args.spec is None:
         env = cfg.spec
-        args.spec = int(env) if env not in (None, "", "auto") else {"mtp": 3}.get(args.proposer, MAX_DEPTHS[args.proposer])
-    if args.draft_precision == 'fp8' and (not args.spec or args.proposer != 'dflash2'):
+        args.spec = int(env) if env not in (None, "", "auto") else {"mtp": 3, "dfly2": 7}.get(args.proposer, MAX_DEPTHS[args.proposer])
+    if args.draft_precision == 'fp8' and (not args.spec or args.proposer not in ('dflash2', 'dfly2')):
         parser.error('--draft-precision fp8 requires an enabled parallel draft')
+    if args.draft_precision == 'w3' and (not args.spec or args.proposer != 'dfly2'):
+        parser.error('--draft-precision w3 requires enabled DFly2 speculation')
     traces = args.traces or cfg.traces
     draft_dir = args.draft or cfg.draft_dir
-    if draft_dir and (not args.spec or args.proposer != 'dflash2'):
+    if draft_dir and (not args.spec or args.proposer not in ('dflash2', 'dfly2')):
         parser.error('--draft requires an enabled parallel draft')
     max_mib = args.traces_max_mib if args.traces_max_mib is not None else cfg.traces_max_mib
     if max_mib < 1:
@@ -224,9 +226,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: the profile's)")
     p.add_argument("--traces", action="store_true", help="record each request's token IDs and speculative rounds (HIBANA_TRACES, else $HIBANA_RESULTS/traces)")
     p.add_argument("--draft", default=None, help="serve this DFlash2 checkpoint directory instead of the publisher's draft")
-    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark"), default=None, help=argparse.SUPPRESS)
+    p.add_argument("--proposer", choices=("mtp", "dflash2", "dspark", "dfly2"), default=None, help=argparse.SUPPRESS)
     p.add_argument("--spec", type=int, default=None, help=argparse.SUPPRESS)
-    p.add_argument("--draft-precision", choices=("bf16", "fp8"), default=None, help=argparse.SUPPRESS)
+    p.add_argument("--draft-precision", choices=("bf16", "fp8", "w3"), default=None, help=argparse.SUPPRESS)
     p.add_argument("--spec-depths", default=None, help=argparse.SUPPRESS)
     p.add_argument("--accept-default", default=None, help=argparse.SUPPRESS)
     p.add_argument("--service", default=None, help=argparse.SUPPRESS)  # the systemd unit name (tools that serve their own arm)
