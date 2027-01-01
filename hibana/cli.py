@@ -49,7 +49,7 @@ def add_engine_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--draft", default=None, help="DFlash2 checkpoint directory to serve instead of the pinned draft (default: HIBANA_DRAFT)")
     p.add_argument("--traces", default=None, help="directory for opt-in request traces (default: HIBANA_TRACES; unset disables recording)")
     p.add_argument("--traces-max-mib", type=int, default=None, help="prune the oldest trace files above this size (default: HIBANA_TRACES_MAX_MIB or 32768)")
-    p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request, up to 262144 (default: HIBANA_MAX_CONTEXT, else 262144)")
+    p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request, up to the target's native context (default: HIBANA_MAX_CONTEXT, else the target's default)")
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: HIBANA_MAX_BATCH, else the profile's)")
     p.add_argument("--spec-depths", default=None, help="verify depth per batch bucket as BUCKET:DEPTH pairs, e.g. 8:1,16:0 (0: plain decode; default: HIBANA_SPEC_DEPTHS, else --spec everywhere)")
     p.add_argument("--accept-default", default=None, help="relaxed acceptance for greedy requests without accept_top_k/accept_margin, as K:M "
@@ -220,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ssl-certfile", default=None, help="PEM TLS certificate file (enables HTTPS)")
     p.add_argument("--ssl-keyfile", default=None, help="PEM TLS private key file")
     p.add_argument("--ssl-ca-certs", default=None, help="optional PEM CA certificate bundle")
-    p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144)")
+    p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144, up to the target's native context)")
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: the profile's)")
     p.add_argument("--traces", action="store_true", help="record each request's token IDs and speculative rounds (HIBANA_TRACES, else $HIBANA_RESULTS/traces)")
     p.add_argument("--draft", default=None, help="serve this DFlash2 checkpoint directory instead of the publisher's draft")

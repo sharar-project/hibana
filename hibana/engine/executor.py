@@ -56,6 +56,8 @@ class Executor:
             raise ValueError(f"{self.target.name} supports HIBANA_KV_FORMAT=" + ", ".join(self.target.kv_formats)
                              + f" only ({current().kv_format} is not supported for it yet)")
         max_context = self.target.context_length if max_context is None else max_context
+        if max_context > self.target.max_position_embeddings:
+            raise ValueError(f"{self.target.name} serves up to {self.target.max_position_embeddings} positions, the checkpoint's native context, not {max_context}")
         self.profile = ServingProfile(max_context=max_context, max_batch=max_batch, chunk_size=self.target.prefill_chunk,
                                       solo_chunk_size=self.target.solo_prefill_chunk, prefill_budget=self.target.prefill_budget)
         import flashinfer

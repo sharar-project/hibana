@@ -543,6 +543,19 @@ def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
         assert t.proposer == "dflash2" and t.get("HIBANA_KV_FORMAT") == "nvfp4"
 
 
+def test_nemochonk_serves_its_native_length_opted_in_and_nothing_beyond(env):
+    assert resolve(env, "nemochonk").max_context == 262144  # the shared default; the native 1,048,576 is opt-in
+    assert resolve(env, "nemochonk", overrides={"HIBANA_MAX_CONTEXT": "1048576"}).max_context == 1_048_576
+    assert resolve(env, "nemochonk", overrides={"HIBANA_MAX_CONTEXT": "524288"}).max_context == 524288
+    with pytest.raises(ValueError, match=r"must be in \[2, 1048576\] for nemochonk"):
+        resolve(env, "nemochonk", overrides={"HIBANA_MAX_CONTEXT": "1048577"})
+    # every target is held to its checkpoint's native positions: the 27B at 262,144, a 1M-native one at 1,048,576
+    assert resolve(env).max_context == 262144
+    with pytest.raises(ValueError, match=r"must be in \[2, 262144\] for qwen38"):
+        resolve(env, overrides={"HIBANA_MAX_CONTEXT": "262145"})
+    assert resolve(env, "nemotron", overrides={"HIBANA_MAX_CONTEXT": "1048576"}).max_context == 1_048_576
+
+
 def test_nemochonk_profiles_and_lm_head_resolution(env):
     from hibana.engine.config import EngineConfig
 

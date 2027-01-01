@@ -784,8 +784,9 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
         _check(float(values.get("HIBANA_SPEC_STEP_COST") or 0) == 0,
                "HIBANA_SPEC_STEP_COST (adaptive depth) and HIBANA_SPEC_POLICY=budget (adaptive verification) exclude "
                "each other: the budget decides each request's depth itself")
+    native = int(getattr(model_config(name), "MAX_POSITION_EMBEDDINGS", DEFAULT_CONTEXT) or DEFAULT_CONTEXT)
     max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
-    _check(2 <= max_context <= DEFAULT_CONTEXT, f"HIBANA_MAX_CONTEXT must be in [2, {DEFAULT_CONTEXT}]")
+    _check(2 <= max_context <= native, f"HIBANA_MAX_CONTEXT must be in [2, {native}] for {name}")
     if name in registry.ENGINES:
         found = list(registry.settings(name).problems(values, tp=tp))
         _check(not found, "; ".join(found))
