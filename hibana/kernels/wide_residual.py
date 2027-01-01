@@ -168,3 +168,19 @@ def rms_norm_cuda(
     w = weight if weight.is_contiguous() else weight.contiguous()
     out = _module().rms_norm(x_2d, w, float(eps))
     return out if out.shape == shape else out.view(shape)
+
+
+def can_bf16_narrow_fp32_gemm(x: torch.Tensor, w: torch.Tensor) -> bool:
+    return (
+        x.is_cuda and w.is_cuda and x.dtype == torch.bfloat16 and w.dtype == torch.bfloat16
+        and x.ndim == 2 and w.ndim == 2 and 1 <= x.shape[0] <= 16
+        and x.shape[1] == w.shape[1] and x.shape[1] % 8 == 0
+        and x.stride(1) == 1 and w.stride(1) == 1
+        and (x.data_ptr() & 15) == 0 and (x.stride(0) & 7) == 0
+        and (w.data_ptr() & 15) == 0 and (w.stride(0) & 7) == 0
+    )
+
+
+def bf16_narrow_fp32_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Vectorized PDL BF16->FP32 GEMM/GEMV for 1 <= M <= 16."""
+    return _module().bf16_narrow_fp32_gemm(x, w)

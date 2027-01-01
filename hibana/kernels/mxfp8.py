@@ -116,6 +116,36 @@ def mxfp8_sm121_gemm_cuda(
     return out, out_s
 
 
+def can_colsparse_tm64(n: int, k: int, device: torch.device | int | None = None) -> bool:
+    """True when `(n, k)` supports tile-major exact tau=0 col-sparse MXFP8 execution (`M <= 16`)."""
+    return sm121_enabled(device) and n >= 64 and (n & 63) == 0 and k >= 64 and (k & 63) == 0
+
+
+def repack_mxfp8_tm64_cuda(w: torch.Tensor, w_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack `[N, K]` MXFP8 weight & `[N, K // 32]` E8M0 scale into `[N // 64, *, 64]` tile-major layout."""
+    w_in = w if w.is_contiguous() else w.contiguous()
+    ws_u8 = w_scale.view(torch.uint8)
+    ws_in = ws_u8 if ws_u8.is_contiguous() else ws_u8.contiguous()
+    w_tm, s_tm = _small_module().repack_mxfp8_tm64(w_in, ws_in)
+    return w_tm, s_tm
+
+
+def mxfp8_colsparse_tm64_cuda(
+    x: torch.Tensor,
+    w_tm: torch.Tensor,
+    s_tm: torch.Tensor,
+    *,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Exact tau=0 col-sparse BF16 x MXFP8 GEMV/GEMM (`M <= 16`) using tile-major layout."""
+    if out_dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError(f"unsupported out_dtype {out_dtype!r}; expected bfloat16 or float32")
+    x_in = x if x.dtype == torch.bfloat16 else x.to(torch.bfloat16)
+    if not x_in.is_contiguous() or (x_in.data_ptr() & 15) != 0:
+        x_in = x_in.contiguous()
+    return _small_module().mxfp8_colsparse_tm64(x_in, w_tm, s_tm, out_dtype == torch.float32)
+
+
 def mxfp8_small_m_cuda(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -398,11 +428,39 @@ class Mxfp8Linear:
     weight_scale: torch.Tensor  # [N, K // 32] uint8 (E8M0 exponents)
     weight_scale_swizzled: torch.Tensor | None = None  # 128x4 float8_e8m0fnu for torch._scaled_mm
     w3: object = None
+    weight_col_tm: tuple[torch.Tensor, torch.Tensor] | None = None  # ([N//64, K, 64], [N//64, K//32, 64]) exact col-sparse layout
 
     def __post_init__(self):
         if self.weight.is_cuda and self.weight_scale_swizzled is None:
             if self.out_features % 128 == 0 and (self.in_features // 32) % 4 == 0:
                 self.weight_scale_swizzled = swizzle_e8m0_128x4(self.weight_scale)
+
+    def can_colsparse_tm64(self) -> bool:
+        return self.w3 is None and self.weight.is_cuda and can_colsparse_tm64(
+            self.out_features, self.in_features, self.weight.device
+        )
+
+    def pack_col_tm(self) -> bool:
+        if self.weight_col_tm is not None:
+            return True
+        if not self.can_colsparse_tm64():
+            return False
+        self.weight_col_tm = repack_mxfp8_tm64_cuda(self.weight, self.weight_scale)
+        return True
+
+    def forward_colsparse(
+        self,
+        x: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        assert self.weight_col_tm is not None
+        lead = x.shape[:-1]
+        x2 = x.reshape(-1, x.shape[-1])
+        if x2.shape[0] == 0:
+            return torch.empty((*lead, self.out_features), dtype=out_dtype, device=x.device)
+        return mxfp8_colsparse_tm64_cuda(x2, self.weight_col_tm[0], self.weight_col_tm[1], out_dtype=out_dtype).view(
+            *lead, self.out_features
+        )
 
     @property
     def out_features(self) -> int:
@@ -591,6 +649,12 @@ class Mxfp8Linear:
             return torch.empty((*lead, self.out_features), dtype=out_dtype, device=x.device)
         if not x2.is_cuda or k < 128 or self.out_features < 16:
             return (x2.float() @ self.dequantize().T).to(out_dtype).view(*lead, self.out_features)
+        if (
+            self.weight_col_tm is not None
+            and x2.dtype == torch.bfloat16
+            and 1 <= m <= (8 if k <= 4096 else 16)
+        ):
+            return self.forward_colsparse(x2, out_dtype=out_dtype).view(*lead, self.out_features)
         if m <= 32 or _bf16_exact_cap(m):
             return _small_m_gemm_chunked(x2, self.weight, self.weight_scale, out_dtype=out_dtype).view(
                 *lead, self.out_features

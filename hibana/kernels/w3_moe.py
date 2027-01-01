@@ -59,11 +59,13 @@ class W3Experts:
     fc1_codebooks: tuple[tuple[float, ...], ...] | None = None  # matching per-expert fc1 codebooks for `matrix()` / reference
     fc2_luts: torch.Tensor | None = None  # optional [E] int64 per-expert fc2 LUTs (None: uniform `fc2_lut`)
     fc2_codebooks: tuple[tuple[float, ...], ...] | None = None  # matching per-expert fc2 codebooks for `matrix()` / reference
+    planes2_col: torch.Tensor | None = None
+    scales2_col: torch.Tensor | None = None
 
     @property
     def bytes(self) -> int:
         tensors = (self.planes13, self.scales13, self.row13, self.planes2, self.scales2, self.row2,
-                   self.fc1_luts, self.fc2_luts)
+                   self.fc1_luts, self.fc2_luts, self.planes2_col, self.scales2_col)
         return sum(t.numel() * t.element_size() for t in tensors if t is not None)
 
     @property
@@ -104,7 +106,8 @@ class W3Experts:
 
 def gated(experts: W3Experts) -> bool:
     """Flash-Next's gated experts (fc1 = [up; gate], 2 I rows) or Nemotron's ReLU^2 ones (fc1 = up, I rows)."""
-    return experts.row13.shape[1] == 2 * experts.planes2.shape[2] * w3.CHUNK
+    k_dim = experts.planes2_col.shape[1] if (experts.planes2.numel() == 0 and experts.planes2_col is not None) else experts.planes2.shape[2] * w3.CHUNK
+    return experts.row13.shape[1] == 2 * k_dim
 
 
 def softcapped(experts: W3Experts) -> bool:
@@ -182,6 +185,17 @@ def calibrate(w13, s13, scale2_13, w2, s2, scale2_2, codebook="lloyd", ratios=RA
 
 # ------------------------------------------------------------------ the kernel
 
+def repack_w2_col(experts: W3Experts, release_row: bool = False) -> None:
+    if experts.planes2_col is not None or not experts.planes2.is_cuda:
+        return
+    if experts.row2.shape[1] != 768 or experts.row13.shape[1] != 4096:
+        return
+    experts.planes2_col, experts.scales2_col = w3._module().repack_w2_col(experts.planes2, experts.scales2)
+    if release_row:
+        experts.planes2 = torch.empty(0, dtype=experts.planes2.dtype, device=experts.planes2.device)
+        experts.scales2 = torch.empty(0, dtype=experts.scales2.dtype, device=experts.scales2.device)
+
+
 def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, pairs: bool = False,
            pairs_bf16: bool = False, max_experts: int | None = None) -> torch.Tensor:
     """Routed experts for x [M, 2560] bf16 with the router's ids [M, k] int32 and weights [M, k] fp32 (k <= 10) -> bf16
@@ -205,10 +219,17 @@ def w3_moe(experts: W3Experts, x: torch.Tensor, ids: torch.Tensor, weights: torc
     empty_luts = ids.new_empty(0, dtype=torch.int64)
     fc1_luts = experts.fc1_luts if experts.fc1_luts is not None else empty_luts
     fc2_luts = experts.fc2_luts if experts.fc2_luts is not None else empty_luts
+    if (experts.planes2_col is None and experts.planes2.is_cuda
+            and experts.row2.shape[1] == 768 and experts.row13.shape[1] == 4096
+            and not torch.cuda.is_current_stream_capturing()):
+        repack_w2_col(experts)
+    empty_col = ids.new_empty(0, dtype=torch.uint8)
+    planes2_col = experts.planes2_col if experts.planes2_col is not None else empty_col
+    scales2_col = experts.scales2_col if experts.scales2_col is not None else empty_col
     return w3._module().w3_moe(x.contiguous(), ids, weights.float().contiguous(), order,
                                experts.planes13, experts.scales13, experts.row13, experts.planes2, experts.scales2, experts.row2,
                                experts.lut, experts.fc2_lut, experts.base, WIDE_ROWS, (2 if pairs else 3) if pairs_bf16 else int(pairs),
-                               fc1_luts, fc2_luts, int(max_experts) if max_experts else 0)
+                               fc1_luts, fc2_luts, int(max_experts) if max_experts else 0, planes2_col, scales2_col)
 
 
 def quant_e4m3(t: torch.Tensor, stage: str) -> torch.Tensor:
