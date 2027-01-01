@@ -328,7 +328,7 @@ def test_row_budget_explores_and_learns_the_tested_positions():
             assert limits == [15] * 4  # every draft verified now and then
         for r, limit in zip(reqs, limits):
             policy.observe(r, limit, min(limit, 9))  # the target takes nine drafts in a row, more than 0.5 each says
-    assert min(policy.shift[:3]) > 0.1
+    assert min(policy.shifts[False][:3]) > 0.1 and not any(policy.shifts[True])
 
 
 def test_row_budget_counts_only_the_positions_a_round_tested():
@@ -343,29 +343,46 @@ def test_row_budget_counts_only_the_positions_a_round_tested():
     assert acc[5] == 0 and tested[6] == 0 and abs(acc[4] / tested[4] - 1.0) < 1e-9
 
 
-def test_row_budget_keeps_sampled_batches_at_one_depth_from_past_rounds():
+def test_a_sampled_draft_is_verified_whatever_it_and_the_later_ones_are():
+    """The stopping rule of exact rejection sampling: whether draft j is verified follows from the scores up to j, which
+    read the drafts before it, never from those after."""
     policy = _packed()
-    for _ in range(2000):
-        policy.observe(_requests(1, greedy=False)[0], 15, 15 if random.random() < 0.3 else 2)
-    sampled = _requests(3, greedy=False)
-    depth = policy.choose(sampled)
-    limits, rows = policy.allot(sampled, None, depth)
-    assert 1 <= depth <= 15 and limits == [depth] * 3 and rows >= 3 * (depth + 1) + 1  # three requests in bucket 4
-    assert policy.choose(sampled) == depth and sum(policy.chosen.values()) == 1  # the executor asks too: counted once
+    policy.observe_round(4, 64, 95.0, tokens=20, sampled=True)
+    reqs = _requests(4, greedy=False)
+    torch.manual_seed(0)
+    q = 0.6 + 0.4 * torch.rand(4, 15)
+    limits, rows = policy.allot(reqs, q, 15)
+    assert 1 < min(limits) and max(limits) < 15 and rows >= sum(limits) + 4
+    for i, n in enumerate(limits):
+        later = q.clone()
+        later[i, n + 1:] = torch.rand(14 - n)  # what follows the first draft left out, and what the others drafted
+        assert policy.allot(reqs, later, 15)[0][i] == n
 
 
-def test_row_budget_keeps_sampled_estimates_apart():
-    policy = _packed()
-    greedy, sampled = _requests(1)[0], _requests(1, greedy=False)[0]
-    for _ in range(3000):
-        policy.observe(greedy, 15, 15)  # greedy drafts all accepted
-        policy.observe(sampled, 15, 1 if random.random() < 0.5 else 0)  # sampled ones rarely
-    assert policy.expected_tokens(15) > 10 and policy.expected_tokens(15, sampled=True) < 2
-    for _ in range(30):
-        policy.observe_round(4, 64, 95.0, tokens=40)
-        policy.observe_round(4, 16, 120.0, tokens=6, sampled=True)
-    assert (4, True) in policy.overhead and policy.rate[4, True] < policy.rate[4, False]
-    assert policy.choose(_requests(4, greedy=False)) <= 3  # sampled batches stop where their own drafts stop paying
+def test_lookup_copies_what_followed_the_longest_earlier_match():
+    from hibana.proposers.lookup import MATCH, Lookup
+    seen = list(range(100, 100 + 2 * MATCH))
+    req = SimpleNamespace(prompt_ids=[7, *seen, 1, 2, 3, 9, *seen[2:], 4, 5, 6, *seen[:-1]], output_ids=[seen[-1]], lookup_ids=None, lookup_len=0)
+    assert Lookup(3).find(req) == [1, 2, 3]  # the later place matches two tokens less
+    req.output_ids += [1, 2]
+    assert Lookup(4).find(req)[:2] == [3, 9]  # the reply grows, the array with it
+    req.output_ids += [50]
+    assert Lookup(4).find(req) is None
+    run = SimpleNamespace(prompt_ids=[1, 2, 3] * MATCH, output_ids=[], lookup_ids=None, lookup_len=0)
+    assert Lookup(20).find(run) == ([1, 2, 3] * 7)[:20]  # a match that reaches the end runs on into the draft
+
+
+def test_a_draft_tree_grows_where_the_block_is_unsure_and_accepts_the_targets_path():
+    from hibana.engine import draft_tree
+    # three positions, two candidates each: (chance, candidate, token) after either previous candidate, position 1 unsure
+    rows = [[[(0.9, 0, 10), (0.05, 1, 11)]] * 2, [[(0.5, 0, 20), (0.45, 1, 21)]] * 2, [[(0.9, 0, 30), (0.05, 1, 31)], [(0.9, 1, 41), (0.05, 0, 40)]]]
+    tree = draft_tree.grow(rows, 6, lambda nodes, chains: 0.1 * nodes)
+    assert tree.block == [10, 20, 30] and len(tree.chains) == 2
+    assert [[tree.tokens[n] for n in chain] for chain in tree.chains] == [[-1, 10, 20, 30], [21, 41]]
+    assert [tree.tokens[n] for n in tree.path(tree.chains[1][-1])] == [-1, 10, 21, 41]  # a branch reads its ancestors
+    follow = {-1: 10, 10: 21, 21: 41}
+    assert [tree.tokens[n] for n in tree.accept([follow.get(t, 99) for t in tree.tokens])] == [-1, 10, 21, 41]
+    assert draft_tree.grow(rows, 6, lambda nodes, chains: 0.0 if chains == 1 else 5.0) is None  # the block alone is worth more
 
 
 def test_row_budget_learns_the_round_time_beyond_its_graphs():

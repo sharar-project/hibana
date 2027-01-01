@@ -312,7 +312,7 @@ class Executor:
             raise InvalidRequest(f"prompt plus output budget exceeds context limit {self.max_context}")
         # A single request must be able to finish even after all other readers
         # leave. Full verify blocks need temporary pages beyond the output cap.
-        padding = self.spec.k if self.spec is not None and (params.greedy or not self.spec.proposer.requirements.greedy_only) else 0
+        padding = self.spec.steps - 1 if self.spec is not None and (params.greedy or not self.spec.proposer.requirements.greedy_only) else 0
         if len(prompt_ids) + params.max_new_tokens + padding > self.kv_pool.num_pages - 1:
             raise InvalidRequest("request plus speculative scratch exceeds KV pool capacity")
 
@@ -353,7 +353,7 @@ class Executor:
         return self.state.prefetch(prompt_ids, reserve_tokens)
 
     def admission_reserve(self, req: Request, limit: int) -> int:
-        padding = self.spec.k if self.spec is not None and (req.params.greedy or not self.spec.proposer.requirements.greedy_only) else 0
+        padding = self.spec.steps - 1 if self.spec is not None and (req.params.greedy or not self.spec.proposer.requirements.greedy_only) else 0
         return min(limit, req.params.max_new_tokens - len(req.output_ids) + padding)
 
     def cache_stats(self) -> dict | None:
@@ -757,7 +757,8 @@ class Executor:
         cu = [0]
         for _, n in chunks:
             cu.append(cu[-1] + n)
-        last_rows = [c - 1 for c in cu[1:]]
+        # a model may return the sequences' last rows alone (Muse Glimmer's chunks)
+        last_rows = [c - 1 for c in cu[1:]] if len(out["norm"]) == cu[-1] else range(len(chunks))
         finishing = [i for i, (req, n_new) in enumerate(chunks) if req.prefill_pos + n_new == req.prefill_len]
         tokens = None
         if finishing:
@@ -796,13 +797,15 @@ class Executor:
         new_ids = self._model_ids(req, req.prefill_ids[start:end])
         self.state.commit_prefill(req, end)
         self._chunk_checkpoint(req, end)
+        token = None
+        if end == n:  # on its way while the host works on the draft's pages
+            logits = self.model.logits(out["norm"][-1:])
+            sampled = self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1]))
         if self.spec is not None:
             self.spec.ingest_prefill(req, new_ids, start, out)
         self.state.checkpoint(req, end)  # the drafter ingested the chunk: its snapshots go in, the lock moves
-        token = None
         if end == n:
-            logits = self.model.logits(out["norm"][-1:])
-            token = int(self.sampler.sample(logits, [req.params], [req.generator], sample_masks([req], logits.shape[-1])).item())
+            token = int(sampled.item())
             logprob = request_logprobs([req], logits, [[token]])[0]
             if self.spec is not None:
                 self.spec.start(req, token)

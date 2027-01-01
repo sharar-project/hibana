@@ -19,7 +19,8 @@ from hibana.kernels.inkling_prefill import softcap
 from hibana.kernels.muse import sandwich
 from hibana.model.mlp import Mlp
 from hibana.model.muse import config as c
-from hibana.model.muse.attention import Attention, Layout, PackedRows, PrefillPlans
+from hibana.model.muse import mixed, prefill
+from hibana.model.muse.attention import Attention, ChunkPlan, Layout, PackedRows, PrefillPlans
 from hibana.model.muse.linear import PackedLinear, compile_kernels
 from hibana.model.rope import PartialRotary
 from hibana.target import MUSE, Target
@@ -60,14 +61,21 @@ class Layer:
         self.input_norm, self.post_attention = norm("input"), norm("post_attention")
         self.pre_mlp, self.post_mlp = norm("pre_feedforward"), norm("post_feedforward")
         self.attn = Attention(w, f"{p}.self_attn", index, device, cos_sin)
-        self.mlp = Mlp(w, f"{p}.mlp", device, c.INTERMEDIATE_SIZE)
+        self.mlp = mixed.Mlp(w, f"{p}.mlp", device) if isinstance(w, mixed.Folder) else Mlp(w, f"{p}.mlp", device, c.INTERMEDIATE_SIZE)
 
-    def forward(self, x: torch.Tensor, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None,
-                kv_pool) -> torch.Tensor:
+    def forward(self, x, hidden: torch.Tensor, following: torch.Tensor, positions: torch.Tensor, layout: Layout | None, kv_pool, chunk: bool, into, rows=None):
         """x: the normalized input of this layer; hidden: the stream, updated in place. -> the stream normalized with the
-        weight `following`, the next layer's input."""
-        x = sandwich(self.attn.forward(x, positions, layout, kv_pool), hidden, self.post_attention, self.pre_mlp, c.POST_NORM_EPS, c.RMS_NORM_EPS)
-        return sandwich(self.mlp(x), hidden, self.post_mlp, following, c.POST_NORM_EPS, c.RMS_NORM_EPS)
+        weight `following`, the next layer's input, in the format `into` (`kernels.muse.sandwich`). rows: the only ones whose
+        output is read, or None."""
+        eps = c.POST_NORM_EPS, c.RMS_NORM_EPS
+        # a chunk's norms quantize for the products that read them
+        mlp = self.mlp.into if chunk else None
+        y = self.attn.forward(x, positions, layout, kv_pool, rows)
+        if rows is not None:  # a few: from here on as in decoding
+            hidden, mlp = hidden[rows], None
+        x = sandwich(y, hidden, self.post_attention, self.pre_mlp, *eps, mlp)
+        x = self.mlp(x) if mlp is None else self.mlp(None, prequantized=x)
+        return sandwich(x, hidden, self.post_mlp, following, *eps, into)
 
 
 class Muse:
@@ -80,7 +88,7 @@ class Muse:
         self.device, self.target = torch.device(device), target
         target.load_model_config(snap)
         started = time.perf_counter()
-        w = SnapshotWeights(snap)
+        w = mixed.Folder(Path(cfg.muse_weights)) if cfg.muse_weights else SnapshotWeights(snap)
         self.embed = self._embedding(w)
         self.unit = torch.ones(c.HIDDEN_SIZE, dtype=torch.float32, device=self.device)  # the embedding norm has no weight
         self.rope = PartialRotary(c.HEAD_DIM, c.HEAD_DIM, c.ROPE_THETA, (cfg.max_context or target.context_length) + 32, self.device)
@@ -92,11 +100,12 @@ class Muse:
             if log and (i + 1) % 13 == 0:
                 log(f"  loaded {i + 1}/{c.NUM_LAYERS} layers ({time.perf_counter() - started:.0f}s)")
         self.final_norm = w.get(f"{c.PREFIX}.norm.weight").to(self.device).float()
-        self.lm_head = PackedLinear.load(w, ["lm_head"], self.device)
+        self.lm_head = mixed.head(w, self.device) if cfg.muse_weights else PackedLinear.load(w, ["lm_head"], self.device)
         w.close()
         compile_kernels()
         torch.cuda.synchronize()
         self._extras, self._plans = PrefillPages(), None
+        self.arithmetic_identity = c.arithmetic_identity(cfg)
         self.stream_bytes = sum(lin.bytes for _, lin in self.linears())
         if log:
             log(f"  weights loaded in {time.perf_counter() - started:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB allocated "
@@ -105,6 +114,8 @@ class Muse:
     def _embedding(self, w) -> torch.Tensor:
         """The NVFP4 embedding as BF16 rows."""
         name = f"{c.PREFIX}.embed_tokens"
+        if isinstance(w, mixed.Folder):
+            return w.get(f"{name}.weight").to(self.device, torch.bfloat16)
         codes, scales, gain = (w.get(f"{name}.{part}").to(self.device) for part in ("weight", "weight_scale", "weight_scale_2"))
         out = torch.empty((c.VOCAB_SIZE, c.HIDDEN_SIZE), dtype=torch.bfloat16, device=self.device)
         for i in range(0, c.VOCAB_SIZE, 16384):
@@ -159,12 +170,19 @@ class Muse:
         out: dict = {"input_ids": input_ids, "positions": ctx.positions}
         if capture:
             out["embed"], out["layers"] = hidden.clone(), []
-        x = sandwich(None, hidden, None, self.layers[0].input_norm, 0.0, c.RMS_NORM_EPS)
-        for layer in self.layers:
-            last = layer.index + 1 == c.NUM_LAYERS
+        chunk = ctx.mode == "prefill" and hidden.shape[0] > prefill.MIN_ROWS
+        # nothing reads the last layer of a chunk but at its sequences' last rows (its kernels: 8 ms of 470, 16 of 580 at 30K)
+        wanted, ends = ctx.feature_request, None
+        if (chunk and layout is not None and isinstance(layout.full, ChunkPlan) and not capture and not wanted.final_norm
+                and self.layers[-1].index not in wanted.layers):
+            ends = layout.full.ends
+        inputs = [(layer.input_norm, layer.attn.into if chunk else None) for layer in self.layers] + [(self.final_norm, None)]
+        x = sandwich(None, hidden, None, inputs[0][0], 0.0, c.RMS_NORM_EPS, inputs[0][1])
+        for layer, (norm, into) in zip(self.layers, inputs[1:]):
             if layer.index == ctx.feature_request.queries:
                 layer.attn.tap = (out.setdefault("features", {}), ctx.mode == "verify")
-            x = layer.forward(x, hidden, self.final_norm if last else self.layers[layer.index + 1].input_norm, ctx.positions, layout, ctx.kv_pool)
+            x = layer.forward(x, hidden, norm, ctx.positions, layout, ctx.kv_pool, chunk, into,
+                              ends if layer is self.layers[-1] else None)
             if layer.index in ctx.feature_request.layers:  # a draft reads its tapped layers' outputs
                 out.setdefault("features", {})[layer.index] = hidden.clone()
             if capture:
@@ -179,7 +197,7 @@ class Muse:
     @torch.inference_mode()
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         # cap tanh(m x / cap) as m times a softcap at cap / m
-        return softcap(self.lm_head(hidden), c.VOCAB_SIZE, c.LOGIT_SOFTCAP / c.LOGIT_MULTIPLIER).mul_(c.LOGIT_MULTIPLIER)
+        return softcap(self.lm_head(hidden), c.VOCAB_SIZE, c.LOGIT_SOFTCAP / c.LOGIT_MULTIPLIER, c.LOGIT_MULTIPLIER)
 
     @torch.inference_mode()
     def head_logits(self, hidden: torch.Tensor) -> torch.Tensor:

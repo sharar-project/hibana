@@ -138,6 +138,10 @@ class EngineConfig:
     # --- weights and numerics
     w3_decode: bool = False                   # HIBANA_W3_DECODE: 3-bit decode copies for calls of <= 128 rows (the 27B's layers and FP8 draft; Flash-Next's trunk <= 64; Inkling's experts at every call)
     w3_checkpoint: str | None = None          # HIBANA_W3_CHECKPOINT: the target's calibrated copies (required on Flash-Next; the 27B rounds to nearest without)
+    muse_weights: str | None = None           # HIBANA_MUSE_WEIGHTS: a directory of Muse Glimmer weights to serve instead of the pinned NVFP4 release (model/muse/mixed.py), which `release` names; the launcher turns w3 into the pinned 3-bit ones
+    muse_lm_head: str = "bf16"                # HIBANA_MUSE_LM_HEAD: how HIBANA_MUSE_WEIGHTS' BF16 lm_head is read: bf16 | w3 (a 3-bit copy scores every token, the BF16 rows its best 128 again)
+    muse_draft: str = "nvfp4"                 # HIBANA_MUSE_DRAFT: Muse Glimmer's DFlash2 projections: nvfp4 (the checkpoint's) | w3-conv (3-bit copies of its BF16 convolution projections) | w3 (of all of them)
+    muse_prefill: str = "exact"               # HIBANA_MUSE_PREFILL: Muse Glimmer's prefill: exact, or from second copies: fp8 (MXFP8 on both sides) or fp4 (that for k, v and o, NVFP4 on both sides for q, the gate and the MLPs; model/muse/prefill.py)
     w3_warning: str | None = None             # HIBANA_W3_WARNING: why the launcher serves without the profile's calibrated copies
     stable_numerics: bool = False             # HIBANA_STABLE_NUMERICS: M-invariant prefill kernels
     gdn_prefill: str = "auto"                 # HIBANA_GDN_PREFILL: auto (CuTe on SM12x), cute, triton
@@ -160,6 +164,8 @@ class EngineConfig:
     spec_step_cost: float = 0.0               # HIBANA_SPEC_STEP_COST: a drafted token's cost against a depth-1 round, for adaptive depth (engine/depth.py; 0: fixed)
     spec_adaptive_batch: int = 0              # HIBANA_SPEC_ADAPTIVE_BATCH: largest batch using AcceptanceDepth (0: AcceptanceDepth.ADAPTIVE_BATCH, 4)
     spec_policy: str = "fixed"                # HIBANA_SPEC_POLICY: fixed | budget (engine/depth.RowBudget: verified drafts from scores and measured costs)
+    spec_lookup: int = 0                      # HIBANA_SPEC_LOOKUP: tokens a round copies from the request's own text as drafts where its last ones recur (proposers/lookup.py; 0: off)
+    spec_tree: int = 0                        # HIBANA_SPEC_TREE: rows a lone request may verify as a tree of drafts under HIBANA_SPEC_POLICY=budget (engine/draft_tree.py; 0: off)
     draft_dir: str | None = None              # HIBANA_DRAFT
     hidraft: bool | None = None               # HIBANA_HIDRAFT: a sliding-window DFlash2 draft past its window reads the 64-token pages the target attends to most, packed before its last HIBANA_HIDRAFT_RECENT tokens (proposers/parallel.py; unset: where they apply, on one Spark; 1: required; 0: off)
     hidraft_budget: int = 0                   # HIBANA_HIDRAFT_BUDGET: context tokens such a draft reads, pages and recent tokens together (0: its trained window less one)
@@ -211,8 +217,14 @@ class EngineConfig:
     def __post_init__(self) -> None:
         if self.nemochonk_lm_head not in ("bf16", "fp8", "w3"):
             raise ValueError(f"HIBANA_NEMOCHONK_LM_HEAD must be bf16, fp8 or w3; got {self.nemochonk_lm_head!r}")
+        if self.muse_lm_head not in ("bf16", "w3"):
+            raise ValueError(f"HIBANA_MUSE_LM_HEAD must be bf16 or w3; got {self.muse_lm_head!r}")
+        if self.muse_draft not in ("nvfp4", "w3-conv", "w3"):
+            raise ValueError(f"HIBANA_MUSE_DRAFT must be nvfp4, w3-conv or w3; got {self.muse_draft!r}")
         if self.nemochonk_trunk not in ("bf16", "nf12", "fp8"):
             raise ValueError(f"HIBANA_NEMOCHONK_TRUNK must be bf16, nf12 or fp8; got {self.nemochonk_trunk!r}")
+        if self.muse_prefill not in ("exact", "fp8", "fp4"):
+            raise ValueError(f"HIBANA_MUSE_PREFILL must be exact, fp8 or fp4; got {self.muse_prefill!r}")
         if not math.isfinite(self.w3_read_ahead_gib) or self.w3_read_ahead_gib < 0:
             raise ValueError(f"HIBANA_W3_READ_AHEAD_GIB={self.w3_read_ahead_gib}: a finite number of GiB >= 0 (0: off)")
         if self.qsa_prefill_backend not in ("original", "auto", "optimized"):
@@ -265,6 +277,10 @@ class EngineConfig:
             tp_allreduce=_str(e, "HIBANA_TP_ALLREDUCE", "rdma"),
             w3_decode=_flag(e, "HIBANA_W3_DECODE"),
             w3_checkpoint=_str(e, "HIBANA_W3_CHECKPOINT"),
+            muse_weights=None if e.get("HIBANA_MUSE_WEIGHTS") == "release" else _str(e, "HIBANA_MUSE_WEIGHTS"),
+            muse_lm_head=_str(e, "HIBANA_MUSE_LM_HEAD", "bf16"),
+            muse_draft=_str(e, "HIBANA_MUSE_DRAFT", "nvfp4"),
+            muse_prefill=_str(e, "HIBANA_MUSE_PREFILL", "exact"),
             w3_warning=_str(e, "HIBANA_W3_WARNING"),
             stable_numerics=_flag(e, "HIBANA_STABLE_NUMERICS"),
             gdn_prefill=_str(e, "HIBANA_GDN_PREFILL", "auto"),
@@ -286,6 +302,8 @@ class EngineConfig:
             spec_step_cost=float(_str(e, "HIBANA_SPEC_STEP_COST") or 0.0),
             spec_adaptive_batch=_int(e, "HIBANA_SPEC_ADAPTIVE_BATCH", 0),
             spec_policy=_str(e, "HIBANA_SPEC_POLICY", "fixed"),
+            spec_lookup=_int(e, "HIBANA_SPEC_LOOKUP", 0),
+            spec_tree=_int(e, "HIBANA_SPEC_TREE", 0),
             draft_dir=_str(e, "HIBANA_DRAFT"),
             hidraft=None if _str(e, "HIBANA_HIDRAFT") is None else _flag(e, "HIBANA_HIDRAFT"),
             hidraft_budget=_int(e, "HIBANA_HIDRAFT_BUDGET", 0),

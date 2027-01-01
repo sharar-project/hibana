@@ -8,6 +8,7 @@ weights under BF16 activations.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -16,6 +17,8 @@ MODEL_REVISION = "10be8b0abc62ea899ac715f7d9ad29517b203604"
 MODEL_CACHE_KEY = "models--meta-models--Muse-Glimmer-1.5-30B-NVFP4"
 MODEL_ARCHITECTURE = "MuseGlimmerForConditionalGeneration"
 PREFIX = "model.language_model"
+# HIBANA_MUSE_WEIGHTS=w3 (`fast`): the same model's language layers in 3-bit, NVFP4 and FP8, trained at those formats
+W3_PIN = ("brian920128/Muse-Glimmer-1.5-30B-W3-Mixed-3.7bit-QAD", "8f16c3979440eb41900a885bdd49b0e515af2bee")
 
 # Meta's DFlash2 draft: five sliding-window layers in NVFP4 (BF16 activations), a block of 16
 DRAFT_PINS = {"dflash2": ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd3008f8df8f0c6fd573ec283e3cd85e43")}
@@ -50,8 +53,9 @@ NVFP4_GROUP_SIZE = 16
 WEIGHT_LOAD_PEAK_BYTES = 20 * 2**30
 PREFILL_CHUNK = 2048
 # Rows a weight-only product takes at once, by its input width: a prefill chunk's activations past the L2 cache slow it
-# (one GB10, 2,048 rows of [8704, 6656]: 4.6 ms whole, 2.9 in halves; the draft's [6656, 33280]: 21.9 and 11.5 in quarters)
-PRODUCT_ROWS = {6656: 1024, 33280: 512}
+# (one GB10, 2,048 rows of [8704, 6656]: 4.6 ms whole, 2.9 in halves; [6656, 19968]: 13.2 and 7.0 in quarters; the draft's
+# [6656, 33280]: 21.9 and 11.5 in quarters)
+PRODUCT_ROWS = {6656: 1024, 19968: 512, 33280: 512}
 
 EXPECTED = {
     "hidden_size": HIDDEN_SIZE, "intermediate_size": INTERMEDIATE_SIZE, "num_hidden_layers": NUM_LAYERS, "vocab_size": VOCAB_SIZE,
@@ -72,3 +76,21 @@ def check_config(target, snap: Path) -> dict:
     if cfg["architectures"] != [target.architecture] or wrong:
         raise ValueError(f"unexpected model config: arch={cfg['architectures']} mismatches={wrong}")
     return cfg
+
+
+# The sources whose arithmetic writes the K/V the SSD tier stores: the kernels, and the modules that dispatch them
+KERNEL_SOURCES = (tuple(Path(__file__).parents[2] / "kernels" / name for name in
+                        ("csrc/muse_attn.cu", "csrc/w3_gemm.cu", "csrc/fp4_gemm.cu", "muse.py", "w3.py", "fp4.py"))
+                  + tuple(Path(__file__).parent / name for name in ("model.py", "attention.py", "mixed.py", "prefill.py", "linear.py")))
+
+
+def arithmetic_identity(cfg) -> dict:
+    """What the SSD store keys a Muse server's stored prefixes by beyond the release: the mixed weights' files (by size
+    and modification time, as `snapshot_identity`), the prefill's format and the kernels' sources."""
+    identity = {"prefill": cfg.muse_prefill,
+                "kernels": hashlib.sha256(b"".join(p.read_bytes() for p in KERNEL_SOURCES)).hexdigest()[:16]}
+    if cfg.muse_weights:
+        root = Path(cfg.muse_weights)
+        stats = [(str(f.relative_to(root)), f.stat().st_size, f.stat().st_mtime_ns) for f in sorted(root.rglob("*.safetensors"))]
+        identity["mixed_weights"] = hashlib.sha256(repr(stats).encode()).hexdigest()[:16]
+    return identity
