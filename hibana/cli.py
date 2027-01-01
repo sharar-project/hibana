@@ -220,7 +220,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ssl-certfile", default=None, help="PEM TLS certificate file (enables HTTPS)")
     p.add_argument("--ssl-keyfile", default=None, help="PEM TLS private key file")
     p.add_argument("--ssl-ca-certs", default=None, help="optional PEM CA certificate bundle")
-    p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default: the target's, 262144; NemoChonk 1048576)")
+    p.add_argument("--context-length", type=int, default=None, help="largest prompt plus output per request (default 262144, up to the target's native context)")
     p.add_argument("--max-batch", type=int, default=None, help="most requests decoded together, 1-128 (default: the profile's)")
     p.add_argument("--traces", action="store_true", help="record each request's token IDs and speculative rounds (HIBANA_TRACES, else $HIBANA_RESULTS/traces)")
     p.add_argument("--draft", default=None, help="serve this DFlash2 checkpoint directory instead of the publisher's draft")

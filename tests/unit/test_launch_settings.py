@@ -543,8 +543,9 @@ def test_qwen4_serves_flashnext_profiles_with_its_nvfp4_experts(env):
         assert t.proposer == "dflash2" and t.get("HIBANA_KV_FORMAT") == "nvfp4"
 
 
-def test_nemochonk_serves_its_native_context_by_default_and_nothing_beyond(env):
-    assert resolve(env, "nemochonk").max_context == 1_048_576  # the checkpoint's native length, served by default
+def test_nemochonk_serves_its_native_length_opted_in_and_nothing_beyond(env):
+    assert resolve(env, "nemochonk").max_context == 262144  # the shared default; the native 1,048,576 is opt-in
+    assert resolve(env, "nemochonk", overrides={"HIBANA_MAX_CONTEXT": "1048576"}).max_context == 1_048_576
     assert resolve(env, "nemochonk", overrides={"HIBANA_MAX_CONTEXT": "524288"}).max_context == 524288
     with pytest.raises(ValueError, match=r"must be in \[2, 1048576\] for nemochonk"):
         resolve(env, "nemochonk", overrides={"HIBANA_MAX_CONTEXT": "1048577"})

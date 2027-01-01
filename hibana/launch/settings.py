@@ -413,10 +413,6 @@ def nemochonk_defaults(profile: str) -> dict[str, str]:
 
 
 DEFAULT_CONTEXT = 262144
-# Contexts served when HIBANA_MAX_CONTEXT says nothing: the targets whose checkpoints are natively longer serve their
-# full length, the rest 262,144. Above the default, HIBANA_MAX_CONTEXT is held to the target's own
-# MAX_POSITION_EMBEDDINGS.
-DEFAULT_CONTEXTS = {"nemochonk": 1_048_576}
 
 
 def target_name(name: str | None) -> str:
@@ -781,7 +777,7 @@ def resolve(target: str | None = None, profile: str | None = None, overrides: di
                "HIBANA_SPEC_STEP_COST (adaptive depth) and HIBANA_SPEC_POLICY=budget (adaptive verification) exclude "
                "each other: the budget decides each request's depth itself")
     native = int(getattr(model_config(name), "MAX_POSITION_EMBEDDINGS", DEFAULT_CONTEXT) or DEFAULT_CONTEXT)
-    max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXTS.get(name, DEFAULT_CONTEXT))
+    max_context = int(values.get("HIBANA_MAX_CONTEXT") or DEFAULT_CONTEXT)
     _check(2 <= max_context <= native, f"HIBANA_MAX_CONTEXT must be in [2, {native}] for {name}")
     if name in registry.ENGINES:
         found = list(registry.settings(name).problems(values, tp=tp))
