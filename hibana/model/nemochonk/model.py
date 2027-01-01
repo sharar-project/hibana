@@ -205,9 +205,39 @@ class NemoChonkDecoderBlock(nn.Module):
         self, streams: torch.Tensor, block_input: tuple, ctx: ForwardContext,
         next_block: NemoChonkDecoderBlock | None, readout: WideResidualReadout,
         final_norm: nn.Parameter, eps: float, *, capture: bool = False,
+        moe_pipe: tuple[torch.cuda.Stream, torch.cuda.Event, torch.cuda.Event] | None = None,
     ):
         t = streams.shape[0]
         (mixer_in, mixer_q), moe_res = block_input
+        use_dual = (
+            moe_pipe is not None
+            and self.ffn_connection is not None
+            and self.dense_ffn is None
+            and self.shortcut_moe is not None
+            and moe_res is not None
+            and self.shortcut_moe.routed_down_w3 is None
+            and self.shortcut_moe.routed_up_w3 is None
+        )
+        if use_dual:
+            moe_stream, ev_fork, ev_join = moe_pipe
+            main_stream = torch.cuda.current_stream(streams.device)
+            ev_fork.record(main_stream)
+            moe_stream.wait_event(ev_fork)
+            with torch.cuda.stream(moe_stream):
+                extra = self.shortcut_moe.forward_routed(moe_res[0], ctx, prequantized=moe_res[1])
+            ev_join.record(moe_stream)
+            mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
+            ffn_quant = self._ffn_can_quantize(t)
+            streams, (ffn_in, ffn_q), _ = self.attention_connection.write_and_read_norm(
+                streams, mixer_out, self.ffn_connection.read_logits, self.ffn_norm,
+                eps1=eps, quantize1=ffn_quant, store_normed1=not ffn_quant,
+                swizzle_scales=not self._linear_scales(streams), inplace_write=not capture,
+            )
+            ffn_out = self.shortcut_moe.forward_shared(ffn_in, prequantized=ffn_q)
+            main_stream.wait_event(ev_join)
+            extra.record_stream(main_stream)
+            return self._write_and_read_next(streams, self.ffn_connection, ffn_out, extra, next_block, readout, final_norm, eps, capture=capture)
+
         mixer_out = self.mixer(mixer_in, ctx, prequantized=mixer_q)
 
         if self.ffn_connection is None:
@@ -254,6 +284,9 @@ class NemoChonk(nn.Module):
             self.norm = nn.Parameter(torch.ones((self.hidden_size,), dtype=torch.bfloat16), requires_grad=False)
             self.output_weight = nn.Parameter(torch.empty((self.vocab_size, self.hidden_size), dtype=torch.bfloat16), requires_grad=False) if self.lm_head_format == "bf16" else None
             self.wide_residual_readout = WideResidualReadout(self.num_streams)
+            self._moe_stream = None
+            self._moe_fork = None
+            self._moe_join = None
             self.layers = nn.ModuleList([
                 NemoChonkDecoderBlock(i, target.layer_types[i], target.ffn_layer_types[i], target, i if i in attn_ids else None)
                 for i in range(target.num_layers)
@@ -310,11 +343,20 @@ class NemoChonk(nn.Module):
             return out
 
         block_input = self.layers[0].read_entry(streams, self.norm_eps)
+        moe_pipe = None
+        if not capture and tokens.is_cuda and 1 <= streams.shape[0] <= 64:
+            if self._moe_stream is None and not torch.cuda.is_current_stream_capturing():
+                self._moe_stream = torch.cuda.Stream(device=streams.device)
+                self._moe_fork = torch.cuda.Event()
+                self._moe_join = torch.cuda.Event()
+            if self._moe_stream is not None:
+                moe_pipe = (self._moe_stream, self._moe_fork, self._moe_join)
         normed_out = None
         for i, block in enumerate(self.layers):
             next_block = self.layers[i + 1] if i + 1 < len(self.layers) else None
             streams, block_input, normed_out = block.forward(
-                streams, block_input, ctx, next_block, self.wide_residual_readout, self.norm, self.norm_eps, capture=capture,
+                streams, block_input, ctx, next_block, self.wide_residual_readout, self.norm, self.norm_eps,
+                capture=capture, moe_pipe=moe_pipe,
             )
             if capture:
                 out["layers"].append((streams, None))
@@ -459,6 +501,8 @@ class NemoChonk(nn.Module):
                         fc1, fc2, s.num_experts, fc1_luts=fc1_luts, fc1_codebooks=fc1_cbs,
                         fc2_luts=fc2_luts, fc2_codebooks=fc2_cbs,
                     )
+                    if dev.type == "cuda":
+                        w3_moe.repack_w2_col(s.experts_w3, release_row=True)
                     expert_layers += 1
                     expert_bytes += s.experts_w3.bytes
                     # Release MXFP4 expert buffers if any were allocated
@@ -769,9 +813,12 @@ def _load_nemochonk(snap: Path | str, target: Target, device: torch.device | str
             block.mixer.pack_fused_projections(trunk=trunk)
         else:
             block.mixer.pack_fused_projections()
+        if block.dense_ffn is not None:
+            block.dense_ffn.pack_col_sparse()
         if block.shortcut_moe is not None:
             block.shortcut_moe.swizzle_scales_inplace()
             block.shortcut_moe.pack_fused_projections(trunk=trunk)
+            block.shortcut_moe.shared_experts.pack_col_sparse()
 
     if use_w3:
         model.attach_calibrated(w3_calibrated, log=kwargs.get("log", print), include_lm_head=cfg.nemochonk_lm_head == "w3")

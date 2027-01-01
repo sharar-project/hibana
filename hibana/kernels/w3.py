@@ -308,7 +308,7 @@ def _module():
     return load(name=f"hibana_w3_gemm_{revision}_{tag}", sources=[str(_SRC)], extra_cuda_cflags=["-O3", "--use_fast_math"], verbose=False)
 
 
-_WORKSPACE: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+_WORKSPACE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
 # Split-K factor per (N, K, rows): profiling/w3_bench.py on GB10. More blocks help the weight stream
 # at 16 rows; at 64 rows the partial-sum traffic and the tensor-core work per block argue for fewer splits.
 SPLITS: dict[tuple[int, int, int], int] = {  # (N, K, rows) -> splits
@@ -400,11 +400,13 @@ def wide_for(n: int, k: int, m: int) -> tuple[int, int] | None:
 
 
 def _workspace(device: torch.device, floats: int, blocks: int) -> tuple[torch.Tensor, torch.Tensor]:
-    ws, counters = _WORKSPACE.get(device, (None, None))
+    sid = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
+    key = (device, sid)
+    ws, counters = _WORKSPACE.get(key, (None, None))
     if ws is None or ws.numel() < floats or counters.numel() < blocks:
         ws = torch.empty(max(floats, 8 << 20), dtype=torch.float32, device=device)
         counters = torch.zeros(max(blocks, 4096), dtype=torch.int32, device=device)
-        _WORKSPACE[device] = (ws, counters)
+        _WORKSPACE[key] = (ws, counters)
     return ws, counters
 
 

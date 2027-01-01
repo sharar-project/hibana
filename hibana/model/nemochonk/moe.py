@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from hibana.engine.config import current
 from hibana.engine.context import ForwardContext
 from hibana.kernels import nf12, w3, w3_moe
+from hibana.kernels.wide_residual import bf16_narrow_fp32_gemm, can_bf16_narrow_fp32_gemm
 from hibana.kernels.mxfp4_moe import BUDGET_MAX_ROWS, mxfp4_moe, sigmoid_score_route, sigmoid_score_route_budget
 from hibana.kernels.mxfp4_moe import swizzle_scales_inplace as _swizzle_inplace
 from hibana.kernels.mxfp8 import (
@@ -49,10 +50,14 @@ class NemoChonkDenseFfn(nn.Module):
     def can_prequantize_input(self) -> bool:
         return self.w1 is not None and self.w1.weight_scale_swizzled is not None and (self.w1.in_features // 32) % 4 == 0
 
+    def pack_col_sparse(self) -> None:
+        if self.w2 is not None and self.w2.w3 is None:
+            self.w2.pack_col_tm()
+
     def forward(self, x: torch.Tensor | None, prequantized: tuple[torch.Tensor, torch.Tensor] | None = None) -> torch.Tensor:
         t = x.shape[0] if x is not None else prequantized[0].shape[0]
+        dev = x.device if x is not None else prequantized[0].device
         if t == 0:
-            dev = x.device if x is not None else prequantized[0].device
             dt = x.dtype if x is not None else torch.bfloat16
             return torch.empty((0, self.w2.out_features), dtype=dt, device=dev)
         if self.uses_w3(t):
@@ -60,10 +65,21 @@ class NemoChonkDenseFfn(nn.Module):
             h = w3.w3_linear(x, self.w1.w3) if self.w1.w3 is not None else self.w1(x)
             act = clamped_relu2(h, clamp_scale=self.clamp_scale)
             return w3.w3_linear(act, self.w2.w3) if self.w2.w3 is not None else self.w2(act)
+        if (
+            self.w2 is not None
+            and self.w2.weight_col_tm is None
+            and dev.type == "cuda"
+            and 1 <= t <= (8 if self.w2.in_features <= 4096 else 16)
+            and self.w2.can_colsparse_tm64()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self.pack_col_sparse()
         pq = prequantized if (prequantized is not None and self.can_prequantize_input()) else None
         if pq is not None:
+            col_cap = 8 if self.w2.in_features <= 4096 else 16
             if (
-                pq[0].is_cuda
+                not (self.w2.weight_col_tm is not None and t <= col_cap)
+                and pq[0].is_cuda
                 and pq[1].ndim == 2
                 and can_sm121_mxfp8(t, self.w1.out_features, self.w1.in_features, pq[0].device)
                 and can_sm121_mxfp8(t, self.w2.out_features, self.w2.in_features, pq[0].device)
@@ -71,7 +87,11 @@ class NemoChonkDenseFfn(nn.Module):
                 hq, hs = self.w1.forward_quantized_relu2_mxfp8(*pq, clamp_scale=self.clamp_scale)
                 return self.w2.forward_quantized(hq, hs)
             h = self.w1.forward_quantized(*pq)
-            if self.w2.weight_scale_swizzled is not None and (self.w2.in_features // 32) % 4 == 0:
+            if (
+                not (self.w2.weight_col_tm is not None and t <= col_cap)
+                and self.w2.weight_scale_swizzled is not None
+                and (self.w2.in_features // 32) % 4 == 0
+            ):
                 hq, hs = clamped_relu2_mxfp8(h, clamp_scale=self.clamp_scale, swizzled=True)
                 return self.w2.forward_quantized(hq, hs)
             return self.w2(clamped_relu2(h, clamp_scale=self.clamp_scale))
@@ -226,6 +246,8 @@ class NemoChonkShortcutMoe(nn.Module):
             return torch.empty_like(moe_in)
         if self.gate_nf12 is not None and 1 <= t <= nf12.MAX_ROWS and moe_in.is_cuda and moe_in.dtype == torch.bfloat16 and moe_in.ndim == 2:
             router_logits = nf12.nf12_linear(moe_in, self.gate_nf12, splits=self._gate_nf12_splits, out_fp32=True)
+        elif can_bf16_narrow_fp32_gemm(moe_in, self.gate_weight):
+            router_logits = bf16_narrow_fp32_gemm(moe_in, self.gate_weight)
         elif moe_in.is_cuda and self.gate_weight.is_cuda and moe_in.dtype == torch.bfloat16 and self.gate_weight.dtype == torch.bfloat16 and moe_in.ndim == 2:
             router_logits = torch.mm(moe_in, self.gate_weight.t(), out_dtype=torch.float32)
         else:

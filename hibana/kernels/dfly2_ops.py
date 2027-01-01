@@ -234,7 +234,7 @@ def w3_linear_topk(
         x_q, scale = w3.quant_groups(x)
 
     if m <= 16:
-        cfg, sp = 0, 96
+        cfg, sp = 0, 128
     elif m <= 32:
         cfg, sp = (2144, 96) if weight.bits == 2 else (0, 96)
     elif m <= 48:

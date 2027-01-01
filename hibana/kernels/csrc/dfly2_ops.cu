@@ -1089,13 +1089,14 @@ __device__ __forceinline__ void block_bitonic_sort_256_desc(uint64_t* arr, int t
   }
 }
 
-template <int MT, int BM, int kThreads>
+template <int MT, int BM, int kThreads, bool HALF_M = false>
 __device__ __forceinline__ void epilogue_filter_and_compact(
-    const float (&acc)[MT][4][4], const float* __restrict__ row_scale,
+    const float (&acc)[MT][4][HALF_M ? 2 : 4], const float* __restrict__ row_scale,
     uint32_t* __restrict__ work_buf, uint32_t* __restrict__ g_thresh,
     uint32_t* s_thresh, float* s_thresh_f, uint32_t* s_cnt, uint32_t* warp_buf,
     int cta_id, int row0, int M, int n_base, uint32_t col_begin, int R,
     bool refresh_global, int tid, int warp, int lane, int g, int t) {
+  static_assert(!HALF_M || MT == 1);
   if (refresh_global) {
     for (int m = tid; m < M; m += kThreads) {
       const uint32_t g_ord = *reinterpret_cast<const volatile uint32_t*>(g_thresh + row0 + m);
@@ -1115,7 +1116,7 @@ __device__ __forceinline__ void epilogue_filter_and_compact(
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
+    for (int half = 0; half < (HALF_M ? 1 : 2); ++half) {
       const int m = mt * 16 + g + half * 8;
       if (m < M) {
         const float thr_f = s_thresh_f[m];
@@ -1162,11 +1163,12 @@ __device__ __forceinline__ void epilogue_filter_and_compact(
   }
 }
 
-template <int MT, int C, int P>
+template <int MT, int C, int P, bool HALF_M = false>
 __device__ __forceinline__ void narrow_group(
-    float (&acc)[MT][4][4], const uint32_t* __restrict__ wd, const uint8_t* __restrict__ sb,
+    float (&acc)[MT][4][HALF_M ? 2 : 4], const uint32_t* __restrict__ wd, const uint8_t* __restrict__ sb,
     const uint8_t* __restrict__ x, const float* __restrict__ xg, int M, int K, int k0, int g, int t,
     uint32_t lut_lo, uint32_t lut_hi) {
+  static_assert(!HALF_M || MT == 1);
   uint32_t a[MT][4];
   float xa[MT], xb[MT];
   const int G = K / 32, grp = (k0 >> 5) + C;
@@ -1174,7 +1176,7 @@ __device__ __forceinline__ void narrow_group(
   for (int mt = 0; mt < MT; ++mt) {
     const int r0 = mt * 16 + g;
     const uint8_t* xr = x + static_cast<size_t>(r0) * K + k0 + C * 32 + t * 4;
-    const bool ok0 = r0 < M, ok1 = r0 + 8 < M;
+    const bool ok0 = r0 < M, ok1 = !HALF_M && (r0 + 8 < M);
     a[mt][0] = ok0 ? __ldg(reinterpret_cast<const uint32_t*>(xr)) : 0u;
     a[mt][1] = ok1 ? __ldg(reinterpret_cast<const uint32_t*>(xr + static_cast<size_t>(8) * K)) : 0u;
     a[mt][2] = ok0 ? __ldg(reinterpret_cast<const uint32_t*>(xr + 16)) : 0u;
@@ -1194,13 +1196,15 @@ __device__ __forceinline__ void narrow_group(
       mma_e4m3(d, a[mt], b0, b1);
       acc[mt][nt][0] = fmaf(d[0], s0 * xa[mt], acc[mt][nt][0]);
       acc[mt][nt][1] = fmaf(d[1], s1 * xa[mt], acc[mt][nt][1]);
-      acc[mt][nt][2] = fmaf(d[2], s0 * xb[mt], acc[mt][nt][2]);
-      acc[mt][nt][3] = fmaf(d[3], s1 * xb[mt], acc[mt][nt][3]);
+      if constexpr (!HALF_M) {
+        acc[mt][nt][2] = fmaf(d[2], s0 * xb[mt], acc[mt][nt][2]);
+        acc[mt][nt][3] = fmaf(d[3], s1 * xb[mt], acc[mt][nt][3]);
+      }
     }
   }
 }
 
-template <int MT, int P>
+template <int MT, int P, bool HALF_M = false>
 __global__ void __launch_bounds__(kWarps * 32) w3_topk_narrow_kernel(
     uint64_t* __restrict__ partial, uint32_t* __restrict__ work_buf, uint32_t* __restrict__ g_thresh,
     const uint8_t* __restrict__ x, const float* __restrict__ x_scale,
@@ -1232,7 +1236,7 @@ __global__ void __launch_bounds__(kWarps * 32) w3_topk_narrow_kernel(
     const int nb = cb * kWarps + warp;
     const uint4* wp = planes + static_cast<size_t>(nb) * KC * kWords + lane;
     const uint4* sp = scales + static_cast<size_t>(nb) * KC * kScaleWords + 2 * t;
-    float acc[MT][4][4] = {};
+    float acc[MT][4][HALF_M ? 2 : 4] = {};
     uint4 w[2][P], s[2][2];
     auto load = [&](int c, uint4 (&wd)[P], uint4 (&sd)[2]) {
       const uint4* p = wp + static_cast<size_t>(c) * kWords;
@@ -1258,14 +1262,14 @@ __global__ void __launch_bounds__(kWarps * 32) w3_topk_narrow_kernel(
           const auto* wd = reinterpret_cast<const uint32_t*>(wl);
           const auto* sb = reinterpret_cast<const uint8_t*>(sl);
           const int k0 = cc * kChunk;
-          narrow_group<MT, 0, P>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
-          narrow_group<MT, 1, P>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
-          narrow_group<MT, 2, P>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
-          narrow_group<MT, 3, P>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
+          narrow_group<MT, 0, P, HALF_M>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
+          narrow_group<MT, 1, P, HALF_M>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
+          narrow_group<MT, 2, P, HALF_M>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
+          narrow_group<MT, 3, P, HALF_M>(acc, wd, sb, x, x_scale, M, K, k0, g, t, lut_lo, lut_hi);
         }
       }
     }
-    epilogue_filter_and_compact<MT, BM, kThreads>(
+    epilogue_filter_and_compact<MT, BM, kThreads, HALF_M>(
         acc, row_scale, work_buf, g_thresh, s_thresh, s_thresh_f, s_cnt, warp_buf,
         split, 0, M, nb * 32, col_begin, R, cb > cb_begin, tid, warp, lane, g, t);
   }
@@ -1937,8 +1941,9 @@ std::vector<torch::Tensor> w3_gemm_topk(
     TORCH_CHECK(M <= 32, "narrow w3_gemm_topk supports M <= 32");
     const int MT = (M + 15) / 16, BM = MT * 16;
     TORCH_CHECK(work_buf.numel() >= static_cast<int64_t>(sp) * BM * 256 && partial.numel() >= static_cast<int64_t>(M) * sp * R);
-    auto run = [&](auto MTAG, auto PTAG) {
-      C10_CUDA_CHECK(launch_dependent(w3_topk::w3_topk_narrow_kernel<decltype(MTAG)::value, decltype(PTAG)::value>,
+    auto run = [&](auto MTAG, auto PTAG, auto HTAG) {
+      C10_CUDA_CHECK(launch_dependent(
+          w3_topk::w3_topk_narrow_kernel<decltype(MTAG)::value, decltype(PTAG)::value, decltype(HTAG)::value>,
           dim3(sp), dim3(kWarps * 32), 0, stream,
           reinterpret_cast<uint64_t*>(partial.data_ptr()), reinterpret_cast<uint32_t*>(work_buf.data_ptr()),
           reinterpret_cast<uint32_t*>(g_thresh.data_ptr()), static_cast<const uint8_t*>(x.data_ptr()),
@@ -1946,10 +1951,12 @@ std::vector<torch::Tensor> w3_gemm_topk(
           static_cast<const uint4*>(scales.data_ptr()), static_cast<const float*>(row_scale.data_ptr()),
           lut_lo, lut_hi, M, N, K, R, sp));
     };
-    if (MT == 1 && P == 3) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{});
-    else if (MT == 2 && P == 3) run(std::integral_constant<int, 2>{}, std::integral_constant<int, 3>{});
-    else if (MT == 1 && P == 2) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
-    else run(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+    if (M <= 8 && P == 3) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, std::true_type{});
+    else if (M <= 8 && P == 2) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, std::true_type{});
+    else if (MT == 1 && P == 3) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{}, std::false_type{});
+    else if (MT == 2 && P == 3) run(std::integral_constant<int, 2>{}, std::integral_constant<int, 3>{}, std::false_type{});
+    else if (MT == 1 && P == 2) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{}, std::false_type{});
+    else run(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, std::false_type{});
   } else {
     bool launched = false;
     auto try_wide = [&](auto MT, auto ST, auto PTAG) {

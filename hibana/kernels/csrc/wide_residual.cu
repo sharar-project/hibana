@@ -175,6 +175,29 @@ __device__ __forceinline__ void wr_accum_col(
   }
 }
 
+template <bool kWrite, bool kRead2>
+__device__ __forceinline__ void wr_accum_col3(
+    const __nv_bfloat16* src_row, __nv_bfloat16* dst_row, int D,
+    const float (&w)[3], const float (&ret)[3], const float (&f1)[3], const float (&f2)[3],
+    const float (&upd)[8], float (&mix1)[8], float (&mix2)[8]) {
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    uint4 xv = __ldcs(reinterpret_cast<const uint4*>(src_row + s * D));
+    __nv_bfloat16* xb = reinterpret_cast<__nv_bfloat16*>(&xv);
+    if constexpr (kWrite) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) xb[i] = f32_to_bf16(fmaf(upd[i], w[s], bf16_to_f32(xb[i]) * ret[s]));
+      *reinterpret_cast<uint4*>(dst_row + s * D) = xv;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) mix1[i] = fmaf(f1[s], bf16_to_f32(xb[i]), mix1[i]);
+    if constexpr (kRead2) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) mix2[i] = fmaf(f2[s], bf16_to_f32(xb[i]), mix2[i]);
+    }
+  }
+}
+
 __device__ __forceinline__ float wr_sum_sq(const float (&mix)[8]) {
   float ss = 0.0f;
 #pragma unroll
@@ -190,6 +213,18 @@ constexpr int kFastThreads = 384;
 
 template <bool kWrite, bool kExtra, bool kRead2>
 __global__ void __launch_bounds__(kFastThreads) wide_residual_fast_3072_kernel(const Params p) {
+  float w[3], ret[3], f1[3], f2[3];
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    if constexpr (kWrite) {
+      w[s] = 2.0f / (1.0f + __expf(-load_logit(p.write_logit, s, p.wl_f32)));
+      ret[s] = fmaf(1.0f / (1.0f + __expf(load_logit(p.retention_logit, s, p.rl_f32))), -p.max_forget, 1.0f);
+    }
+    f1[s] = bf16_round_f32(1.0f / (1.0f + __expf(-load_logit(p.r1.logit, s, p.r1.logit_f32))));
+    if constexpr (kRead2) {
+      f2[s] = bf16_round_f32(1.0f / (1.0f + __expf(-load_logit(p.r2.logit, s, p.r2.logit_f32))));
+    }
+  }
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
   const int64_t row = blockIdx.x;
   const int col = threadIdx.x * 8;
@@ -220,7 +255,7 @@ __global__ void __launch_bounds__(kFastThreads) wide_residual_fast_3072_kernel(c
   float mix1[8] = {}, mix2[8] = {};
   const __nv_bfloat16* src_row = p.streams + row * p.stride_streams + col;
   __nv_bfloat16* dst_row = kWrite ? (p.new_streams + row * (3 * D) + col) : nullptr;
-  wr_accum_col<kWrite, kRead2>(p, src_row, dst_row, col, D, 3, upd, mix1, mix2);
+  wr_accum_col3<kWrite, kRead2>(src_row, dst_row, D, w, ret, f1, f2, upd, mix1, mix2);
 
   const float rstd1 = rsqrtf(block_sum<kFastThreads>(wr_sum_sq(mix1)) * (1.0f / D) + p.r1.eps);
   rms_norm_quant_vec8(mix1, p.r1, row, col, D, p.swizzle_scales, rstd1);
@@ -546,9 +581,99 @@ torch::Tensor rms_norm_cuda(torch::Tensor x, torch::Tensor weight, double eps) {
   return out;
 }
 
+template <int M_MAX>
+__global__ void __launch_bounds__(128) bf16_narrow_fp32_gemm_kernel(
+    const __nv_bfloat16* __restrict__ X, int64_t stride_x,
+    const __nv_bfloat16* __restrict__ W, int64_t stride_w,
+    float* __restrict__ Y, int64_t stride_y,
+    int M, int N, int K) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.x * 4 + warp;
+
+  float acc[M_MAX];
+#pragma unroll
+  for (int m = 0; m < M_MAX; ++m) acc[m] = 0.0f;
+
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  if (row < N) {
+    const __nv_bfloat16* wr = W + static_cast<int64_t>(row) * stride_w;
+    for (int k = lane * 8; k < K; k += 256) {
+      const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(wr + k));
+      const __nv_bfloat162* wh = reinterpret_cast<const __nv_bfloat162*>(&wv);
+      float2 wf[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) wf[i] = __bfloat1622float2(wh[i]);
+#pragma unroll
+      for (int m = 0; m < M_MAX; ++m) {
+        if (m < M) {
+          const uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * stride_x + k));
+          const __nv_bfloat162* xh = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const float2 xf = __bfloat1622float2(xh[i]);
+            acc[m] = fmaf(xf.x, wf[i].x, acc[m]);
+            acc[m] = fmaf(xf.y, wf[i].y, acc[m]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M_MAX; ++m) {
+      if (m < M) {
+        const float v = warp_sum(acc[m]);
+        if (lane == 0) Y[static_cast<int64_t>(m) * stride_y + row] = v;
+      }
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+}
+
+torch::Tensor bf16_narrow_fp32_gemm(torch::Tensor x, torch::Tensor w) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  TORCH_CHECK(x.is_cuda() && w.is_cuda() && x.dtype() == torch::kBFloat16 && w.dtype() == torch::kBFloat16,
+              "bf16_narrow_fp32_gemm: x and w must be CUDA BF16 tensors");
+  TORCH_CHECK(x.dim() == 2 && w.dim() == 2 && x.stride(1) == 1 && w.stride(1) == 1,
+              "bf16_narrow_fp32_gemm: x and w must be 2D with contiguous last dim");
+  const int M = static_cast<int>(x.size(0));
+  const int K = static_cast<int>(x.size(1));
+  const int N = static_cast<int>(w.size(0));
+  TORCH_CHECK(w.size(1) == K && K % 8 == 0 && M >= 1 && M <= 16,
+              "bf16_narrow_fp32_gemm: incompatible shape");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(x.data_ptr()) & 15) == 0 && (x.stride(0) & 7) == 0 &&
+              (reinterpret_cast<uintptr_t>(w.data_ptr()) & 15) == 0 && (w.stride(0) & 7) == 0,
+              "bf16_narrow_fp32_gemm: 16-byte alignment required");
+
+  auto y = torch::empty({M, N}, x.options().dtype(torch::kFloat32));
+  cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+  const unsigned grid_x = static_cast<unsigned>((N + 3) / 4);
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(grid_x);
+  cfg.blockDim = dim3(128);
+  cfg.stream = stream;
+  cudaLaunchAttribute attr[1];
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = attr;
+  cfg.numAttrs = 1;
+  const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
+  const auto* w_ptr = reinterpret_cast<const __nv_bfloat16*>(w.data_ptr());
+  auto* y_ptr = y.data_ptr<float>();
+  const int64_t sx = x.stride(0), sw = w.stride(0), sy = y.stride(0);
+  if (M <= 8) {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, bf16_narrow_fp32_gemm_kernel<8>, x_ptr, sx, w_ptr, sw, y_ptr, sy, M, N, K));
+  } else {
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, bf16_narrow_fp32_gemm_kernel<16>, x_ptr, sx, w_ptr, sw, y_ptr, sy, M, N, K));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return y;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("wide_residual_fused", &wide_residual_fused,
         "Fused 3-stream wide residual write + dual read + RMSNorm (+ MXFP8 quant) on SM120/121");
   m.def("rms_norm", &rms_norm_cuda,
         "Vectorized BF16 RMSNorm (FP32 reduction) for D % 8 == 0 on SM120/121");
+  m.def("bf16_narrow_fp32_gemm", &bf16_narrow_fp32_gemm,
+        "Vectorized PDL BF16->FP32 narrow-M GEMV/GEMM (M <= 16)");
 }
