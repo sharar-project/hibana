@@ -17,6 +17,7 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace {
@@ -26,6 +27,12 @@ constexpr int kBlockRows = kWarps * 32;  // 128
 constexpr int kChunk = 128;
 constexpr int kScaleWords = 8;
 
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ void pdl_launch_dependents() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -33,7 +40,7 @@ __device__ __forceinline__ void pdl_launch_dependents() {
 }
 
 template <typename... Params, typename... Args>
-cudaError_t launch_pdl(void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
+cudaError_t launch_kernel(void (*kernel)(Params...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream, Args... args) {
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;
@@ -96,8 +103,9 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t e) {
 }
 
 __device__ __forceinline__ size_t swizzle_sf_offset(int64_t row, int grp, int n_groups) {
+  const size_t n_groups_pad = static_cast<size_t>((n_groups + 3) & ~3);
   return static_cast<size_t>((grp & 3) + (grp >> 2) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4) +
-         static_cast<size_t>(row >> 7) * (128 * static_cast<size_t>(n_groups));
+         static_cast<size_t>(row >> 7) * (128 * n_groups_pad);
 }
 
 template <bool kClamp>
@@ -279,17 +287,20 @@ __global__ void __launch_bounds__(256) indexed_step1_kernel(
   if constexpr (kMxfp8) {
     const uint8_t* w_row = static_cast<const uint8_t*>(weight) + gid * w_s0;
     const uint8_t* s_row = w_scale + gid * ws_s0;
-    for (int g0 = 0; g0 < (D >> 5); g0 += 4) {
+    const int n_groups = D >> 5;
+    for (int g0 = 0; g0 < n_groups; g0 += 4) {
       const int g_idx = g0 + (lane >> 3);
-      const int col = g_idx * 32 + (lane & 7) * 4;
-      const uint32_t w4 = *reinterpret_cast<const uint32_t*>(w_row + col);
-      const float sc = e8m0_to_f32(s_row[g_idx]);
-      const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 & 0xFFFFu), __NV_E4M3);
-      const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 >> 16), __NV_E4M3);
-      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
-      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-      const float4 xv = *reinterpret_cast<const float4*>(x_smem + col);
-      acc = fmaf(f0.x * sc, xv.x, fmaf(f0.y * sc, xv.y, fmaf(f1.x * sc, xv.z, fmaf(f1.y * sc, xv.w, acc))));
+      if (g_idx < n_groups) {
+        const int col = g_idx * 32 + (lane & 7) * 4;
+        const uint32_t w4 = *reinterpret_cast<const uint32_t*>(w_row + col);
+        const float sc = e8m0_to_f32(s_row[g_idx]);
+        const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 & 0xFFFFu), __NV_E4M3);
+        const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(w4 >> 16), __NV_E4M3);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+        const float4 xv = *reinterpret_cast<const float4*>(x_smem + col);
+        acc = fmaf(f0.x * sc, xv.x, fmaf(f0.y * sc, xv.y, fmaf(f1.x * sc, xv.z, fmaf(f1.y * sc, xv.w, acc))));
+      }
     }
   } else {
     const __nv_bfloat16* w_row = static_cast<const __nv_bfloat16*>(weight) + gid * w_s0;
@@ -317,8 +328,8 @@ __global__ void __launch_bounds__(128) indexed_batched_tc_kernel(
     float* __restrict__ out, int64_t o_ss, int64_t o_sg, int64_t o_sm,
     int M, int N, int D, int splits) {
   constexpr int BM = 16, BN = 16, BK = 64, A_STRIDE = BK + 8, B_STRIDE = kMxfp8 ? BK : (BK + 8);
-  __shared__ __nv_bfloat16 smem_a[2][BM * A_STRIDE];
-  __shared__ uint8_t smem_b_raw[2][BN * B_STRIDE * (kMxfp8 ? 1 : 2)];
+  __shared__ __align__(16) __nv_bfloat16 smem_a[2][BM * A_STRIDE];
+  __shared__ __align__(16) uint8_t smem_b_raw[2][BN * B_STRIDE * (kMxfp8 ? 1 : 2)];
   __shared__ uint8_t smem_ws[2][BN * 2];
   __shared__ int64_t smem_gid[BN];
   __shared__ float smem_red[2][BM * 8];
@@ -447,6 +458,7 @@ __global__ void __launch_bounds__(THREADS) residual_add_rmsnorm_kernel(
     if constexpr (kQuant && kSwizzle)
       for (int col = tid * 8; col < D; col += THREADS * 8)
         if ((tid & 3) == 0) out_s[swizzle_sf_offset(row, col >> 5, n_groups)] = 0;
+    if constexpr (kQuant) pdl_launch_dependents();
     return;
   }
 
@@ -485,6 +497,7 @@ __global__ void __launch_bounds__(THREADS) residual_add_rmsnorm_kernel(
         reinterpret_cast<const __nv_bfloat16*>(&rv), reinterpret_cast<const __nv_bfloat16*>(&wv),
         rstd, out_bf16, ob_s0, out_q, out_s, row, col, D, n_groups, tid);
   }
+  if constexpr (kQuant) pdl_launch_dependents();
 }
 
 template <int THREADS, bool kHasAdd>
@@ -560,6 +573,7 @@ __global__ void __launch_bounds__(THREADS) embed_rmsnorm_kernel(
     if constexpr (kQuant && kSwizzle)
       for (int col = tid * 8; col < D; col += THREADS * 8)
         if ((tid & 3) == 0) out_s[swizzle_sf_offset(row, col >> 5, n_groups)] = 0;
+    if constexpr (kQuant) pdl_launch_dependents();
     return;
   }
   const int64_t raw_tok = ids[row];
@@ -583,6 +597,7 @@ __global__ void __launch_bounds__(THREADS) embed_rmsnorm_kernel(
         reinterpret_cast<const __nv_bfloat16*>(&sv), reinterpret_cast<const __nv_bfloat16*>(&wv),
         rstd, out_bf16, ob_s0, out_q, out_s, row, col, D, n_groups, tid);
   }
+  if constexpr (kQuant) pdl_launch_dependents();
 }
 
 template <int THREADS, bool kQuant, bool kSwizzle>
@@ -604,6 +619,7 @@ __global__ void __launch_bounds__(THREADS) prep_fusion_in_kernel(
     if constexpr (kQuant && kSwizzle)
       for (int col = tid * 8; col < D; col += THREADS * 8)
         if ((tid & 3) == 0) out_s[swizzle_sf_offset(row, (col_off + col) >> 5, n_groups)] = 0;
+    if constexpr (kQuant) pdl_launch_dependents();
     return;
   }
   const int64_t raw_at = (half == 0) ? anchor_tokens[row] : int64_t(0);
@@ -630,6 +646,7 @@ __global__ void __launch_bounds__(THREADS) prep_fusion_in_kernel(
         reinterpret_cast<const __nv_bfloat16*>(&sv), reinterpret_cast<const __nv_bfloat16*>(&wv),
         rstd, out_bf16, ob_s0, out_q, out_s, row, col_off + col, D2, n_groups, tid);
   }
+  if constexpr (kQuant) pdl_launch_dependents();
 }
 
 template <int THREADS>
@@ -680,6 +697,7 @@ __global__ void __launch_bounds__(THREADS) final_norm_and_hc_quant_kernel(
     if constexpr (kQuant && kSwizzle)
       for (int col = tid * 8; col < D; col += THREADS * 8)
         if ((tid & 3) == 0) out_s[swizzle_sf_offset(row, col >> 5, n_groups)] = 0;
+    if constexpr (kQuant) pdl_launch_dependents();
     return;
   }
   const int64_t src_row = (row / num_steps) * Q + (slot_offset + (row % num_steps));
@@ -740,6 +758,7 @@ __global__ void __launch_bounds__(THREADS) final_norm_and_hc_quant_kernel(
         reinterpret_cast<const __nv_bfloat16*>(&hv), reinterpret_cast<const __nv_bfloat16*>(&hwv),
         rstd2, out_hc_bf16, D, out_q, out_s, row, col, D, n_groups, tid);
   }
+  if constexpr (kQuant) pdl_launch_dependents();
 }
 
 template <int THREADS, bool kWriteC0>
@@ -792,6 +811,7 @@ __global__ void __launch_bounds__(256) silu_and_mul_quant_kernel(
   if (row >= M) {
     if constexpr (!kW3 && kSwizzle)
       if ((threadIdx.x & 3) == 0) static_cast<uint8_t*>(out_s)[swizzle_sf_offset(row, col >> 5, n_groups)] = 0;
+    pdl_launch_dependents();
     return;
   }
   const __nv_bfloat16* base = gate_up + row * gu_s0;
@@ -809,19 +829,19 @@ __global__ void __launch_bounds__(256) silu_and_mul_quant_kernel(
   }
   if constexpr (kW3) {
     store_w3_vec8(vals, lmax, out_q, static_cast<float*>(out_s), row, col, inter, n_groups, threadIdx.x);
-    pdl_launch_dependents();
   } else {
     store_mxfp8_vec8<kSwizzle>(vals, lmax, out_q, static_cast<uint8_t*>(out_s), row, col, inter, n_groups, threadIdx.x);
   }
+  pdl_launch_dependents();
 }
 
-template <int THREADS, bool kQuant, bool kSwizzle, bool kStep0Single>
+template <int THREADS, bool kQuant, bool kSwizzle>
 __global__ void __launch_bounds__(THREADS) hc_add_silu_mul_kernel(
     const __nv_bfloat16* __restrict__ e_proj, int64_t e_s0,
     const __nv_bfloat16* __restrict__ h_proj, int64_t h_sb, int64_t h_ss,
     __nv_bfloat16* __restrict__ out_bf16, int64_t ob_s0,
     uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_s,
-    int64_t M_total, int R_per_b, int K_group, int inter) {
+    int64_t M_total, int R_per_b, int K_group, int inter, bool step0_single) {
   const int64_t row = static_cast<int64_t>(blockIdx.y);
   const int col = (static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x)) * 8;
   if (col >= inter) return;
@@ -829,10 +849,11 @@ __global__ void __launch_bounds__(THREADS) hc_add_silu_mul_kernel(
   if (row >= M_total) {
     if constexpr (kQuant && kSwizzle)
       if ((threadIdx.x & 3) == 0) out_s[swizzle_sf_offset(row, col >> 5, n_groups)] = 0;
+    if constexpr (kQuant) pdl_launch_dependents();
     return;
   }
   const int b = static_cast<int>(row / R_per_b), r = static_cast<int>(row % R_per_b);
-  const int s_idx = kStep0Single ? ((r == 0) ? 0 : (1 + (r - 1) / K_group)) : (r / K_group);
+  const int s_idx = step0_single ? ((r == 0) ? 0 : (1 + (r - 1) / K_group)) : (r / K_group);
   const __nv_bfloat16* ep = e_proj + row * e_s0;
   const __nv_bfloat16* hp = h_proj + static_cast<int64_t>(b) * h_sb + static_cast<int64_t>(s_idx) * h_ss;
   const uint4 eg = *reinterpret_cast<const uint4*>(ep + col), eu = *reinterpret_cast<const uint4*>(ep + inter + col);
@@ -851,6 +872,7 @@ __global__ void __launch_bounds__(THREADS) hc_add_silu_mul_kernel(
       lmax = fmaxf(lmax, fabsf(sb));
     }
     store_mxfp8_vec8<kSwizzle>(vals, lmax, out_q, out_s, row, col, inter, n_groups, threadIdx.x);
+    pdl_launch_dependents();
   } else {
     uint4 outv;
     auto* ob = reinterpret_cast<__nv_bfloat16*>(&outv);
@@ -864,16 +886,16 @@ __global__ void __launch_bounds__(THREADS) hc_add_silu_mul_kernel(
   }
 }
 
-template <int THREADS, bool kStep0Single>
+template <int THREADS>
 __global__ void __launch_bounds__(THREADS) hc_add_residual_kernel(
     __nv_bfloat16* __restrict__ delta, int64_t d_s0,
     const __nv_bfloat16* __restrict__ h_base, int64_t h_sb, int64_t h_ss,
-    int64_t M_total, int R_per_b, int K_group, int D) {
+    int64_t M_total, int R_per_b, int K_group, int D, bool step0_single) {
   const int64_t row = static_cast<int64_t>(blockIdx.y);
   const int col = (static_cast<int>(blockIdx.x) * THREADS + static_cast<int>(threadIdx.x)) * 8;
   if (row >= M_total || col >= D) return;
   const int b = static_cast<int>(row / R_per_b), r = static_cast<int>(row % R_per_b);
-  const int s_idx = kStep0Single ? ((r == 0) ? 0 : (1 + (r - 1) / K_group)) : (r / K_group);
+  const int s_idx = step0_single ? ((r == 0) ? 0 : (1 + (r - 1) / K_group)) : (r / K_group);
   const uint4 dv = *reinterpret_cast<const uint4*>(delta + row * d_s0 + col);
   const uint4 hv = __ldg(reinterpret_cast<const uint4*>(h_base + static_cast<int64_t>(b) * h_sb + static_cast<int64_t>(s_idx) * h_ss + col));
   const auto* db = reinterpret_cast<const __nv_bfloat16*>(&dv), *hb = reinterpret_cast<const __nv_bfloat16*>(&hv);
@@ -964,6 +986,7 @@ __global__ void __launch_bounds__(64) kxk_chain_walk_kernel(
   const float* l1_row = l1 + static_cast<int64_t>(b) * K;
   for (int k = tid; k < K; k += 64) { const float v = l1_row[k]; if (v > best_v || (v == best_v && k < best_i)) { best_v = v; best_i = k; } }
   int cur = block64_argmax(best_v, best_i, s_v, s_i);
+  if (cur >= K) cur = 0;
   const int64_t* cand_b = cand_next + static_cast<int64_t>(b) * n_m1 * K;
   if (tid == 0) out_toks[static_cast<int64_t>(b) * N + 1] = cand_b[cur];
 
@@ -973,6 +996,7 @@ __global__ void __launch_bounds__(64) kxk_chain_walk_kernel(
     float sv = -INFINITY; int si = 0x7fffffff;
     for (int k = tid; k < K; k += 64) { const float v = lr_row[k]; if (v > sv || (v == sv && k < si)) { sv = v; si = k; } }
     cur = block64_argmax(sv, si, s_v, s_i);
+    if (cur >= K) cur = 0;
     if (tid == 0) out_toks[static_cast<int64_t>(b) * N + s + 2] = cand_b[static_cast<int64_t>(s + 1) * K + cur];
   }
 }
@@ -996,7 +1020,9 @@ __device__ __forceinline__ float ord16_to_f32(uint16_t ord) {
 
 __device__ __forceinline__ float safe_thresh_f32(uint32_t ord16) {
   if (ord16 <= 0x0080u) return -__int_as_float(0x7F800000);
-  if (ord16 >= 0xFF80u) return __int_as_float(0x7F800000);
+  if (ord16 == 0x8000u) return ord16_to_f32(0x7FFEu);
+  if (ord16 == 0xFF80u) return ord16_to_f32(0xFF7Fu);
+  if (ord16 > 0xFF80u) return __int_as_float(0x7F800000);
   return ord16_to_f32(static_cast<uint16_t>(ord16 - 1u));
 }
 
@@ -1195,7 +1221,7 @@ __global__ void __launch_bounds__(kWarps * 32) w3_topk_narrow_kernel(
   uint32_t* warp_buf = s_sort + warp * 256;
 
   if (cb_begin >= cb_end) {
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    pdl_wait();
     for (int m = warp; m < M; m += kWarps)
       for (int i = lane; i < R; i += 32) partial[(static_cast<size_t>(m) * splits + split) * R + i] = 0ull;
     pdl_launch_dependents();
@@ -1217,7 +1243,7 @@ __global__ void __launch_bounds__(kWarps * 32) w3_topk_narrow_kernel(
     };
     load(0, w[0], s[0]);
     if (1 < KC) load(1, w[1], s[1]);
-    if (cb == cb_begin) asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (cb == cb_begin) pdl_wait();
 
     for (int c = 0; c < KC; c += 2) {
 #pragma unroll
@@ -1293,7 +1319,7 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) w3_topk_wide_kernel(
   uint32_t* warp_buf = reinterpret_cast<uint32_t*>(smem) + warp * 256;
 
   if (cb_begin >= cb_end) {
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    pdl_wait();
     for (int m = warp; m < M; m += kWarps)
       for (int i = lane; i < R; i += 32) partial[(static_cast<size_t>(row0 + m) * splits + split) * R + i] = 0ull;
     pdl_launch_dependents();
@@ -1331,7 +1357,7 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) w3_topk_wide_kernel(
     if (cb == cb_begin) {
 #pragma unroll
       for (int s = 0; s < STAGES - 1; ++s) if (s < KC) load_w(s, s);
-      asm volatile("griddepcontrol.wait;" ::: "memory");
+      pdl_wait();
 #pragma unroll
       for (int s = 0; s < STAGES - 1; ++s) { if (s < KC) load_a(s, s); cp_commit(); }
     } else {
@@ -1397,14 +1423,15 @@ __global__ void __launch_bounds__(WM * WN * 32, 1) w3_topk_wide_kernel(
 }
 
 __global__ void __launch_bounds__(256) w3_topk_merge_kernel(
-    const uint64_t* __restrict__ partial, int total, int R, uint32_t* __restrict__ g_thresh,
+    const uint64_t* __restrict__ partial, int splits, int R, uint32_t* __restrict__ g_thresh,
     const int64_t* __restrict__ row_map, int64_t* __restrict__ out_ids, float* __restrict__ out_vals) {
   __shared__ uint64_t smem_buf[256];
   __shared__ uint32_t s_cnt;
   __shared__ uint64_t s_thresh;
-  const int row = blockIdx.x, tid = threadIdx.x;
-  if (tid == 0) g_thresh[row] = 0u;
+  const int row = blockIdx.x, tid = threadIdx.x, total = splits * R;
   const uint64_t* p_row = partial + static_cast<int64_t>(row) * total;
+  pdl_wait();
+  if (tid == 0) g_thresh[row] = 0u;
 
   auto compact_256 = [&]() {
     if (tid >= static_cast<int>(min(s_cnt, 256u))) smem_buf[tid] = 0ull;
@@ -1420,7 +1447,12 @@ __global__ void __launch_bounds__(256) w3_topk_merge_kernel(
     block_bitonic_sort_256_desc(smem_buf, tid);
   } else {
     uint64_t seed_max = 0ull;
-    for (int idx = tid; idx < min(total, 2048); idx += 256) { const uint64_t v = p_row[idx]; if (v > seed_max) seed_max = v; }
+    const int k_sample = min(R, max(1, 2048 / splits));
+    const int n_sample = splits * k_sample;
+    for (int s = tid; s < n_sample; s += 256) {
+      const uint64_t v = p_row[(s % splits) * R + (s / splits)];
+      if (v > seed_max) seed_max = v;
+    }
     smem_buf[tid] = seed_max;
     __syncthreads();
     block_bitonic_sort_256_desc(smem_buf, tid);
@@ -1459,11 +1491,17 @@ void launch_wide(torch::Tensor partial, torch::Tensor work_buf, torch::Tensor g_
   constexpr int BM = WM * MT * 16, smem = wide_topk_smem_bytes<MT, WM, WN, STAGES, P>();
   static_assert(smem <= 101376);
   auto kernel = w3_topk_wide_kernel<MT, WM, WN, STAGES, P>;
-  static const bool sized = [&] {
+  static std::atomic<uint64_t> sized_mask{0};
+  const int dev = x.get_device();
+  if (dev >= 0 && dev < 64) {
+    const uint64_t bit = uint64_t{1} << dev;
+    if ((sized_mask.load(std::memory_order_relaxed) & bit) == 0) {
+      C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+      sized_mask.fetch_or(bit, std::memory_order_relaxed);
+    }
+  } else {
     C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    return true;
-  }();
-  (void)sized;
+  }
   const dim3 grid(splits * ((M + BM - 1) / BM));
   C10_CUDA_CHECK(launch_dependent(kernel, grid, dim3(WM * WN * 32), smem, stream,
       reinterpret_cast<uint64_t*>(partial.data_ptr()), reinterpret_cast<uint32_t*>(work_buf.data_ptr()),
@@ -1532,8 +1570,10 @@ void dispatch_qsw(bool quant, bool swizzle, Fn&& fn) {
 torch::Tensor indexed_kxk_step1(torch::Tensor x, torch::Tensor cand, torch::Tensor weight,
                                 c10::optional<torch::Tensor> w_scale) {
   const c10::cuda::CUDAGuard guard(x.device());
-  TORCH_CHECK(x.is_cuda() && cand.is_cuda() && weight.is_cuda() && x.dtype() == torch::kBFloat16 && cand.dtype() == torch::kInt64);
+  TORCH_CHECK(x.is_cuda() && cand.is_cuda() && weight.is_cuda() && x.dim() == 2 && cand.dim() == 2 && weight.dim() == 2);
+  TORCH_CHECK(x.dtype() == torch::kBFloat16 && cand.dtype() == torch::kInt64);
   const int64_t B = x.size(0), D = x.size(1), K_cand = cand.size(1);
+  TORCH_CHECK(D > 0 && D % 64 == 0 && cand.size(0) == B && weight.size(1) == D);
   auto out = torch::empty({B, K_cand}, x.options().dtype(torch::kFloat32));
   if (B == 0 || K_cand == 0) return out;
   const bool mx = is_mxfp8_weight(weight, w_scale, D);
@@ -1545,7 +1585,7 @@ torch::Tensor indexed_kxk_step1(torch::Tensor x, torch::Tensor cand, torch::Tens
   auto run = [&](auto tag) {
     auto k = indexed_step1_kernel<decltype(tag)::value>;
     if (smem > 49152) C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
-    C10_CUDA_CHECK(launch_pdl(k, grid, dim3(256), smem, stream,
+    C10_CUDA_CHECK(launch_kernel(k, grid, dim3(256), smem, stream,
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), x.stride(0), cand.data_ptr<int64_t>(), cand.stride(0),
         weight.data_ptr(), weight.stride(0), ws_ptr, ws_s0, out.data_ptr<float>(), out.stride(0),
         static_cast<int>(K_cand), static_cast<int>(D)));
@@ -1560,7 +1600,7 @@ torch::Tensor indexed_kxk_batched(torch::Tensor x, torch::Tensor cand, torch::Te
   TORCH_CHECK(x.is_cuda() && cand.is_cuda() && weight.is_cuda() && x.dim() == 3 && cand.dim() == 2 && weight.dim() == 2);
   TORCH_CHECK(x.dtype() == torch::kBFloat16 && cand.dtype() == torch::kInt64);
   const int64_t G = x.size(0), M = x.size(1), D = x.size(2), N = cand.size(1);
-  TORCH_CHECK(D % 64 == 0 && cand.size(0) == G && weight.size(1) == D);
+  TORCH_CHECK(D > 0 && D % 64 == 0 && cand.size(0) == G && weight.size(1) == D);
   auto out = torch::empty({G, M, N}, x.options().dtype(torch::kFloat32));
   if (G == 0 || M == 0 || N == 0) return out;
   const bool mx = is_mxfp8_weight(weight, w_scale, D);
@@ -1578,7 +1618,7 @@ torch::Tensor indexed_kxk_batched(torch::Tensor x, torch::Tensor cand, torch::Te
   const int64_t o_sm = (splits > 1) ? target_buf.stride(2) : out.stride(1);
   const dim3 grid(static_cast<unsigned>(n_tiles), static_cast<unsigned>(m_tiles), static_cast<unsigned>(G * splits));
   auto run = [&](auto tag) {
-    C10_CUDA_CHECK(launch_pdl(indexed_batched_tc_kernel<decltype(tag)::value>, grid, dim3(128), 0, stream,
+    C10_CUDA_CHECK(launch_kernel(indexed_batched_tc_kernel<decltype(tag)::value>, grid, dim3(128), 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), x.stride(0), x.stride(1), cand.data_ptr<int64_t>(), cand.stride(0),
         weight.data_ptr(), weight.stride(0), ws_ptr, ws_s0, target_buf.data_ptr<float>(), o_ss, o_sg, o_sm,
         static_cast<int>(M), static_cast<int>(N), static_cast<int>(D), splits));
@@ -1586,7 +1626,7 @@ torch::Tensor indexed_kxk_batched(torch::Tensor x, torch::Tensor cand, torch::Te
   if (mx) run(std::true_type{}); else run(std::false_type{});
   if (splits > 1) {
     const int64_t elems = G * M * N;
-    C10_CUDA_CHECK(launch_pdl(reduce_splits_f32_kernel, dim3(static_cast<unsigned>((elems + 255) / 256)), dim3(256), 0, stream,
+    C10_CUDA_CHECK(launch_kernel(reduce_splits_f32_kernel, dim3(static_cast<unsigned>((elems + 255) / 256)), dim3(256), 0, stream,
         target_buf.data_ptr<float>(), out.data_ptr<float>(), elems, splits));
   }
   return out;
@@ -1606,7 +1646,7 @@ std::vector<torch::Tensor> residual_add_rmsnorm(
   dispatch_th(D, [&](auto TH) {
     dispatch_qsw(quant, swizzle, [&](auto Q, auto SW) {
       auto run = [&](auto HA) {
-        C10_CUDA_CHECK(launch_pdl(residual_add_rmsnorm_kernel<decltype(TH)::value, decltype(HA)::value, decltype(Q)::value, decltype(SW)::value>,
+        C10_CUDA_CHECK(launch_kernel(residual_add_rmsnorm_kernel<decltype(TH)::value, decltype(HA)::value, decltype(Q)::value, decltype(SW)::value>,
             dim3(static_cast<unsigned>(o.grid_m)), dim3(decltype(TH)::value), 0, stream,
             x_ptr, x_s0, reinterpret_cast<__nv_bfloat16*>(residual.data_ptr()), residual.stride(0),
             reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()), o.ob_ptr, o.ob_s0, o.oq_ptr, o.os_ptr,
@@ -1632,7 +1672,7 @@ std::vector<torch::Tensor> residual_add_rmsnorm_w3(
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
     auto run = [&](auto HA) {
-      C10_CUDA_CHECK(launch_pdl(residual_add_rmsnorm_w3_kernel<decltype(TH)::value, decltype(HA)::value>,
+      C10_CUDA_CHECK(launch_kernel(residual_add_rmsnorm_w3_kernel<decltype(TH)::value, decltype(HA)::value>,
           dim3(static_cast<unsigned>(M)), dim3(decltype(TH)::value), 0, stream,
           x_ptr, x_s0, reinterpret_cast<__nv_bfloat16*>(residual.data_ptr()), residual.stride(0),
           reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
@@ -1652,7 +1692,7 @@ std::vector<torch::Tensor> silu_and_mul_mxfp8(torch::Tensor gate_up, bool swizzl
   const dim3 grid(static_cast<unsigned>((inter / 8 + 255) / 256), static_cast<unsigned>(o.grid_m));
   auto stream = c10::cuda::getCurrentCUDAStream();
   auto run = [&](auto SW) {
-    C10_CUDA_CHECK(launch_pdl(silu_and_mul_quant_kernel<false, decltype(SW)::value>, grid, dim3(256), 0, stream,
+    C10_CUDA_CHECK(launch_kernel(silu_and_mul_quant_kernel<false, decltype(SW)::value>, grid, dim3(256), 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(gate_up.data_ptr()), gate_up.stride(0),
         o.oq_ptr, static_cast<void*>(o.os_ptr), M, static_cast<int>(inter)));
   };
@@ -1668,7 +1708,7 @@ std::vector<torch::Tensor> silu_and_mul_w3(torch::Tensor gate_up) {
   auto out_s = torch::empty({M, inter / 32}, gate_up.options().dtype(torch::kFloat32));
   if (M == 0) return {out_q, out_s};
   const dim3 grid(static_cast<unsigned>((inter / 8 + 255) / 256), static_cast<unsigned>(M));
-  C10_CUDA_CHECK(launch_pdl(silu_and_mul_quant_kernel<true, false>, grid, dim3(256), 0, c10::cuda::getCurrentCUDAStream(),
+  C10_CUDA_CHECK(launch_kernel(silu_and_mul_quant_kernel<true, false>, grid, dim3(256), 0, c10::cuda::getCurrentCUDAStream(),
       reinterpret_cast<const __nv_bfloat16*>(gate_up.data_ptr()), gate_up.stride(0),
       static_cast<uint8_t*>(out_q.data_ptr()), out_s.data_ptr(), M, static_cast<int>(inter)));
   return {out_q, out_s};
@@ -1684,7 +1724,7 @@ std::vector<torch::Tensor> embed_rmsnorm(
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
     dispatch_qsw(quant, swizzle, [&](auto Q, auto SW) {
-      C10_CUDA_CHECK(launch_pdl(embed_rmsnorm_kernel<decltype(TH)::value, decltype(Q)::value, decltype(SW)::value>,
+      C10_CUDA_CHECK(launch_kernel(embed_rmsnorm_kernel<decltype(TH)::value, decltype(Q)::value, decltype(SW)::value>,
           dim3(static_cast<unsigned>(o.grid_m)), dim3(decltype(TH)::value), 0, stream,
           ids.data_ptr<int64_t>(), reinterpret_cast<const __nv_bfloat16*>(embed.data_ptr()), embed.stride(0),
           reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()), o.ob_ptr, o.ob_s0, o.oq_ptr, o.os_ptr,
@@ -1698,7 +1738,7 @@ std::vector<torch::Tensor> hc_add_silu_mul(
     torch::Tensor e_proj, torch::Tensor h_proj, int64_t r_per_b, int64_t k_group, bool step0_single, bool quant, bool swizzle) {
   const c10::cuda::CUDAGuard guard(e_proj.device());
   const int64_t M = e_proj.size(0), inter = e_proj.size(1) / 2;
-  TORCH_CHECK(inter % 32 == 0 && h_proj.dim() == 3);
+  TORCH_CHECK(inter % 32 == 0 && h_proj.dim() == 3 && r_per_b > 0 && k_group > 0);
   auto o = alloc_mxfp8_out(M, inter, e_proj.options(), quant, swizzle);
   if (M == 0) return quant ? std::vector<torch::Tensor>{o.q, o.s} : std::vector<torch::Tensor>{o.bf16};
   auto stream = c10::cuda::getCurrentCUDAStream();
@@ -1706,13 +1746,11 @@ std::vector<torch::Tensor> hc_add_silu_mul(
     constexpr int th = decltype(TH)::value;
     const dim3 grid(static_cast<unsigned>((inter / 8 + th - 1) / th), static_cast<unsigned>(o.grid_m));
     dispatch_qsw(quant, swizzle, [&](auto Q, auto SW) {
-      auto run = [&](auto S0) {
-        C10_CUDA_CHECK(launch_pdl(hc_add_silu_mul_kernel<th, decltype(Q)::value, decltype(SW)::value, decltype(S0)::value>,
-            grid, dim3(th), 0, stream, reinterpret_cast<const __nv_bfloat16*>(e_proj.data_ptr()), e_proj.stride(0),
-            reinterpret_cast<const __nv_bfloat16*>(h_proj.data_ptr()), h_proj.stride(0), h_proj.stride(1),
-            o.ob_ptr, o.ob_s0, o.oq_ptr, o.os_ptr, M, static_cast<int>(r_per_b), static_cast<int>(k_group), static_cast<int>(inter)));
-      };
-      if (step0_single) run(std::true_type{}); else run(std::false_type{});
+      C10_CUDA_CHECK(launch_kernel(hc_add_silu_mul_kernel<th, decltype(Q)::value, decltype(SW)::value>,
+          grid, dim3(th), 0, stream, reinterpret_cast<const __nv_bfloat16*>(e_proj.data_ptr()), e_proj.stride(0),
+          reinterpret_cast<const __nv_bfloat16*>(h_proj.data_ptr()), h_proj.stride(0), h_proj.stride(1),
+          o.ob_ptr, o.ob_s0, o.oq_ptr, o.os_ptr, M, static_cast<int>(r_per_b), static_cast<int>(k_group),
+          static_cast<int>(inter), step0_single));
     });
   });
   return quant ? std::vector<torch::Tensor>{o.q, o.s} : std::vector<torch::Tensor>{o.bf16};
@@ -1720,19 +1758,18 @@ std::vector<torch::Tensor> hc_add_silu_mul(
 
 void hc_add_residual(torch::Tensor delta, torch::Tensor h_base, int64_t r_per_b, int64_t k_group, bool step0_single) {
   const c10::cuda::CUDAGuard guard(delta.device());
+  TORCH_CHECK(delta.is_cuda() && h_base.is_cuda() && delta.dtype() == torch::kBFloat16 && h_base.dtype() == torch::kBFloat16);
   const int64_t M = delta.size(0), D = delta.size(1);
+  TORCH_CHECK(D % 8 == 0 && h_base.dim() == 3 && r_per_b > 0 && k_group > 0);
   if (M == 0) return;
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
     constexpr int th = decltype(TH)::value;
     const dim3 grid(static_cast<unsigned>((D / 8 + th - 1) / th), static_cast<unsigned>(M));
-    auto run = [&](auto S0) {
-      C10_CUDA_CHECK(launch_pdl(hc_add_residual_kernel<th, decltype(S0)::value>, grid, dim3(th), 0, stream,
-          reinterpret_cast<__nv_bfloat16*>(delta.data_ptr()), delta.stride(0),
-          reinterpret_cast<const __nv_bfloat16*>(h_base.data_ptr()), h_base.stride(0), h_base.stride(1),
-          M, static_cast<int>(r_per_b), static_cast<int>(k_group), static_cast<int>(D)));
-    };
-    if (step0_single) run(std::true_type{}); else run(std::false_type{});
+    C10_CUDA_CHECK(launch_kernel(hc_add_residual_kernel<th>, grid, dim3(th), 0, stream,
+        reinterpret_cast<__nv_bfloat16*>(delta.data_ptr()), delta.stride(0),
+        reinterpret_cast<const __nv_bfloat16*>(h_base.data_ptr()), h_base.stride(0), h_base.stride(1),
+        M, static_cast<int>(r_per_b), static_cast<int>(k_group), static_cast<int>(D), step0_single));
   });
 }
 
@@ -1741,10 +1778,13 @@ void build_dfly_reuse_topk(
     torch::Tensor query_pages, torch::Tensor active, int64_t target_topk_w, int64_t query_width) {
   const c10::cuda::CUDAGuard guard(out.device());
   const int64_t L = out.size(0), out_w = out.size(2), B = active.size(0);
-  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kInt32 && out.stride(2) == 1 && query_width >= 1 && query_width <= 32 && out_w >= target_topk_w + query_width);
+  TORCH_CHECK(out.is_cuda() && out.dtype() == torch::kInt32 && out.stride(2) == 1 && query_width >= 1 && query_width <= 32 &&
+              target_topk_w >= 0 && out_w >= target_topk_w + query_width);
+  TORCH_CHECK(target_topk.is_cuda() && target_topk.dtype() == torch::kInt32 && target_topk.dim() == 3 &&
+              target_topk.stride(2) == 1 && target_topk.size(0) >= L && target_topk.size(2) >= target_topk_w);
   if (B == 0 || L == 0) return;
   const int hist_chunks = (B * L <= 8 && target_topk_w >= 1024) ? 2 : 1;
-  C10_CUDA_CHECK(launch_pdl(build_dfly_reuse_topk_kernel,
+  C10_CUDA_CHECK(launch_kernel(build_dfly_reuse_topk_kernel,
       dim3(static_cast<unsigned>(hist_chunks), static_cast<unsigned>(B), static_cast<unsigned>(L)), dim3(256), 0,
       c10::cuda::getCurrentCUDAStream(), out.data_ptr<int32_t>(), out.stride(0), out.stride(1),
       target_topk.data_ptr<int32_t>(), target_topk.stride(0), target_topk.stride(1),
@@ -1765,7 +1805,7 @@ std::vector<torch::Tensor> kxk_chain_walk(
   const float* lr_ptr = (N > 2) ? lr->data_ptr<float>() : nullptr;
   auto stream = c10::cuda::getCurrentCUDAStream();
   auto run = [&](auto NI) {
-    C10_CUDA_CHECK(launch_pdl(kxk_chain_walk_kernel<decltype(NI)::value>, dim3(static_cast<unsigned>(B)), dim3(64), 0, stream,
+    C10_CUDA_CHECK(launch_kernel(kxk_chain_walk_kernel<decltype(NI)::value>, dim3(static_cast<unsigned>(B)), dim3(64), 0, stream,
         tok0.data_ptr<int64_t>(), cand_next.data_ptr<int64_t>(), l1.data_ptr<float>(), lr_ptr,
         out_toks.data_ptr<int64_t>(), emit_idx ? out_idx.data_ptr<int64_t>() : nullptr, static_cast<int>(N), static_cast<int>(K)));
   };
@@ -1786,7 +1826,7 @@ std::vector<torch::Tensor> final_norm_and_hc_quant(
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
     dispatch_qsw(quant, swizzle, [&](auto QN, auto SW) {
-      C10_CUDA_CHECK(launch_pdl(final_norm_and_hc_quant_kernel<decltype(TH)::value, decltype(QN)::value, decltype(SW)::value>,
+      C10_CUDA_CHECK(launch_kernel(final_norm_and_hc_quant_kernel<decltype(TH)::value, decltype(QN)::value, decltype(SW)::value>,
           dim3(static_cast<unsigned>(o.grid_m)), dim3(decltype(TH)::value), 0, stream,
           reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()), x.stride(0),
           reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr()), residual.stride(0),
@@ -1813,7 +1853,7 @@ std::vector<torch::Tensor> pack_hc0_and_quant_w3(torch::Tensor delta0, torch::Te
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
     auto run = [&](auto WC0) {
-      C10_CUDA_CHECK(launch_pdl(pack_hc0_and_quant_w3_kernel<decltype(TH)::value, decltype(WC0)::value>,
+      C10_CUDA_CHECK(launch_kernel(pack_hc0_and_quant_w3_kernel<decltype(TH)::value, decltype(WC0)::value>,
           dim3(static_cast<unsigned>(M_rows)), dim3(decltype(TH)::value), 0, stream,
           reinterpret_cast<const __nv_bfloat16*>(delta0.data_ptr()), delta0.stride(0),
           reinterpret_cast<const __nv_bfloat16*>(h_flat.data_ptr()), h_flat.stride(0),
@@ -1836,7 +1876,7 @@ std::vector<torch::Tensor> prep_fusion_in(
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
     dispatch_qsw(quant, swizzle, [&](auto QN, auto SW) {
-      C10_CUDA_CHECK(launch_pdl(prep_fusion_in_kernel<decltype(TH)::value, decltype(QN)::value, decltype(SW)::value>,
+      C10_CUDA_CHECK(launch_kernel(prep_fusion_in_kernel<decltype(TH)::value, decltype(QN)::value, decltype(SW)::value>,
           dim3(static_cast<unsigned>(o.grid_m), 2), dim3(decltype(TH)::value), 0, stream,
           anchor_tokens.data_ptr<int64_t>(), req_slots.data_ptr<int32_t>(),
           reinterpret_cast<const __nv_bfloat16*>(embed.data_ptr()), embed.stride(0),
@@ -1860,7 +1900,7 @@ torch::Tensor build_fused_blocks(
   const auto* mask_row = reinterpret_cast<const __nv_bfloat16*>(embed.data_ptr()) + mask_token_id * embed.stride(0);
   auto stream = c10::cuda::getCurrentCUDAStream();
   dispatch_th(D, [&](auto TH) {
-    C10_CUDA_CHECK(launch_pdl(build_fused_blocks_kernel<decltype(TH)::value>,
+    C10_CUDA_CHECK(launch_kernel(build_fused_blocks_kernel<decltype(TH)::value>,
         dim3(static_cast<unsigned>(total_rows)), dim3(decltype(TH)::value), 0, stream,
         reinterpret_cast<const __nv_bfloat16*>(anchor_embed.data_ptr()), anchor_embed.stride(0),
         reinterpret_cast<const __nv_bfloat16*>(fused.data_ptr()), fused.stride(0),
@@ -1876,17 +1916,17 @@ std::vector<torch::Tensor> w3_gemm_topk(
     torch::Tensor work_buf, torch::Tensor partial, torch::Tensor g_thresh,
     c10::optional<torch::Tensor> row_map = c10::nullopt, bool return_values = false) {
   const c10::cuda::CUDAGuard guard(x.device());
-  const int M = x.size(0), K = x.size(1), N = row_scale.size(0), R = static_cast<int>(r);
-  TORCH_CHECK(x.is_cuda() && x.dtype() == at::kFloat8_e4m3fn && x.is_contiguous() &&
+  TORCH_CHECK(x.dim() == 2 && x.is_cuda() && x.dtype() == at::kFloat8_e4m3fn && x.is_contiguous() &&
               x_scale.dtype() == at::kFloat && x_scale.is_contiguous() && row_scale.dtype() == at::kFloat &&
               planes.dtype() == at::kUInt32 && scales.dtype() == at::kByte);
-  TORCH_CHECK(M >= 1 && M <= 128 && R >= 1 && R <= 64 && N % kBlockRows == 0 && K % kChunk == 0 && N >= R);
+  const int M = x.size(0), K = x.size(1), N = row_scale.size(0), R = static_cast<int>(r);
+  TORCH_CHECK(M >= 1 && M <= 128 && K > 0 && R >= 1 && R <= 64 && N % kBlockRows == 0 && K % kChunk == 0 && N >= R);
   TORCH_CHECK(x_scale.numel() == static_cast<int64_t>(M) * (K / 32) && g_thresh.numel() >= M);
   const int64_t blocks = static_cast<int64_t>(N / 32) * (K / kChunk);
   const int P = planes.numel() == blocks * 3 * 32 * 4 ? 3 : planes.numel() == blocks * 2 * 32 * 4 ? 2 : 0;
   TORCH_CHECK(P != 0 && scales.numel() == blocks * kScaleWords * 16);
 
-  const int total_cb = N / kBlockRows, min_splits = std::max(1, (N + 65534) / 65535);
+  const int total_cb = N / kBlockRows, min_splits = std::max(1, (total_cb + 510) / 511);
   const int sp = std::max(min_splits, std::min(static_cast<int>(splits), total_cb));
   TORCH_CHECK(((total_cb + sp - 1) / sp) * kBlockRows <= 65535);
   const uint32_t lut_lo = static_cast<uint32_t>(lut & 0xFFFFFFFFu);
@@ -1925,6 +1965,7 @@ std::vector<torch::Tensor> w3_gemm_topk(
     try_wide(std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
     try_wide(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
     try_wide(std::integral_constant<int, 8>{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
+    try_wide(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     try_wide(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     try_wide(std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{});
     try_wide(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
@@ -1936,10 +1977,9 @@ std::vector<torch::Tensor> w3_gemm_topk(
   float* vals_ptr = nullptr;
   if (return_values) { out_vals = torch::empty({M, R}, x.options().dtype(at::kFloat)); vals_ptr = out_vals.data_ptr<float>(); }
   const int64_t* rm_ptr = (row_map.has_value() && row_map->defined()) ? row_map->data_ptr<int64_t>() : nullptr;
-  w3_topk::w3_topk_merge_kernel<<<M, 256, 0, stream>>>(
-      reinterpret_cast<const uint64_t*>(partial.data_ptr()), sp * R, R,
-      reinterpret_cast<uint32_t*>(g_thresh.data_ptr()), rm_ptr, out_ids.data_ptr<int64_t>(), vals_ptr);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  C10_CUDA_CHECK(launch_dependent(w3_topk::w3_topk_merge_kernel, dim3(M), dim3(256), 0, stream,
+      reinterpret_cast<const uint64_t*>(partial.data_ptr()), sp, R,
+      reinterpret_cast<uint32_t*>(g_thresh.data_ptr()), rm_ptr, out_ids.data_ptr<int64_t>(), vals_ptr));
   return return_values ? std::vector<torch::Tensor>{out_ids, out_vals} : std::vector<torch::Tensor>{out_ids};
 }
 

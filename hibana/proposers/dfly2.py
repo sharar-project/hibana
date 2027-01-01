@@ -117,7 +117,12 @@ class DFly2Proposer:
         state.draft_pos = end
 
         feats = result.get("features")
-        if feats and end > self.model.target_index_topk:
+        if end > self.model.target_index_topk:
+            if not feats:
+                raise ValueError(
+                    f"DFly2 requires target indexer features when prefill length {end} exceeds "
+                    f"target_index_topk ({self.model.target_index_topk})"
+                )
             # Prefill indexer emits local positions in [0, end - 1]; map to physical pages in KvPool.
             pages = req.pages[:end]
             for d, lid in enumerate(self.model.target_index_layer):
@@ -143,6 +148,11 @@ class DFly2Proposer:
         for req, state in zip(requests, states):
             if not state.has_topk:
                 n = req.committed_len
+                if n > self.model.target_index_topk:
+                    raise ValueError(
+                        f"DFly2 sparse batch missing target top-k pages for request with committed_len={n} "
+                        f"(> target_index_topk={self.model.target_index_topk})"
+                    )
                 self.topk_pages[:, state.slot, :].fill_(-1)
                 if n > 0:
                     p = req.pages[:n].to(device=self.context.device, dtype=torch.int32)

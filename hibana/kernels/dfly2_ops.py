@@ -68,12 +68,19 @@ def indexed_kxk_batched(x: torch.Tensor, cand: torch.Tensor, lm_head) -> torch.T
     return _module().indexed_kxk_batched(_as_contig(x, torch.bfloat16), cand.contiguous(), w, ws)
 
 
+def _check_inplace_bf16(t: torch.Tensor, name: str) -> torch.Tensor:
+    if t.dtype != torch.bfloat16 or t.stride(-1) != 1 or (t.data_ptr() & 15) != 0 or (t.stride(-2) & 7) != 0:
+        raise ValueError(f"{name} must be 16-byte aligned BF16 with contiguous last dim for in-place update")
+    return t
+
+
 def residual_add_rmsnorm(
     x: torch.Tensor | None, residual: torch.Tensor, weight: torch.Tensor,
     eps: float = 1e-5, *, quant: bool = False, swizzle: bool = False,
 ):
+    r_in = _check_inplace_bf16(residual, "residual") if x is not None else _contig_bf16(residual)
     res = _module().residual_add_rmsnorm(
-        _contig_bf16(x) if x is not None else None, _contig_bf16(residual),
+        _contig_bf16(x) if x is not None else None, r_in,
         _as_contig(weight, torch.bfloat16), float(eps), bool(quant), bool(swizzle),
     )
     return (res[0], res[1]) if quant else res[0]
@@ -82,8 +89,9 @@ def residual_add_rmsnorm(
 def residual_add_rmsnorm_w3(
     x: torch.Tensor | None, residual: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    r_in = _check_inplace_bf16(residual, "residual") if x is not None else _contig_bf16(residual)
     res = _module().residual_add_rmsnorm_w3(
-        _contig_bf16(x) if x is not None else None, _contig_bf16(residual),
+        _contig_bf16(x) if x is not None else None, r_in,
         _as_contig(weight, torch.bfloat16), float(eps),
     )
     return res[0], res[1]
@@ -213,7 +221,7 @@ def w3_linear_topk(
     x: torch.Tensor, weight: w3.W3Weight, r: int, x_scale: torch.Tensor | None = None,
     *, row_map: torch.Tensor | None = None, return_values: bool = False,
 ):
-    """Fused 3-bit / 2-bit LM-head GEMM + exact FP32 online top-R (`1 <= r <= 64`, `1 <= M <= 128`)."""
+    """Fused 3-bit / 2-bit LM-head GEMM + exact BF16 online top-R (`1 <= r <= 64`, `1 <= M <= 128`)."""
     m, k = x.shape
     n = weight.out_features
     if not (1 <= m <= w3.MAX_ROWS and k == weight.in_features and 1 <= r <= 64 and n >= r):
@@ -228,7 +236,7 @@ def w3_linear_topk(
     if m <= 16:
         cfg, sp = 0, 96
     elif m <= 32:
-        cfg, sp = 0, (144 if weight.bits == 2 else 96)
+        cfg, sp = (2144, 96) if weight.bits == 2 else (0, 96)
     elif m <= 48:
         cfg, sp = (3144 if weight.bits == 2 else 3143), 96
     elif m <= 64:
@@ -237,7 +245,7 @@ def w3_linear_topk(
         cfg, sp = (8144 if weight.bits == 2 else 8143), 48
 
     total_cb = n // 128
-    sp = max(max(1, (n + 65534) // 65535), min(sp, total_cb))
+    sp = max(max(1, (total_cb + 510) // 511), min(sp, total_cb))
     bm = (((m + 15) // 16) * 16) if cfg == 0 else (16 * (cfg // 1000))
     tiles = 1 if cfg == 0 else -(-m // bm)
     work_buf, partial, g_thresh = _topk_workspace(x.device, sp * tiles * bm * 256, m * sp * r)

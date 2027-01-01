@@ -594,6 +594,11 @@ def test_nemochonk_profiles_and_lm_head_resolution(env):
     capped = resolve(env, "nemochonk", "throughput", overrides={"HIBANA_MAX_BATCH": "8", "HIBANA_SPEC": "4"})
     assert capped.get("HIBANA_SPEC_DEPTHS") == "2:4,4:4,8:4"
 
+    assert resolve({**env, "HIBANA_DFLY_HC_TOPK": "0"}, "nemochonk").get("HIBANA_DFLY_HC_TOPK") == "0"
+    for bad in ("-1", "abc"):
+        with pytest.raises(ValueError, match="HIBANA_DFLY_HC_TOPK"):
+            resolve({**env, "HIBANA_DFLY_HC_TOPK": bad}, "nemochonk")
+
 
 def test_muse_serves_its_dflash2_draft_exactly(env):
     for profile in ("exact", "fast", "throughput"):

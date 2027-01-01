@@ -344,7 +344,7 @@ class DFly2HiddenCorrection(nn.Module):
         embed_tokens: torch.Tensor, r_per_b: int, k_group: int, *, step0_single: bool,
     ) -> torch.Tensor:
         delta = self._swiglu_down(self._project_embed_ids(prev_ids, embed_tokens), h_proj, r_per_b, k_group, step0_single)
-        if delta.is_cuda and self.intermediate % 32 == 0:
+        if delta.is_cuda and self.hidden_size % 8 == 0:
             from hibana.kernels.dfly2_ops import hc_add_residual
             return hc_add_residual(delta, h_base, r_per_b, k_group, step0_single=step0_single)
         batch, n_m1, _ = h_base.shape
@@ -778,15 +778,19 @@ class NemoChonkDFly2Model(nn.Module):
                 return cand_all[:, 0, 0], cand_all[:, 1:], None, c0
 
             logits = _w3_chunked(pq, head_w3, ps).view(batch, num_steps, -1)
-            if rescore > 1 and not need_vals0:
+            if rescore > 1:
                 assert c0 is not None
-                cand0 = logits[:, 0].topk(rescore, dim=-1).indices
+                cand0 = logits[:, 0].topk(r_head if need_vals0 else rescore, dim=-1).indices
                 if row_map is not None:
                     cand0 = row_map[cand0]
-                tok0 = cand0.gather(1, self._indexed_step1(c0, cand0).argmax(-1, keepdim=True)).squeeze(1)
+                exact0 = self._indexed_step1(c0, cand0)
                 cand_next = logits[:, 1:].topk(k, dim=-1).indices
                 if row_map is not None:
                     cand_next = row_map[cand_next]
+                if need_vals0:
+                    vals0, ord0 = exact0.topk(k, dim=-1)
+                    return cand0.gather(1, ord0), cand_next, vals0, c0
+                tok0 = cand0.gather(1, exact0.argmax(-1, keepdim=True)).squeeze(1)
                 return tok0, cand_next, None, c0
             vals_all, cand_all = logits.topk(k, dim=-1)
             if row_map is not None:

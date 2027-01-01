@@ -31,7 +31,7 @@
     "parameters": "95B",
     "about": "A hybrid mixture-of-experts model that uses 7B parameters at a time.",
     "huggingface": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-    "download_gb": {"model": 63, "w3": 50},
+    "download_gb": {"model": 66, "w3": 50},
     "images": "optional",
     "sparks": [1],
     "speed": {"tok_s": 92.1, "test": "8K prompt", "vllm": 26.7},

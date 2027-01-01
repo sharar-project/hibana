@@ -37,8 +37,10 @@ class DFly2Graphs:
 
         max_b = max(self.sizes)
         self._indptr_ring = PinnedIndptrRing(max_b + 1) if self.device.type == "cuda" else None
-        # Shared across buckets (graph replays never overlap).
-        self._shared_kv_indices = torch.zeros(max_b * self.max_context, dtype=torch.int32, device=self.device)
+        # Shared across buckets (graph replays never overlap). Dense graphs only run when
+        # committed_len <= target_index_topk, so each sequence needs at most target_index_topk + max_q pages.
+        self._dense_max_kv = min(self.max_context, self.model.target_index_topk + self.max_q)
+        self._shared_kv_indices = torch.zeros(max_b * self._dense_max_kv, dtype=torch.int32, device=self.device)
         self._out_topk_w = ((self.model.target_index_topk + self.max_q + 31) // 32) * 32
         self._shared_reuse_topk = (
             torch.full((self.model.num_layers, max_b * self.max_q, self._out_topk_w), -1, dtype=torch.int32, device=self.device)
@@ -63,7 +65,7 @@ class DFly2Graphs:
             "active": torch.zeros(b, dtype=torch.bool, device=d),
             "query_pages": torch.full((b, max_q), -1, dtype=torch.int32, device=d),
             "kv_indptr": torch.zeros(b + 1, dtype=torch.int32, device=d),
-            "kv_indices": self._shared_kv_indices[:b * self.max_context],
+            "kv_indices": self._shared_kv_indices[:b * self._dense_max_kv],
             "q_offsets": torch.arange(max_q, dtype=torch.int64, device=d),
             "batch_arange": torch.arange(b, dtype=torch.int64, device=d),
             "slots_ring": _PinnedTensorRing((b,), torch.int32) if d.type == "cuda" else None,
@@ -246,7 +248,7 @@ class DFly2Graphs:
                 for i, req in enumerate(requests)
             ]
             counts = [int(p.shape[0]) for p in kv_list]
-            check_context_capacity(counts, self.max_context)
+            check_context_capacity(counts, self._dense_max_kv)
             indices = kv_list[0] if r == 1 else torch.cat(kv_list)
             self._indptr_ring.copy_counts(st["kv_indptr"], counts + [0] * (size - r))
             st["kv_indices"][:indices.shape[0]].copy_(indices)

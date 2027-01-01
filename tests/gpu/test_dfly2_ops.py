@@ -404,3 +404,49 @@ def test_w3_w2_linear_topk_exact_adversarial_and_graph(bits, m, r):
         assert torch.equal(g_ids, ids)
         assert torch.equal(g_vals, vals)
 
+
+def test_dfly2_ops_edge_cases_and_guards():
+    torch.manual_seed(1234)
+    device = torch.device("cuda")
+
+    # 1. All-NaN rows in kxk_chain_walk must clamp index to 0 (no OOB).
+    b, n_steps, k = 2, 4, 8
+    tok0 = torch.tensor([10, 20], dtype=torch.int64, device=device)
+    cand_next = torch.arange(b * (n_steps - 1) * k, dtype=torch.int64, device=device).view(b, n_steps - 1, k)
+    l1_nan = torch.full((b, k), float("nan"), dtype=torch.float32, device=device)
+    lr_nan = torch.full((b, n_steps - 2, k, k), float("nan"), dtype=torch.float32, device=device)
+    toks_nan, idx_nan = dfly2_ops.kxk_chain_walk(tok0, cand_next, l1_nan, lr_nan, need_indices=True)
+    assert torch.equal(toks_nan[:, 0], tok0)
+    assert torch.equal(toks_nan[:, 1:], cand_next[:, :, 0])
+    assert idx_nan is not None and torch.all(idx_nan == 0)
+
+    # 2. MXFP8 indexed_kxk_step1 with D % 128 == 64 (D = 192 -> 6 groups, not divisible by 4).
+    d, vocab = 192, 512
+    w_bf16 = (torch.randn(vocab, d, device=device) * 0.05).to(torch.bfloat16)
+    lm_head = mxfp8.Mxfp8Linear.from_bf16(w_bf16)
+    w_ref = lm_head.dequantize()
+    x1 = torch.randn(3, d, dtype=torch.bfloat16, device=device)
+    cand1 = torch.randint(0, vocab, (3, 16), dtype=torch.int64, device=device)
+    out1 = dfly2_ops.indexed_kxk_step1(x1, cand1, lm_head)
+    ref1 = torch.bmm(x1.float().unsqueeze(1), w_ref[cand1].transpose(1, 2)).squeeze(1)
+    torch.testing.assert_close(out1, ref1, atol=2e-2, rtol=1e-2)
+
+    # 3. w3_linear_topk M=24 wide path parity and tiny negative values rounding to -0.0.
+    n, k_in, r = 4096, 1024, 32
+    w_packed = w3.pack(torch.randn(n, k_in, dtype=torch.bfloat16, device=device) * 0.05, "lloyd2", fit_scales=False)
+    x24 = torch.randn(24, k_in, dtype=torch.bfloat16, device=device) * 0.5
+    xq24, xs24 = w3.quant_groups(x24)
+    ref24 = w3.w3_linear(xq24, w_packed, x_scale=xs24)
+    ref_v24, _ = ref24.topk(r, dim=-1, largest=True, sorted=True)
+    ids24, vals24 = dfly2_ops.w3_linear_topk(xq24, w_packed, r, x_scale=xs24, return_values=True)
+    assert torch.equal(vals24, ref_v24.float())
+    assert torch.equal(ref24.gather(1, ids24).float(), ref_v24.float())
+
+    # 4. In-place residual_add_rmsnorm must reject non-contiguous residual instead of silently cloning.
+    x_in = torch.randn(4, 256, dtype=torch.bfloat16, device=device)
+    res_nc = torch.randn(256, 4, dtype=torch.bfloat16, device=device).t()
+    wt = torch.ones(256, dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="in-place"):
+        dfly2_ops.residual_add_rmsnorm(x_in, res_nc, wt)
+    with pytest.raises(ValueError, match="in-place"):
+        dfly2_ops.residual_add_rmsnorm_w3(x_in, res_nc, wt)
