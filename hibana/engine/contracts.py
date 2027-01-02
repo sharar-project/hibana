@@ -138,10 +138,11 @@ def check_capabilities(proposer) -> None:
 
 class VisionEncoder(Protocol):
     """A target's image input: the model's optional `vision` attribute (absent or None for a text-only model;
-    `model/nemotron/vision.py`, `model/qwen_vision.py`). The API makes an image `image_start`, `tokens(w, h)`
-    placeholders (engine/media.py) and `image_end` where the template wrote `marker`; the model reads each placeholder as
-    `image_token`, and prefill replaces those rows' embeddings with `encode(preprocess(rgb))`. With `mrope` the model
-    rotates the embeddings, `grid(w, h)` rows by cols in row-major order, by 2-D positions (engine/mrope.py)."""
+    `model/nemotron/vision.py`, `model/qwen_vision.py`, `model/inkling/vision.py`). The API makes an image
+    `image_start`, `tokens(w, h)` placeholders (engine/media.py) and `image_end` where the template wrote `marker` (a
+    start or end that is None is not inserted: the template may write the image's own markers); the model reads each
+    placeholder as `image_token`, and prefill replaces those rows' embeddings with `encode(preprocess(rgb))`. With `mrope`
+    the model rotates the embeddings, `grid(w, h)` rows by cols in row-major order, by 2-D positions (engine/mrope.py)."""
 
     image_token: int
     image_start: int

@@ -58,7 +58,7 @@
     "about": "A looped mixture-of-experts model that uses 3.4B parameters at a time.",
     "huggingface": "thinkingmachines/Inkling-2-Mini",
     "download_gb": {"model": 21, "w3": 10},
-    "images": "no",
+    "images": "optional",
     "sparks": [1],
     "speed": {"tok_s": 78.1, "test": "16K prompt"},
     "quality": {"score": 95.5, "exact": 96.0, "test": "GSM8K", "full": "GSM8K"}

@@ -32,7 +32,7 @@ import torch
 FORMATS = ("AVIF", "BLP", "BMP", "CUR", "DCX", "DDS", "DIB", "FITS", "FLI", "FTEX", "GBR", "GIF", "ICNS", "ICO", "IM",
            "IMT", "IPTC", "JPEG", "JPEG2000", "MCIDAS", "MSP", "PCD", "PCX", "PIXAR", "PNG", "PPM", "PSD", "QOI", "SGI",
            "SPIDER", "SUN", "TGA", "TIFF", "WEBP", "XBM", "XPM", "XVTHUMB")
-# A decoded image (the encoders resize it to at most 16.7 MP); vLLM's 179 MP costs ~1.8 GB of host memory a decode.
+# A decoded image (the encoders resize or refuse over 16.7 MP); vLLM's 179 MP costs ~1.8 GB of host memory a decode.
 MAX_IMAGE_PIXELS = 64_000_000
 # EXIF orientations and the transposes that undo them (Pillow's `ImageOps.exif_transpose`)
 _TRANSPOSE = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE", 6: "ROTATE_270",

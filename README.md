@@ -110,7 +110,7 @@ uv run hibana serve inkling             # http://127.0.0.1:30007
 ```
 
 - **Download:** 20 GB
-- **Input:** text
+- **Input:** text, and images with `HIBANA_VISION=1` ([images](docs/api.md#images))
 - **Draft:** [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), or its bundled DSpark drafter (`HIBANA_PROPOSER=dspark`)
 - **Checkpoint:** [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 - **More:** [Inkling 2 Mini](docs/inkling.md)
@@ -178,7 +178,7 @@ Not sure which to pick? Side by side:
 | Qwen3.8-Flash-Next | 125B MoE | 186 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve flashnext` |
 | Qwen3.8-27B | 27B dense | 36 GB | 1 or 2 | with `HIBANA_VISION=1` | `hibana serve 27b` |
 | Nemotron 3.5 Super | 120B MoE, 12B active | 124 GB | 1 | yes | `hibana serve nemotron` |
-| Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | | `hibana serve inkling` |
+| Inkling 2 Mini | 26B looped MoE, 3.4B active | 20 GB | 1 | with `HIBANA_VISION=1` | `hibana serve inkling` |
 | Qwen4-35B-A3B | 35B MoE, 3B active | 47 GB | 1 | with `HIBANA_VISION=1` | `hibana serve qwen4` |
 | NemoChonk-Nano-95B-A7B-Preview | 95B MoE, 7B active | 99 GB | 1 | with `HIBANA_VISION=1` | `hibana serve nemochonk` |
 
