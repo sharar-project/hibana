@@ -9,7 +9,7 @@ hibana serve inkling
 hibana chat inkling
 ```
 
-It serves text only (the checkpoint's vision tower is not loaded) and drafts with incoai's DFlash2 draft
+It serves text, and images with `HIBANA_VISION=1` ([images](#images)), and drafts with incoai's DFlash2 draft
 ([DFlash2](#dflash2)), or with the checkpoint's bundled DSpark drafter (`HIBANA_PROPOSER=dspark`, [DSpark](#dspark)).
 `exact` serves the checkpoint's own weights and verifies every draft exactly; `fast` (the default) and `throughput`
 serve the calibrated [3-bit checkpoint](#3-bit-checkpoint) (the routed experts, and the attention projections in
@@ -52,6 +52,34 @@ visit to its layer and pass): a visit is what holds per-request state.
 | `kernels/inkling_prefill.py` | Prefill's kernels: full-attention layers' attention, grouped experts, convolutions, mixes; every call's expert products |
 | `kernels/inkling_dspark.py` | The drafter's kernels: low-row projections, norms and rotation, the recurrent head's gate and vocabulary step |
 | `proposers/dspark.py` | The drafter's adapter to the speculative driver |
+
+## Images
+
+With `HIBANA_VISION=1` the checkpoint's vision tower is served (0.59 GiB of BF16 weights; with the 1.9 GiB reserved
+for one encode at the pixel cap, the pools get about 2.5 GiB less memory) and the API serves image input on it
+([images](api.md#images)). Images are not resized: one token is a 40 x 40 pixel square of the native image, each side
+rounded up and the right and bottom padded, so 1920 x 1080 is 1,296 tokens, 4096 x 4096 is 10,609 and a small image
+is 1. The checkpoint asks for each dimension to be 40 to 4,096 pixels, which is not enforced. `HIBANA_VISION_MAX_PIXELS`
+(default 16,777,216, and at most that; a larger value is refused at load) caps an image's pixels: a larger one is a 400,
+and so is one too elongated for it, more than 10,816 image tokens at the default cap, the workspace one encode reserves
+(a 16,777,216 x 1 strip would be 419,431). Image tokens are not rotated by position in the language
+model, and the template writes the image's own markers (`<|content_image|>` and `<|end_message|>`) around the image
+token, so the API adds no start or end token. As on the other targets, the drafter's features carry the image
+embeddings. Measured end to end on one GB10 (`HIBANA_VISION=1 hibana serve inkling`): transparent PNGs
+of 1024 x 768, 320 x 240, 1920 x 1080 and 640 x 480 pixels were each answered correctly, decoding at 77 to 111 tok/s,
+with 523, 51, 1,299 and 195 prompt tokens in the image part (its image tokens and the template's three markers); a
+4096 x 4097 one was a 400.
+
+The tower (`model/inkling/vision.py`: a 23-block ViT of width 1024 with a class token, a learned 32 x 32 position
+table resampled to each image, axial rotary attention and LayerScale, and a 2 x 2 merger) is the reference's
+arithmetic in BF16. Its preprocessing (padded with -1 on the 0-255 scale, then `(x - 127.5) / 127.5` in FP32) is
+bitwise the checkpoint's `Inkling2ImageProcessor`'s and its embeddings bitwise transformers' `Inkling2VisionModel`'s
+on eight sizes, ones that are not multiples of 40 pixels included (`tests/gpu/test_inkling_vision.py`; its reference
+is a dump written under transformers 5.26, since hibana's transformers has no `inkling2`, or without one a committed
+three-size fixture of it (`tests/inkling_vision_fixture.py`), which a unit test checks `preprocess` against bitwise).
+A transparent PNG is composited over white here, where the processor composites it over a grey checkerboard: such an
+image differs from the reference's, opaque ones do not. The encode is eager torch: 0.12 s for 1,024 tokens, 0.66 s for
+4,096 and 2.8 s for 10,609 on one GB10.
 
 ## State
 

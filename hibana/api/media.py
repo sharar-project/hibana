@@ -1,5 +1,5 @@
 """Image parts of a chat request, for a server whose target serves a vision encoder (`model.vision`:
-engine/contracts.VisionEncoder, model/nemotron/vision.py).
+engine/contracts.VisionEncoder, model/nemotron/vision.py, model/inkling/vision.py).
 
 An image arrives as an OpenAI `image_url` (or `input_image`) part holding a `data:` URL, or as an Anthropic `image`
 block with a base64 source (or a `data:` URL); the server fetches nothing. `prepare` reads each image's header, which
@@ -10,7 +10,8 @@ as well, so that one that does not decode is a 400 (or, in a tool result, a note
 The template writes the encoder's `marker` for each image part. `escape` keeps the same text in a message from counting
 as one, and `Markers` encodes the render with each marker as the image token and the rest as text. `expand` replaces each
 such token with the image start, its placeholder ids and the image end, as the checkpoints' processors do, and returns
-the images (with their grids) for the engine.
+the images (with their grids) for the engine. A start or end the encoder leaves None is not inserted: a template may
+write the image's own markers around the token (Inkling's writes `<|content_image|>` and `<|end_message|>`).
 """
 
 from __future__ import annotations
@@ -159,7 +160,7 @@ class Markers:
 
 def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tuple[list[int], int, tuple[media.Image, ...]]:
     """`ids` with the n-th `<image>` token replaced by optional `image_start`, the n-th image's placeholders
-    (with optional `image_break` between grid rows) and `image_end`; the message boundary moved past what was
+    (with optional `image_break` between grid rows) and optional `image_end`; the message boundary moved past what was
     inserted before it (0 stays unknown); and the engine's images."""
     marks = [i for i, t in enumerate(ids) if t == vision.image_token]
     if len(marks) != len(images):
@@ -184,9 +185,11 @@ def expand(ids: list[int], boundary: int, images: list[Prepared], vision) -> tup
                 out += pids[r * cols:(r + 1) * cols]
         else:
             out += pids
-        out.append(vision.image_end)
+        if vision.image_end is not None:
+            out.append(vision.image_end)
         last = mark + 1
-        if boundary and mark < boundary:
-            moved += (1 if image_start is not None else 0) + image.tokens + breaks
+        if boundary and mark < boundary:  # what the span adds over the mark it replaces
+            moved += ((1 if image_start is not None else 0) + (1 if vision.image_end is not None else 0)
+                      + image.tokens + breaks - 1)
     out += ids[last:]
     return out, moved, tuple(engine_images)

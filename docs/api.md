@@ -118,7 +118,7 @@ engine.
 ## Images
 
 Nemotron Super serves its checkpoint's vision encoder (`HIBANA_VISION`, on by default), and the 27B,
-Flash-Next, Qwen4 and NemoChonk theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
+Flash-Next, Qwen4, Inkling and NemoChonk theirs with `HIBANA_VISION=1` (below); `/get_server_info` reports `vision`. A chat message's content can
 then hold images: OpenAI `image_url` parts (or `input_image`) with a `data:` URL, and on Messages `image` blocks with a
 base64 source, in user turns and in `tool_result` content (an agent's screenshot is read, not replaced by a note). The
 server fetches nothing. Images decode as vLLM decodes them, pixel for pixel: Pillow's raster formats on vLLM's
@@ -157,6 +157,16 @@ cached prefix crosses a change).
 
 With thinking off the models sometimes still reason about an image and end it with `</think>`; as NVIDIA's reasoning
 parser does, everything is then content.
+
+Inkling serves its checkpoint's vision tower with `HIBANA_VISION=1` (off by default; 0.59 GiB of BF16 weights;
+[Inkling](inkling.md#images)). An image is not resized: it costs one prompt token per 40 x 40 pixels of the native
+image, each side rounded up (1,296 for 1920 x 1080, at most 10,609 for 4096 x 4096; each dimension should be 40 to
+4,096 pixels, not enforced; more than `HIBANA_VISION_MAX_PIXELS` pixels is a 400, and so is a strip, more than 10,816
+image tokens at the default cap). The template writes
+`<|content_image|><|unused_200054|><|end_message|>` for each image part and no start or end token is added. The encode
+takes 0.12 s for 1,024 tokens, 0.66 s for 4,096 and 2.8 s for 10,609 on one GB10. A transparent image is composited
+over white here and over a grey checkerboard by the checkpoint's own processor, so it reads differently from the
+reference's; an opaque one is pixel for pixel the processor's.
 
 NemoChonk serves its checkpoint's Pixtral vision encoder with `HIBANA_VISION=1` (off by default; `patch = 14`,
 `spatial_merge = 2`, `max_image_size = 1540`, row-break tokens; [NemoChonk](nemochonk.md#tokenizer-chat-format-and-vision)).

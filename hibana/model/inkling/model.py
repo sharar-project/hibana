@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inkling-2-Mini's text model for the engine: a looped decoder of 24 layers (48 visits a token) with block attention
-residuals, the final norm and the softcapped head.
+residuals, the final norm and the softcapped head; with HIBANA_VISION=1 also the checkpoint's vision tower and its
+merger (`vision.py`), whose embeddings replace an image's placeholder rows in prefill.
 
 Layers come in blocks of six; every sublayer input is a softmax mix, by a learned query, of the normalized earlier
 block states and the running block (`attn_res`). The core (layers 6-17) runs three passes, and from the second on
@@ -26,6 +27,7 @@ from hibana.engine.contracts import ForwardResult
 from hibana.kernels import inkling as kernels
 from hibana.kernels import inkling_prefill as prefill
 from hibana.model.inkling import config as c
+from hibana.model.inkling import vision as vision_tower
 from hibana.model.inkling.attention import Attention, Layout, Sequence, padded_linear, project, rms, static_conv, stream_rows
 from hibana.model.inkling.moe import Moe
 from hibana.target import INKLING, Target
@@ -248,11 +250,13 @@ class Inkling:
         from hibana.cache.ledger import check_load_headroom
         if get_tp_info().size != 1:
             raise ValueError("Inkling serves on one Spark")
-        check_load_headroom(target.weight_load_peak_bytes)
+        vision = current().vision
+        check_load_headroom(target.weight_load_peak_bytes + (vision_tower.VISION_BYTES if vision else 0))
         self.device = torch.device(device)
         cfg = current()
         self.target = target
-        self.eos = int(target.load_model_config(snap)["eos_token_id"])
+        model_cfg = target.load_model_config(snap)
+        self.eos = int(model_cfg["eos_token_id"])
         self.w3_identity = None
         # bf16 | fp8: the attention projections and the head; nf12: bf16, decode calls on its lossless 12-bit copies;
         # w3: fp8, decode calls on the 3-bit attention copies
@@ -295,6 +299,8 @@ class Inkling:
         self.lm_head = padded_linear(get("unembed.weight")[:target.vocab_size], self.precision)
         # No empty_cache after nf12's packing: released, its scratch grew the pools and the drafter's load check then
         # failed on a busy host (the pool plan's margin, not the format)
+        # the tower reads the same weight file, so it loads before the maps go
+        self.vision = vision_tower.load(w, self.device, model_cfg, cfg.vision_max_pixels, log) if vision else None
         w.close()
         if self.device.type == "cuda":
             torch.cuda.synchronize()
@@ -381,8 +387,8 @@ class Inkling:
     def forward(self, input_ids: torch.Tensor, ctx: ForwardContext, capture: bool = False) -> ForwardResult:
         layout = self._layout(ctx, input_ids.shape[0])
         hidden = self.embed_ids(input_ids)
-        if ctx.media_rows is not None:
-            raise NotImplementedError("Inkling serves text only")
+        if ctx.media_rows is not None:  # the image embeddings replace the normalized embeddings of their placeholder rows
+            hidden.index_copy_(0, ctx.media_rows, ctx.media_embeds)
         out: dict = {"input_ids": input_ids, "positions": ctx.positions}
         if capture:
             out["embed"] = hidden

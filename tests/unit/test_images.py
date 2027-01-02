@@ -244,6 +244,17 @@ def test_expand_inserts_each_image_and_moves_the_boundary():
         api_media.expand([1, 18, 2], 0, images, VISION)
 
 
+def test_expand_without_start_or_end_inserts_the_placeholders_only():
+    """An encoder whose chat template writes the image's own markers (Inkling: `image_start` and `image_end` None):
+    the span is the placeholders alone, and the boundary moves past just what they add over the mark."""
+    vision = SimpleNamespace(image_token=18, image_start=None, image_end=None)
+    images = [api_media.Prepared(b"a", 3, b"A"), api_media.Prepared(b"b", 2, b"B")]
+    ids, at, out = api_media.expand([1, 18, 2, 18, 3, 4], 4, images, vision)
+    assert ids == [1, *out[0].ids, 2, *out[1].ids, 3, 4] and at == 4 + 2 + 1  # the tokens before "3" end at 7
+    assert (out[0].start, out[1].start) == (1, 5) and out[1].data == b"B"
+    assert api_media.expand([1, 18, 2], 0, images[:1], vision)[1] == 0  # unknown stays unknown
+
+
 def test_prepare_reads_headers_in_render_order_and_a_repeat_once(monkeypatch):
     a, b = encoded(40, 30), encoded(30, 41)
     messages = [{"role": "user", "content": [url_part(a), {"type": "text", "text": "and"},
@@ -540,3 +551,114 @@ def test_the_scheduler_ends_a_chunk_before_an_image_still_encoding_while_others_
     ex.encoding = False
     sched.step()
     assert req.prefill_done
+
+
+# ---- model/inkling/vision.py
+
+def test_inkling_grid_counts_native_squares_under_the_pixel_cap():
+    """One token per 40 x 40 pixels of the native image, each side rounded up (the processor's padding); over the
+    pixel cap the header is refused, which `prepare` turns into a 400."""
+    from hibana.model.inkling import vision as iv
+    assert (iv.grid(1920, 1080), iv.tokens(1920, 1080)) == ((27, 48), 1296)
+    assert iv.tokens(40, 40) == 1 and iv.tokens(41, 40) == 2 and iv.tokens(40, 41) == 2
+    assert iv.tokens(4096, 4096) == 103 * 103  # 4096 px rounds up to 103 squares
+    with pytest.raises(ValueError, match="pixel cap"):
+        iv.grid(4097, 4096)
+    with pytest.raises(ValueError, match="no pixels"):
+        iv.grid(0, 10)
+    inkling = SimpleNamespace(image_token=18, image_start=None, image_end=None, identity=b"inkling\n", tokens=iv.tokens,
+                              grid=iv.grid, marker="<|unused_200054|>", mrope=False)
+    with pytest.raises(InvalidRequest, match="pixel cap"):
+        api_media.prepare([{"role": "user", "content": [url_part(encoded(4100, 4096))]}], inkling, decode=False)
+
+
+def test_inkling_preprocess_pads_with_the_processor_value():
+    """The padding is the processor's own: -1 on the 0-255 scale through its fused normalize, `(x - 127.5) / 127.5`
+    in FP32, so a white pixel is exactly 1 and a padded one (−1 − 127.5) / 127.5."""
+    from hibana.model.inkling import vision as iv
+    squares, rows, cols = iv.preprocess(np.full((45, 30, 3), 255, dtype=np.uint8))
+    pad = (-1 - 127.5) / 127.5
+    assert (rows, cols) == (2, 1) and squares.shape == (2, 40, 40, 3) and squares.dtype == torch.float32
+    assert torch.all(squares[0, :, :30] == 1.0) and torch.all(squares[0, :, 30:] == pad)
+    assert torch.all(squares[1, :5, :30] == 1.0) and torch.all(squares[1, :, 30:] == pad)
+    assert torch.all(squares[1, 5:, :30] == pad)
+
+
+def test_inkling_refuses_strips_over_the_reserved_workspace():
+    """The pixel cap alone lets a 16,777,216 x 1 strip be 419,431 image tokens, far over the workspace the executor
+    reserves for one encode (`max_tokens`: 10,816 under the default cap, which covers every image under it up to about
+    8:1). Over it the header is refused, which `prepare` turns into a 400."""
+    from hibana.model.inkling import vision as iv
+    assert iv.max_tokens() == 104 * 104 and iv.max_tokens(65_536) == 8 * 8
+    for w, h, tokens in [(4096, 4096, 10_609), (8192, 2048, 10_660), (16384, 1024, 10_660)]:
+        assert iv.tokens(w, h) == tokens
+    for w, h in [(16_777_216, 1), (65536, 256), (1, 16_777_216)]:
+        with pytest.raises(ValueError, match="image tokens"):
+            iv.grid(w, h)
+        with pytest.raises(ValueError, match="image tokens"):
+            iv.tokens(w, h)  # the placeholder count the API asks for
+    with pytest.raises(ValueError, match="image tokens"):
+        iv.tokens(65_536, 1, max_pixels=65_536)  # 1,639 tokens under a cap reserving 64
+    inkling = SimpleNamespace(image_token=18, image_start=None, image_end=None, identity=b"inkling\n", tokens=iv.tokens,
+                              grid=iv.grid, marker="<|unused_200054|>", mrope=False)
+    with pytest.raises(InvalidRequest, match="image tokens"):
+        api_media.prepare([{"role": "user", "content": [url_part(encoded(65536, 256))]}], inkling, decode=False)
+
+
+def test_inkling_pixel_cap_range_checked_before_the_weights():
+    """As the Qwen tower does: a cap over the encoder's own MAX_IMAGE_PIXELS is refused when the tower is made (so at
+    load), before any weight is read; a cap in range reads on."""
+    from hibana.model.inkling import vision as iv
+
+    class Weights:
+        def get(self, name):
+            raise RuntimeError("weights were read")
+
+    for cap in [iv.MAX_PIXELS + 1, 2 * iv.MAX_PIXELS]:
+        with pytest.raises(ValueError, match="pixel cap must be in"):
+            iv.InklingVision(Weights(), torch.device("cpu"), cap)
+    with pytest.raises(RuntimeError, match="weights were read"):
+        iv.InklingVision(Weights(), torch.device("cpu"), iv.MAX_PIXELS)
+    assert not hasattr(iv, "RECOMMENDED_SIDE")  # the checkpoint's 40..4096 per side is documented, not enforced
+
+
+def test_inkling_load_checks_the_temporal_patch_size():
+    """`load` refuses a config whose `temporal_patch_size` is not the 2 the tower assumes (its patch embedding is a
+    Linear on one frame's square), before any weight is read."""
+    from hibana.model.inkling import vision as iv
+
+    class Weights:
+        def get(self, name):
+            raise RuntimeError("weights were read")
+
+    v = {"temporal_patch_size": 2, "num_hidden_layers": 23, "hidden_size": 1024, "num_attention_heads": 16,
+         "mlp_ratio": 4.0, "native_patch_size": 20, "adapter_merge_size": 2, "posemb_grid_size": 32,
+         "layer_norm_eps": 1e-5, "projection_hidden_dim": 4096, "projector_bias": False, "text_hidden_size": 2304}
+    with pytest.raises(RuntimeError, match="weights were read"):
+        iv.load(Weights(), torch.device("cpu"), {"vision_config": v}, iv.MAX_PIXELS, log=None)
+    for bad in [1, None]:
+        with pytest.raises(ValueError, match="temporal_patch_size"):
+            iv.load(Weights(), torch.device("cpu"), {"vision_config": v | {"temporal_patch_size": bad}}, iv.MAX_PIXELS,
+                    log=None)
+
+
+def test_inkling_preprocess_is_bitwise_the_committed_reference():
+    """Against the committed fixture (transformers 5.26's `Inkling2ImageProcessor` and `Inkling2VisionModel`, stored by
+    `tests/inkling_vision_fixture.py`): the test image is the one it was written from, and `preprocess` is bitwise on
+    its three sizes. The GPU suite's parity tests fall back to it without a reference dump."""
+    import hashlib
+    from hibana.model.inkling import vision as iv
+    from tests.inkling_vision_fixture import FIXTURE, FIXTURE_SIZES, MAX_BYTES, image, load_fixture
+    assert FIXTURE.stat().st_size <= MAX_BYTES
+    ref = load_fixture()
+    assert ref["transformers"].startswith("5.26") and ref["source"] == "fixture"
+    assert set(ref["cases"]) == {f"{h}x{w}" for h, w in FIXTURE_SIZES}
+    assert ref["inv_freq"].dtype == torch.float32 and ref["inv_freq"].shape == (iv.HEAD_DIM // 4,)  # the reference's rotary
+    for h, w in FIXTURE_SIZES:
+        rgb = image(h, w, seed=h)
+        case = ref["cases"][f"{h}x{w}"]
+        assert hashlib.sha256(rgb.tobytes()).hexdigest() == case["image_sha256"], (h, w)  # the image it was written from
+        squares, rows, cols = iv.preprocess(rgb)
+        assert (rows, cols) == tuple(case["grid"][0][1:].tolist()) and squares.dtype == torch.float32
+        assert torch.equal(squares.reshape(-1), case["pixel_values"].reshape(-1)), (h, w)
+        assert case["pooler"].dtype == torch.bfloat16 and case["pooler"].shape == (rows * cols, iv.TEXT_WIDTH)

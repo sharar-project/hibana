@@ -59,8 +59,8 @@ TARGET_SETTINGS = {
                  "HIBANA_VERIFY_STATE": "reconstruct", "HIBANA_DRAFT_HEAD": "w2", "HIBANA_VISION": "1", "recurrence": "mamba2",
                  "w3_calibrated_only": True, "w3_required": True, "fp8_kv_only": True},
     # incoai's DFlash2 draft (a block of seven; HIBANA_PROPOSER=dspark drafts with the checkpoint's bundled DSpark),
-    # text only. No layer is recurrent, so there is nothing to reconstruct: verification keeps each row's convolution
-    # windows (snapshots)
+    # text only unless HIBANA_VISION=1 serves the checkpoint's vision tower (0.59 GiB). No layer is recurrent, so there
+    # is nothing to reconstruct: verification keeps each row's convolution windows (snapshots)
     # HIBANA_W3_DECODE=1 (fast, throughput) serves the published calibrated 3-bit checkpoint; there are no nearest-rounded copies
     "inkling": {"HIBANA_SERVICE": "hibana-inkling", "HIBANA_PORT": "30007", "HIBANA_PROPOSER": "dflash2", "HIBANA_SPEC": "7",
                 "HIBANA_VERIFY_STATE": "snapshots", "w3_calibrated_only": True, "w3_required": True,
